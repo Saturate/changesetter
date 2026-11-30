@@ -306,7 +306,6 @@ fn validate_changelog_groups(changelog: &ChangelogConfig) -> anyhow::Result<()> 
         return Ok(());
     }
     let none = changelog.none_bump_heading.trim();
-    let configured = !changelog.groups.is_empty();
     let groups = crate::changelog::groups::groups(changelog);
     let titles = groups
         .iter()
@@ -316,7 +315,7 @@ fn validate_changelog_groups(changelog: &ChangelogConfig) -> anyhow::Result<()> 
         if title == none {
             let source = if title == crate::changelog::groups::FALLBACK_TITLE {
                 "the group for entries no other group takes"
-            } else if configured {
+            } else if changelog.groups.iter().any(|g| g.title.trim() == title) {
                 "a [[changelog.groups]] title"
             } else {
                 "one of the default groups (group = true)"
@@ -806,5 +805,15 @@ none_bump_heading = \"Other changes\"
         .unwrap();
         assert!(!config.changelog.is_grouped());
         assert_eq!(config.changelog.from_groups().len(), 1);
+    }
+
+    #[test]
+    fn a_heading_clash_names_the_default_group_it_clashes_with() {
+        let err = load_str(
+            "[changelog]\ngroup = true\ninclude_dependencies = true\nnone_bump_heading = \"Features\"\n[[changelog.groups]]\ntitle = \"From shared\"\nfrom = \"*\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("one of the default groups"), "{err}");
     }
 }

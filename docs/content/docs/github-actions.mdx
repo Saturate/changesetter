@@ -24,7 +24,7 @@ The check and release actions install the CLI through `actions/install@v1`, so t
 - **CLI 0.9.0 or newer.** Version-PR mode fails with a clear message on an older CLI. The default `version: latest` covers this; raise a pinned `version` to 0.9.0 or later.
 - **A tag already on another commit fails the job.** When a version this merge released already has a tag on origin at a different commit, v1 skipped that package and v2 fails with a version collision, without pushing any tags. Bump the version in a new version PR, or move the tag if it's wrong.
 - **`fetch-depth: 0` is no longer needed.** The CLI fetches the merge and its parent when a shallow checkout lacks them. Leaving it in is harmless.
-- **The version PR description is a changelog preview,** one section per package, instead of `status` output.
+- **The version PR description is a changelog preview,** one section per package (packages whose entries are identical share one), instead of `status` output.
 - **Tags and full history are no longer fetched.** v1 ran `git fetch --unshallow --tags` for its own use, which later steps could rely on. Add `fetch-depth: 0` (and `fetch-tags: true`) to the checkout if they do.
 - **The version commit is made from HEAD in a temporary worktree.** Uncommitted or untracked files in the checkout no longer end up in the version PR, and git hooks don't run for it. `post_bump` hooks run in that worktree, which has no `node_modules` or other ignored files, and without `GITHUB_TOKEN` or `GH_TOKEN`; their output goes to the log, not to stdout.
 - **Release notes in a shared monorepo changelog** are the package's own `### <name>` part of the version's section, not the whole section.

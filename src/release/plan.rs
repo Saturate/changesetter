@@ -165,25 +165,30 @@ impl ReleaseEntry {
         // A copied body that starts with a list would leave its other items
         // as siblings without the package name, reading as the dependent's
         // own; the whole list goes under the scoped item instead.
-        let item = match &self.inherited_from {
-            Some(_) if groups::split_summary(&self.raw).list => {
-                let head = groups::render_item("", "", scope.as_deref());
-                let nested: Vec<String> = self
-                    .raw
-                    .trim()
-                    .lines()
-                    .map(|l| {
-                        if l.trim().is_empty() {
-                            String::new()
-                        } else {
-                            format!("  {l}")
-                        }
-                    })
-                    .collect();
-                format!("{head}\n{}", nested.join("\n"))
-            }
-            _ => groups::render_item(&self.raw, &self.summary, scope.as_deref()),
-        };
+        if self.inherited_from.is_some() && groups::split_summary(&self.raw).list {
+            // Links go in before the list is indented: a fence inside it
+            // moves to 4 spaces, where the linker would no longer see code.
+            let raw = linker.map_or_else(|| self.raw.clone(), |l| l.linkify(&self.raw));
+            let suffix = linker.map(|l| l.origin_suffix(self.origin.as_ref()));
+            let head = groups::render_item("", "", scope.as_deref());
+            let nested: Vec<String> = raw
+                .trim()
+                .lines()
+                .map(|l| {
+                    if l.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {l}")
+                    }
+                })
+                .collect();
+            return format!(
+                "{head}{}\n{}",
+                suffix.unwrap_or_default(),
+                nested.join("\n")
+            );
+        }
+        let item = groups::render_item(&self.raw, &self.summary, scope.as_deref());
         let Some(linker) = linker else {
             return item;
         };
@@ -2204,5 +2209,38 @@ mod tests {
         assert_eq!(body.matches("@d/ui: Ui fix").count(), 1, "{body}");
         assert!(body.contains("@d/admin 1.0.0 → 1.0.1"), "{body}");
         assert!(body.contains("@d/web 0.1.0 → 0.1.1"), "{body}");
+    }
+
+    #[test]
+    fn a_copied_list_keeps_issue_references_in_its_code_unlinked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = inline_config(true);
+        config.changelog.links = true;
+        config.changelog.repo_url = Some("https://github.com/o/r".to_string());
+        let mut cs = make_cs(
+            &[("@d/ui", BumpLevel::Patch)],
+            "- Fix one\n\n  ```sh\n  echo #5\n  ```\n- Fix two #6",
+            "ui",
+        );
+        cs.kind = Some("fix".to_string());
+        let plan = assemble(&[cs], &app_chain(dir.path()), &config, None);
+        let admin = plan.releases.iter().find(|r| r.name == "@d/admin").unwrap();
+        assert!(
+            admin.changelog.contains("    echo #5\n"),
+            "{}",
+            admin.changelog
+        );
+        assert!(
+            admin
+                .changelog
+                .contains("Fix two [#6](https://github.com/o/r/issues/6)"),
+            "{}",
+            admin.changelog
+        );
+        assert!(
+            admin.changelog.contains("- **@d/ui:**\n  - Fix one"),
+            "{}",
+            admin.changelog
+        );
     }
 }
