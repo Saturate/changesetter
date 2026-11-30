@@ -13,11 +13,7 @@ const INTRO: &str = "This PR was opened by [changesetter](https://github.com/Sat
 /// Entries changesetter writes itself when a dependency bump cascades, or a
 /// fixed group pulls a package along, rather than from a changeset.
 fn is_carried_along(release: &PlannedRelease) -> bool {
-    !release.entries.is_empty()
-        && release
-            .entries
-            .iter()
-            .all(|e| e.changeset == "dependency-cascade" || e.changeset == "fixed-group")
+    !release.entries.is_empty() && release.entries.iter().all(|e| e.generated)
 }
 
 fn label(release: &PlannedRelease) -> String {

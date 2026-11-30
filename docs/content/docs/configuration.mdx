@@ -126,7 +126,7 @@ Added a search page
 - Packages bumped only by the cascade add nothing of their own; only real changesets are copied.
 - A changeset that names both the dependent and the dependency appears once, as the dependent's own entry.
 - A copied entry doesn't raise the breaking-change warning for the dependent, which only gets a patch; the warning stays with the package it came from. In a grouped changelog it's still listed under the group its type picks, "Breaking changes" included, since that is what changed in the dependency.
-- A dependency with nothing to copy (moved only by a fixed group, or whose changesets have no text) is listed with its new version under "Updated dependencies", next to any copied entries.
+- A dependency with nothing to show (moved only by a fixed group, whose changesets have no text, or whose copied entries a `skip` group hides) is listed with its new version under "Updated dependencies", next to any copied entries.
 - A body that starts with a list, code, a table or a quote gets the package name on a line of its own above it, so the block stays intact.
 - In `--output json`, a copied entry's `from` names the package it came from.
 
@@ -151,7 +151,7 @@ Added a search page
 @acme/ui: Fixed the focus ring on buttons in Safari. AB#1234
 ```
 
-The package name stays in front of each copied entry under the heading too, so a heading for several packages still says which one changed. `from` combines with `types` and `match`, and `skip = true` leaves matching copied entries out. When any group has no `from`, or `group = true`, the changelog is grouped by type as described below: copied entries are list items with the package as their scope (`- **@acme/ui:** Fixed the focus ring`), in the first group that takes them, `from` group or not.
+The package name stays in front of each copied entry under the heading too, so a heading for several packages still says which one changed. `from` combines with `types` and `match`, and `skip = true` leaves matching copied entries out. When any group has no `from`, or `group = true`, the changelog is grouped by type as described below (with `group = true` and only `from` groups, the default type groups follow them): copied entries are list items with the package as their scope (`- **@acme/ui:** Fixed the focus ring`), in the first group that takes them, `from` group or not.
 
 The version PR description shows the same layout, and packages whose changelog text is identical share one section there, so a fix many apps inherit is listed once.
 

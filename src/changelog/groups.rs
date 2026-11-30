@@ -226,10 +226,15 @@ pub fn default_groups() -> Vec<ChangelogGroup> {
 /// The groups in effect, in order: the configured ones, or the defaults.
 pub fn groups(config: &ChangelogConfig) -> Vec<ChangelogGroup> {
     if config.groups.is_empty() {
-        default_groups()
-    } else {
-        config.groups.clone()
+        return default_groups();
     }
+    let mut groups = config.groups.clone();
+    // `group = true` plus groups that only place copied entries: the
+    // package's own entries still get the default type groups.
+    if config.group && groups.iter().all(|g| g.from.is_some()) {
+        groups.extend(default_groups());
+    }
+    groups
 }
 
 /// The first group that takes an entry, or `None` when none does. `from` is

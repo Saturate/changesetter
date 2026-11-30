@@ -53,6 +53,9 @@ pub struct ReleaseEntry {
     /// The dependency this entry was copied from, for an entry a cascade
     /// brought in with `include_dependencies`.
     pub inherited_from: Option<String>,
+    /// Written by changesetter itself (a fixed group or dependency bump)
+    /// rather than taken from a changeset, whatever its id says.
+    pub generated: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -123,6 +126,7 @@ fn new_entry(
         raw: body.to_string(),
         origin: origin.cloned(),
         inherited_from: None,
+        generated: false,
     }
 }
 
@@ -141,6 +145,7 @@ impl ReleaseEntry {
             raw: String::new(),
             origin: None,
             inherited_from: None,
+            generated: changeset == "dependency-cascade" || changeset == "fixed-group",
         }
     }
 
@@ -157,7 +162,28 @@ impl ReleaseEntry {
             (Some(package), None) => Some(package.clone()),
             (None, scope) => scope.clone(),
         };
-        let item = groups::render_item(&self.raw, &self.summary, scope.as_deref());
+        // A copied body that starts with a list would leave its other items
+        // as siblings without the package name, reading as the dependent's
+        // own; the whole list goes under the scoped item instead.
+        let item = match &self.inherited_from {
+            Some(_) if groups::split_summary(&self.raw).list => {
+                let head = groups::render_item("", "", scope.as_deref());
+                let nested: Vec<String> = self
+                    .raw
+                    .trim()
+                    .lines()
+                    .map(|l| {
+                        if l.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("  {l}")
+                        }
+                    })
+                    .collect();
+                format!("{head}\n{}", nested.join("\n"))
+            }
+            _ => groups::render_item(&self.raw, &self.summary, scope.as_deref()),
+        };
         let Some(linker) = linker else {
             return item;
         };
@@ -404,13 +430,10 @@ fn apply_fixed_groups(bumps: &mut BumpMap, packages: &[Package], config: &Config
                     .find(|p| &p.name == member)
                     .map(|p| p.version.to_string())
                     .unwrap_or_default();
-                entry.1.push(new_entry(
+                entry.1.push(generated_entry(
                     "fixed-group",
                     highest_bump,
                     &format!("#### Bumped as part of fixed group (was {pkg_version})"),
-                    Some(groups::DEPS_TYPE),
-                    None,
-                    None,
                     config,
                 ));
             }
@@ -524,11 +547,7 @@ fn add_dependency_entries(
     let own: BTreeMap<String, Vec<ReleaseEntry>> = bumps
         .iter()
         .map(|(name, (_, entries))| {
-            let real = entries
-                .iter()
-                .filter(|e| !is_generated(&e.changeset))
-                .cloned()
-                .collect();
+            let real = entries.iter().filter(|e| !e.generated).cloned().collect();
             (name.clone(), real)
         })
         .collect();
@@ -564,21 +583,20 @@ fn add_dependency_entries(
             continue;
         };
         // Cascading only ever gives a patch, whatever else bumps the package.
-        entries.push(new_entry(
+        entries.push(generated_entry(
             "dependency-cascade",
             BumpLevel::Patch,
             &format!("#### Updated dependencies\n\n{}", lines.join("\n")),
-            Some(groups::DEPS_TYPE),
-            None,
-            None,
             config,
         ));
     }
 }
 
-/// Entries changesetter writes itself rather than copying from a changeset.
-fn is_generated(changeset: &str) -> bool {
-    changeset == "dependency-cascade" || changeset == "fixed-group"
+/// An entry changesetter writes itself, under a made-up changeset id.
+fn generated_entry(id: &str, bump: BumpLevel, body: &str, config: &Config) -> ReleaseEntry {
+    let mut e = new_entry(id, bump, body, Some(groups::DEPS_TYPE), None, None, config);
+    e.generated = true;
+    e
 }
 
 /// The changeset entries behind `dependent`'s cascade: those of every
@@ -617,9 +635,11 @@ fn inherited_entries<'a>(
                 continue;
             }
             for entry in copyable(dep) {
-                contributes = true;
+                let copy = attribute(entry, dep, config);
+                // A copy a `skip` group hides doesn't explain the bump.
+                contributes |= !copy.skip;
                 if seen.insert(entry.changeset.as_str()) {
-                    out.push(attribute(entry, dep, config));
+                    out.push(copy);
                 }
             }
             queue.extend(updated.get(dep).into_iter().flatten().map(String::as_str));
@@ -660,7 +680,7 @@ fn prefix_first_line(body: &str, package: &str) -> String {
     let starts_block = groups::list_item_text(line).is_some()
         || indent >= 4
         || line.starts_with('\t')
-        || ["```", "~~~", "|", ">"]
+        || ["```", "~~~", "|", ">", "<"]
             .iter()
             .any(|m| trimmed.starts_with(m));
     if starts_block {
@@ -673,15 +693,15 @@ fn prefix_first_line(body: &str, package: &str) -> String {
             if i != first {
                 return line.to_string();
             }
-            let hashes = line.len() - line.trim_start_matches('#').len();
-            if hashes > 0 && line[hashes..].starts_with(' ') {
-                format!(
-                    "{} {package}: {}",
-                    &line[..hashes],
-                    line[hashes + 1..].trim_start()
-                )
-            } else {
-                format!("{package}: {line}")
+            match crate::changelog::markdown::atx_heading(line) {
+                Some((indent, level, after)) => {
+                    format!(
+                        "{indent}{} {package}: {}",
+                        "#".repeat(level),
+                        after.trim_start()
+                    )
+                }
+                None => format!("{package}: {line}"),
             }
         })
         .collect::<Vec<_>>()
@@ -1906,7 +1926,7 @@ mod tests {
         let plan = web_with_own_and_inherited(&config);
         assert_eq!(
             web(&plan).changelog,
-            "Added a search page\n\n@d/ui: Fixed the focus ring"
+            "Added a search page\n\n@d/ui: Fixed the focus ring\n\n#### Updated dependencies\n\n- @d/forms@0.1.1"
         );
     }
 
@@ -2090,5 +2110,99 @@ mod tests {
             admin.changelog,
             "@d/ui: Fixed [#12](https://github.com/o/r/issues/12)"
         );
+    }
+
+    #[test]
+    fn a_copied_list_body_stays_under_its_package_when_grouped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cs = make_cs(
+            &[("@d/ui", BumpLevel::Patch)],
+            "- Fixed the focus ring\n- Removed the legacy theme",
+            "ui",
+        );
+        cs.kind = Some("fix".to_string());
+        let plan = assemble(&[cs], &app_chain(dir.path()), &inline_config(true), None);
+        let admin = plan.releases.iter().find(|r| r.name == "@d/admin").unwrap();
+        assert_eq!(
+            admin.changelog,
+            "### Fixes\n\n- **@d/ui:**\n  - Fixed the focus ring\n  - Removed the legacy theme"
+        );
+    }
+
+    #[test]
+    fn group_true_with_only_from_groups_still_groups_own_entries_by_type() {
+        let mut config = inline_config(true);
+        config.changelog.groups = vec![from_group("From shared", "*", &[], false)];
+        let plan = web_with_own_and_inherited(&config);
+        assert_eq!(
+            web(&plan).changelog,
+            "### From shared\n\n- **@d/forms:** Fixed date parsing\n- **@d/ui:** Fixed the focus ring\n\n### Features\n\n- Added a search page"
+        );
+    }
+
+    #[test]
+    fn indented_headings_and_html_keep_their_markup() {
+        assert_eq!(
+            prefix_first_line("  #### Indented", "@d/ui"),
+            "  #### @d/ui: Indented"
+        );
+        assert_eq!(
+            prefix_first_line("<details>\n<summary>x</summary>", "@d/ui"),
+            "@d/ui:\n\n<details>\n<summary>x</summary>"
+        );
+    }
+
+    #[test]
+    fn a_changeset_named_like_a_generated_entry_is_still_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let changesets = vec![make_cs(
+            &[("@d/ui", BumpLevel::Patch)],
+            "Ui fix",
+            "fixed-group",
+        )];
+        let plan = assemble(
+            &changesets,
+            &app_chain(dir.path()),
+            &inline_config(false),
+            None,
+        );
+        let admin = plan.releases.iter().find(|r| r.name == "@d/admin").unwrap();
+        assert_eq!(admin.changelog, "@d/ui: Ui fix");
+    }
+
+    #[test]
+    fn copied_entries_follow_pre_release_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let pre = crate::release::pre::PreState {
+            mode: "pre".to_string(),
+            tag: "beta".to_string(),
+            packages_released: Default::default(),
+        };
+        let changesets = vec![make_cs(&[("@d/ui", BumpLevel::Patch)], "Ui fix", "fix")];
+        let plan = assemble(
+            &changesets,
+            &app_chain(dir.path()),
+            &inline_config(false),
+            Some(&pre),
+        );
+        let admin = plan.releases.iter().find(|r| r.name == "@d/admin").unwrap();
+        assert_eq!(admin.version.pre.as_deref(), Some("beta.0"));
+        assert_eq!(admin.changelog, "@d/ui: Ui fix");
+    }
+
+    #[test]
+    fn the_version_pr_body_shows_copied_entries_once_for_many_apps() {
+        let dir = tempfile::tempdir().unwrap();
+        let changesets = vec![make_cs(&[("@d/ui", BumpLevel::Patch)], "Ui fix", "fix")];
+        let plan = assemble(
+            &changesets,
+            &app_chain(dir.path()),
+            &inline_config(false),
+            None,
+        );
+        let body = crate::release::pr_body::render(&plan, crate::release::pr_body::GITHUB_LIMIT);
+        assert_eq!(body.matches("@d/ui: Ui fix").count(), 1, "{body}");
+        assert!(body.contains("@d/admin 1.0.0 → 1.0.1"), "{body}");
+        assert!(body.contains("@d/web 0.1.0 → 0.1.1"), "{body}");
     }
 }
