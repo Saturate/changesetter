@@ -168,7 +168,9 @@ impl ReleaseEntry {
         if self.inherited_from.is_some() && groups::split_summary(&self.raw).list {
             // Links go in before the list is indented: a fence inside it
             // moves to 4 spaces, where the linker would no longer see code.
-            let raw = linker.map_or_else(|| self.raw.clone(), |l| l.linkify(&self.raw));
+            // `body` is the raw text with its headings demoted, as everywhere
+            // else; it isn't prefixed in a grouped changelog.
+            let raw = linker.map_or_else(|| self.body.clone(), |l| l.linkify(&self.body));
             let suffix = linker.map(|l| l.origin_suffix(self.origin.as_ref()));
             let head = groups::render_item("", "", scope.as_deref());
             let nested: Vec<String> = raw
@@ -2242,5 +2244,45 @@ mod tests {
             "{}",
             admin.changelog
         );
+    }
+
+    #[test]
+    fn a_copied_list_demotes_its_headings_like_any_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cs = make_cs(
+            &[("@d/ui", BumpLevel::Patch)],
+            "- Feature\n\n# Heading in body",
+            "ui",
+        );
+        cs.kind = Some("fix".to_string());
+        let plan = assemble(&[cs], &app_chain(dir.path()), &inline_config(true), None);
+        let admin = plan.releases.iter().find(|r| r.name == "@d/admin").unwrap();
+        assert!(
+            admin.changelog.contains("  ##### Heading in body"),
+            "{}",
+            admin.changelog
+        );
+        assert!(
+            !admin.changelog.contains("  # Heading"),
+            "{}",
+            admin.changelog
+        );
+    }
+
+    #[test]
+    fn the_version_pr_body_collapses_packages_whose_copies_are_all_hidden() {
+        let mut config = inline_config(false);
+        config.changelog.groups = vec![from_group("Hidden", "*", &[], true)];
+        let dir = tempfile::tempdir().unwrap();
+        let changesets = vec![
+            make_cs(&[("@d/ui", BumpLevel::Patch)], "Ui fix", "fix"),
+            make_cs(&[("@d/admin", BumpLevel::Minor)], "Admin feature", "feat"),
+        ];
+        let plan = assemble(&changesets, &app_chain(dir.path()), &config, None);
+        let body = crate::release::pr_body::render(&plan, crate::release::pr_body::GITHUB_LIMIT);
+        // web only has a hidden copy: one line. admin has its own entry: a section.
+        assert!(body.contains("## Dependency updates only"), "{body}");
+        assert!(body.contains("- @d/web 0.1.0 → 0.1.1"), "{body}");
+        assert!(body.contains("## @d/admin 1.0.0 → 1.1.0"), "{body}");
     }
 }
