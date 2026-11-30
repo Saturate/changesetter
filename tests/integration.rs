@@ -2349,3 +2349,86 @@ fn post_bump_hook_output_and_environment() {
     let env = std::fs::read_to_string(dir.path().join("hook-env.txt")).unwrap();
     assert!(!env.contains("secret"), "a token reached the hook");
 }
+
+// ---------- Inline dependency entries ----------
+
+#[test]
+fn inline_dependency_entries_reach_the_apps_changelog() {
+    let web = dependency_entries_case("");
+    assert!(!web.contains("###"), "{web}");
+}
+
+#[test]
+fn a_from_group_gives_dependency_entries_a_heading() {
+    let web = dependency_entries_case(
+        "\n[[changelog.groups]]\ntitle = \"From shared packages\"\nfrom = \"@d/*\"\n",
+    );
+    assert!(
+        web.contains(
+            "### From shared packages\n\n@d/ui: Fixed the focus ring on buttons in Safari. AB#1234"
+        ),
+        "{web}"
+    );
+}
+
+/// Writes the app's changelog for a ui fix that cascades through forms,
+/// with `extra` appended to the config, and returns it.
+fn dependency_entries_case(extra: &str) -> String {
+    let dir = setup_repo();
+    let p = dir.path();
+    let pkg = |rel: &str, name: &str, deps: &str| {
+        std::fs::create_dir_all(p.join(rel)).unwrap();
+        std::fs::write(
+            p.join(rel).join("package.json"),
+            format!(r#"{{"name":"{name}","version":"0.1.0"{deps}}}"#),
+        )
+        .unwrap();
+    };
+    std::fs::write(p.join("package.json"), r#"{"private":true}"#).unwrap();
+    pkg("packages/ui", "@d/ui", "");
+    pkg(
+        "packages/forms",
+        "@d/forms",
+        r#","dependencies":{"@d/ui":"workspace:*"}"#,
+    );
+    pkg(
+        "apps/web",
+        "@d/web",
+        r#","dependencies":{"@d/forms":"workspace:*"}"#,
+    );
+    std::fs::write(
+        p.join("changesetter.toml"),
+        format!("ignore = [\"\"]\nupdate_internal_dependencies = \"patch\"\n\n[changelog]\nper_package = true\ninclude_dependencies = true\n{extra}"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(p.join(".changeset")).unwrap();
+    std::fs::write(
+        p.join(".changeset/focus.md"),
+        "---\n\"@d/ui\": patch\n---\n\nFixed the focus ring on buttons in Safari. AB#1234\n",
+    )
+    .unwrap();
+    git_add_commit(p, "workspace");
+
+    changesetter::cli::release::run_in(
+        p,
+        &ReleaseArgs {
+            dry_run: false,
+            no_commit: true,
+            output: None,
+        },
+    )
+    .unwrap();
+
+    let web = std::fs::read_to_string(p.join("apps/web/CHANGELOG.md")).unwrap();
+    assert!(
+        web.contains("## 0.1.1")
+            && web.contains("@d/ui: Fixed the focus ring on buttons in Safari. AB#1234"),
+        "{web}"
+    );
+    assert!(!web.contains("Updated dependencies"), "{web}");
+    assert!(
+        !web.contains("@d/forms"),
+        "a cascade-only package added an entry: {web}"
+    );
+    web
+}

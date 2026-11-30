@@ -112,3 +112,17 @@ skip = ["packages/*"]
 ```
 
 A patch changeset for `@acme/ui` in `packages/ui` bumps it and every app depending on it. Each gets its own `CHANGELOG.md`; the apps' entries read `Updated dependencies` with `@acme/ui@<new version>`. `release` and `tag` then create `@acme/web@v1.0.1` and the like for the apps, and no tag for `@acme/ui`. See [Packages without tags](/configuration#packages-without-tags).
+
+Nobody reads the packages' changelogs when only the apps ship, so put what changed in the apps' changelogs instead, under a heading of its own:
+
+```toml
+[changelog]
+per_package = true
+include_dependencies = true
+
+[[changelog.groups]]
+title = "From shared packages"
+from = "@acme/*"
+```
+
+`from` is a glob over the name of the package an entry came from. Leave the group out to keep the copied entries among the app's own. Each app's version then lists `@acme/ui: Fixed the focus ring …` under "From shared packages", however many packages sit between the app and `@acme/ui`. See [Including what the dependencies changed](/configuration#including-what-the-dependencies-changed).

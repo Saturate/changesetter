@@ -58,6 +58,10 @@ pub struct ChangelogConfig {
     pub repo_url: Option<String>,
     /// Extra issue references to link, like `PROJ-42` to a tracker.
     pub issue_links: Vec<IssueLink>,
+    /// A package bumped by a dependency cascade gets the entries of the
+    /// changesets behind the cascade, instead of a list of bumped versions.
+    /// For repos where the dependent's changelog is the one people read.
+    pub include_dependencies: bool,
 }
 
 /// One `[[changelog.issue_links]]` entry: `prefix` followed by digits links
@@ -85,12 +89,28 @@ pub struct ChangelogGroup {
     /// towards the bump.
     #[serde(default)]
     pub skip: bool,
+    /// A glob over the package an entry was copied from by
+    /// `include_dependencies`. A package's own entries never match a group
+    /// with `from`.
+    #[serde(default)]
+    pub from: Option<String>,
 }
 
 impl ChangelogConfig {
-    /// Whether version sections are grouped by type.
+    /// Whether version sections are grouped by type. Groups that only take
+    /// entries copied from dependencies (`from`) don't group the package's
+    /// own entries, which then read as in an ungrouped changelog.
     pub fn is_grouped(&self) -> bool {
-        self.group || !self.groups.is_empty()
+        self.group || self.groups.iter().any(|g| g.from.is_none())
+    }
+
+    /// The `from` groups of a changelog that isn't grouped by type: they get
+    /// headings of their own after the ungrouped entries.
+    pub fn from_groups(&self) -> Vec<&ChangelogGroup> {
+        if self.is_grouped() {
+            return Vec::new();
+        }
+        self.groups.iter().filter(|g| g.from.is_some()).collect()
     }
 }
 
@@ -107,6 +127,7 @@ impl Default for ChangelogConfig {
             links: false,
             repo_url: None,
             issue_links: Vec::new(),
+            include_dependencies: false,
         }
     }
 }
@@ -262,11 +283,29 @@ fn validate_changelog_groups(changelog: &ChangelogConfig) -> anyhow::Result<()> 
     if changelog.groups.iter().any(|g| g.title.trim().is_empty()) {
         anyhow::bail!("[[changelog.groups]] entries need a non-empty title");
     }
+    if !changelog.include_dependencies
+        && let Some(g) = changelog.groups.iter().find(|g| g.from.is_some())
+    {
+        anyhow::bail!(
+            "[[changelog.groups]] \"{}\" has `from`, which only matches entries copied from dependencies; set include_dependencies = true",
+            g.title
+        );
+    }
+    let none = changelog.none_bump_heading.trim();
+    if let Some(g) = changelog
+        .from_groups()
+        .into_iter()
+        .find(|g| g.title.trim() == none)
+    {
+        anyhow::bail!(
+            "none_bump_heading \"{none}\" is also the [[changelog.groups]] title \"{}\"; give the none_bump_heading another name",
+            g.title
+        );
+    }
     if !changelog.is_grouped() {
         return Ok(());
     }
     let none = changelog.none_bump_heading.trim();
-    let configured = !changelog.groups.is_empty();
     let groups = crate::changelog::groups::groups(changelog);
     let titles = groups
         .iter()
@@ -276,7 +315,7 @@ fn validate_changelog_groups(changelog: &ChangelogConfig) -> anyhow::Result<()> 
         if title == none {
             let source = if title == crate::changelog::groups::FALLBACK_TITLE {
                 "the group for entries no other group takes"
-            } else if configured {
+            } else if changelog.groups.iter().any(|g| g.title.trim() == title) {
                 "a [[changelog.groups]] title"
             } else {
                 "one of the default groups (group = true)"
@@ -751,5 +790,30 @@ none_bump_heading = \"Other changes\"
     #[test]
     fn changelog_group_rejects_unknown_keys() {
         assert!(load_str("[[changelog.groups]]\ntitle = \"A\"\ntype = [\"feat\"]\n").is_err());
+    }
+
+    #[test]
+    fn from_groups_need_include_dependencies() {
+        let err =
+            load_str("[changelog]\n[[changelog.groups]]\ntitle = \"From shared\"\nfrom = \"*\"\n")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("set include_dependencies = true"), "{err}");
+        let config = load_str(
+            "[changelog]\ninclude_dependencies = true\n[[changelog.groups]]\ntitle = \"From shared\"\nfrom = \"*\"\n",
+        )
+        .unwrap();
+        assert!(!config.changelog.is_grouped());
+        assert_eq!(config.changelog.from_groups().len(), 1);
+    }
+
+    #[test]
+    fn a_heading_clash_names_the_default_group_it_clashes_with() {
+        let err = load_str(
+            "[changelog]\ngroup = true\ninclude_dependencies = true\nnone_bump_heading = \"Features\"\n[[changelog.groups]]\ntitle = \"From shared\"\nfrom = \"*\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("one of the default groups"), "{err}");
     }
 }
