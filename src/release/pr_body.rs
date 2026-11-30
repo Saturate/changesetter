@@ -35,21 +35,38 @@ fn label(release: &PlannedRelease) -> String {
 /// says nothing a reviewer needs to read. When it doesn't fit, whole
 /// sections are dropped from the end and a note names what was left out.
 pub fn render(plan: &ReleasePlan, limit: usize) -> String {
-    let mut sections: Vec<(String, String)> = Vec::new();
+    // Packages with the same changelog text share one section, as when a
+    // fix is inlined into every app that depends on the fixed package.
+    let mut shared: Vec<(Vec<String>, Vec<String>, String)> = Vec::new();
     let mut carried = Vec::new();
     for r in &plan.releases {
         if is_carried_along(r) {
             carried.push(format!("- {}", label(r)));
+            continue;
+        }
+        let changelog = r.changelog.trim();
+        let body = if changelog.is_empty() {
+            "_No changelog entry._".to_string()
         } else {
-            let changelog = r.changelog.trim();
-            let body = if changelog.is_empty() {
-                "_No changelog entry._".to_string()
-            } else {
-                changelog.to_string()
-            };
-            sections.push((r.name.clone(), format!("## {}\n\n{body}", label(r))));
+            changelog.to_string()
+        };
+        match shared.iter_mut().find(|(_, _, b)| *b == body) {
+            Some((names, labels, _)) => {
+                names.push(r.name.clone());
+                labels.push(label(r));
+            }
+            None => shared.push((vec![r.name.clone()], vec![label(r)], body)),
         }
     }
+    let mut sections: Vec<(String, String)> = shared
+        .into_iter()
+        .map(|(names, labels, body)| {
+            (
+                names.join(", "),
+                format!("## {}\n\n{body}", labels.join(", ")),
+            )
+        })
+        .collect();
     if !carried.is_empty() {
         sections.push((
             "dependency updates".to_string(),
@@ -209,9 +226,9 @@ mod tests {
         let long = "x".repeat(1500);
         let p = plan(
             vec![
-                release("@d/a", "1.0.0", "1.0.1", &long, &["a"]),
-                release("@d/b", "1.0.0", "1.0.1", &long, &["b"]),
-                release("@d/c", "1.0.0", "1.0.1", &long, &["c"]),
+                release("@d/a", "1.0.0", "1.0.1", &format!("a{long}"), &["a"]),
+                release("@d/b", "1.0.0", "1.0.1", &format!("b{long}"), &["b"]),
+                release("@d/c", "1.0.0", "1.0.1", &format!("c{long}"), &["c"]),
             ],
             &[],
         );
@@ -256,5 +273,41 @@ mod tests {
         );
         let body = render(&p, AZURE_LIMIT);
         assert!(len(&body) <= AZURE_LIMIT, "{}", len(&body));
+    }
+
+    #[test]
+    fn packages_with_the_same_changelog_share_a_section() {
+        let p = plan(
+            vec![
+                release(
+                    "@d/web",
+                    "1.0.0",
+                    "1.0.1",
+                    "@d/ui: Fixed the focus ring.",
+                    &["fix"],
+                ),
+                release(
+                    "@d/admin",
+                    "2.0.0",
+                    "2.0.1",
+                    "@d/ui: Fixed the focus ring.",
+                    &["fix"],
+                ),
+                release("@d/ui", "0.1.0", "0.1.1", "Fixed the focus ring.", &["fix"]),
+            ],
+            &[],
+        );
+        let body = render(&p, GITHUB_LIMIT);
+        assert!(
+            body.contains(
+                "## @d/web 1.0.0 → 1.0.1, @d/admin 2.0.0 → 2.0.1\n\n@d/ui: Fixed the focus ring."
+            ),
+            "{body}"
+        );
+        assert_eq!(
+            body.matches("@d/ui: Fixed the focus ring.").count(),
+            1,
+            "{body}"
+        );
     }
 }

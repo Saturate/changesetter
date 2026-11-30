@@ -202,6 +202,7 @@ fn group(title: &str, types: &[&str]) -> ChangelogGroup {
         types: types.iter().map(|t| t.to_string()).collect(),
         pattern: None,
         skip: false,
+        from: None,
     }
 }
 
@@ -231,17 +232,22 @@ pub fn groups(config: &ChangelogConfig) -> Vec<ChangelogGroup> {
     }
 }
 
-/// The first group that takes an entry, or `None` when none does.
+/// The first group that takes an entry, or `None` when none does. `from` is
+/// the package an entry was copied from, if it was.
 pub fn find_group<'a>(
     groups: &'a [ChangelogGroup],
     kind: &str,
     summary: &str,
+    from: Option<&str>,
 ) -> Option<&'a ChangelogGroup> {
     let summary = summary.to_lowercase();
     groups.iter().find(|g| {
         // A breaking change is never left out of the changelog: `skip`
         // groups pass it on to the next group that takes it.
         !(g.skip && kind == "breaking")
+            && g.from
+                .as_deref()
+                .is_none_or(|glob| from.is_some_and(|f| glob_match(glob, f)))
             && (g.types.is_empty() || g.types.iter().any(|t| t == kind))
             && g.pattern
                 .as_ref()
@@ -468,17 +474,18 @@ mod tests {
             types: vec![],
             pattern: Some("*SECURITY*".into()),
             skip: false,
+            from: None,
         }];
         groups.extend(default_groups());
         assert_eq!(
-            find_group(&groups, "fix", "Security: patch the login").map(|g| g.title.as_str()),
+            find_group(&groups, "fix", "Security: patch the login", None).map(|g| g.title.as_str()),
             Some("Security")
         );
         assert_eq!(
-            find_group(&groups, "fix", "Patch the login").map(|g| g.title.as_str()),
+            find_group(&groups, "fix", "Patch the login", None).map(|g| g.title.as_str()),
             Some("Fixes")
         );
-        assert_eq!(find_group(&groups, "wat", "x"), None);
+        assert_eq!(find_group(&groups, "wat", "x", None), None);
     }
 
     #[test]
@@ -489,19 +496,20 @@ mod tests {
                 types: vec![],
                 pattern: Some("wip*".into()),
                 skip: true,
+                from: None,
             },
             group("Breaking changes", &["breaking"]),
         ];
         assert_eq!(
-            find_group(&groups, "breaking", "WIP: new saves").map(|g| g.title.as_str()),
+            find_group(&groups, "breaking", "WIP: new saves", None).map(|g| g.title.as_str()),
             Some("Breaking changes")
         );
         assert_eq!(
-            find_group(&groups, "fix", "WIP: typo").map(|g| g.title.as_str()),
+            find_group(&groups, "fix", "WIP: typo", None).map(|g| g.title.as_str()),
             Some("Hidden")
         );
         // With nothing else to take it, it goes to the fallback group.
-        assert_eq!(find_group(&groups[..1], "breaking", "WIP: x"), None);
+        assert_eq!(find_group(&groups[..1], "breaking", "WIP: x", None), None);
     }
 
     #[test]
@@ -617,5 +625,22 @@ mod tests {
         assert!(breaking_warning("a.md", "breaking", "game", BumpLevel::Minor).is_some());
         assert!(breaking_warning("a.md", "breaking", "game", BumpLevel::Major).is_none());
         assert!(breaking_warning("a.md", "feat", "game", BumpLevel::Minor).is_none());
+    }
+
+    #[test]
+    fn a_from_group_never_takes_a_packages_own_entry() {
+        let groups = vec![ChangelogGroup {
+            title: "From shared".into(),
+            types: vec![],
+            pattern: None,
+            skip: false,
+            from: Some("@d/*".into()),
+        }];
+        assert_eq!(find_group(&groups, "fix", "x", None), None);
+        assert_eq!(find_group(&groups, "fix", "x", Some("other")), None);
+        assert_eq!(
+            find_group(&groups, "fix", "x", Some("@d/ui")).map(|g| g.title.as_str()),
+            Some("From shared")
+        );
     }
 }

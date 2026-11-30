@@ -103,6 +103,59 @@ A cascaded package's changelog gets an entry naming each bumped package it depen
 - @acme/ui@0.0.1
 ```
 
+### Including what the dependencies changed
+
+When the dependents are what people read, such as apps whose internal packages are never published, include what actually changed instead of the version list:
+
+```toml
+[changelog]
+include_dependencies = true
+```
+
+The dependent's section then gets the entries of the changesets that caused the cascade, each named after the package it came from:
+
+```md
+## 0.1.1 - 2026-11-30
+
+Added a search page
+
+@acme/ui: Fixed the focus ring on buttons in Safari. AB#1234
+```
+
+- The cascade is followed through every package in between, so an app gets `@acme/ui`'s entries through `@acme/shell` → `@acme/forms` → `@acme/ui`.
+- Packages bumped only by the cascade add nothing of their own; only real changesets are copied.
+- A changeset that names both the dependent and the dependency appears once, as the dependent's own entry.
+- A copied entry doesn't count as a breaking change for the dependent, which only gets a patch; the warning stays with the package it came from.
+- When there's nothing to copy (a dependency moved only by a fixed group), the version list above is written instead.
+- In `--output json`, a copied entry's `from` names the package it came from.
+
+Where the copied entries go is up to [`[[changelog.groups]]`](#grouped-changelogs). Without a group for them they stay among the package's own entries, as above. A group with `from`, a glob over the package an entry came from, takes copied entries only; a package's own entries never match it. Listing only `from` groups gives their entries a heading each, after the package's own entries, which read as in an ungrouped changelog:
+
+```toml
+[changelog]
+include_dependencies = true
+
+[[changelog.groups]]
+title = "From shared packages"
+from = "*"
+```
+
+```md
+## 0.1.1 - 2026-11-30
+
+Added a search page
+
+### From shared packages
+
+@acme/ui: Fixed the focus ring on buttons in Safari. AB#1234
+```
+
+The package name stays in front of each copied entry under the heading too, so a heading for several packages still says which one changed. `from` combines with `types` and `match`, and `skip = true` leaves matching copied entries out. When any group has no `from`, or `group = true`, the changelog is grouped by type as described below: copied entries are list items with the package as their scope (`- **@acme/ui:** Fixed the focus ring`), in the first group that takes them, `from` group or not.
+
+The version PR description shows the same layout, and packages whose changelog text is identical share one section there, so a fix many apps inherit is listed once.
+
+`include_dependencies` is meant for per-package changelogs (`per_package = true`). In one shared monorepo changelog the copied entries repeat what the dependency's own section in the same file already says; under a `from` heading there, entry headings move one level down so they stay below it. In an ungrouped changelog a copied entry without a heading of its own can read as part of a heading entry above it, as any plain entry does; a `from` group or `group = true` keeps them apart.
+
 ## Changelog
 
 ```toml
@@ -120,10 +173,11 @@ none_bump_heading = "Internal"
 | `none_bump` | `"section"` | How to handle none-bump entries: `"section"` (under a heading), `"omit"` (exclude) |
 | `none_bump_heading` | `"Internal"` | Heading for none-bump entries when `none_bump = "section"` |
 | `group` | `false` | Group each version's entries by type, using the default groups |
-| `groups` | `[]` | Your own ordered groups (`[[changelog.groups]]`). Listing any turns grouping on |
+| `groups` | `[]` | Your own ordered groups (`[[changelog.groups]]`). Listing any without `from` turns grouping on |
 | `links` | `false` | Link entries to their pull request and commit, and issue references to their issues. See [Links](#links) |
 | `repo_url` | the `origin` remote | The repository's web URL for links |
 | `issue_links` | `[]` | More issue references to link (`[[changelog.issue_links]]`) |
+| `include_dependencies` | `false` | A dependency cascade copies in the entries that caused it instead of listing bumped versions. See [Including what the dependencies changed](#including-what-the-dependencies-changed) |
 
 Single-package repos always use a single root CHANGELOG.md regardless of `per_package`.
 
@@ -167,7 +221,7 @@ group = true
 | Reverts | `revert` |
 | Under the hood | `docs`, `refactor`, `test`, `ci`, `chore`, `build`, `style`, `deps` |
 
-To pick your own, list them in order. Each entry goes to the first group that takes it. A group takes an entry when the entry's type is in `types` (or `types` is left out) and its summary matches `match` (or `match` is left out). `match` is a case-insensitive glob: `*` matches any run of characters and `?` matches one. `skip = true` leaves matching entries out of the changelog, though they still count towards the bump. A breaking entry (type `breaking`) is never skipped: a `skip` group passes it on to the next group that takes it, or to "Other changes".
+To pick your own, list them in order. Each entry goes to the first group that takes it. A group takes an entry when the entry's type is in `types` (or `types` is left out), its summary matches `match` (or `match` is left out), and, for a group with `from`, the entry was copied from a matching dependency (see [Including what the dependencies changed](#including-what-the-dependencies-changed)). `match` is a case-insensitive glob: `*` matches any run of characters and `?` matches one. `skip = true` leaves matching entries out of the changelog, though they still count towards the bump. A breaking entry (type `breaking`) is never skipped: a `skip` group passes it on to the next group that takes it, or to "Other changes".
 
 ```toml
 [[changelog.groups]]

@@ -162,6 +162,7 @@ Each entry in `releases[].entries` and `none_entries` has these fields:
 | `commit` | The full hash of the latest commit that added the changeset file, or `null` when it isn't committed or a shallow clone's history doesn't reach it |
 | `author` | That commit's author name, or `null` |
 | `pr` | The pull request number that brought the changeset in, or `null`. See [Links](/configuration#links) for how it's found |
+| `from` | The dependency an entry was copied from with `include_dependencies = true`, or `null` |
 
 ```json
 {
