@@ -23,7 +23,8 @@ pub struct PlannedRelease {
     pub bump: BumpLevel,
     pub changelog: String,
     pub changesets: Vec<String>,
-    /// The entries behind `changelog`, in changeset order.
+    /// The entries behind `changelog`: the package's own in changeset
+    /// order, then any copied from dependencies, nearest dependency first.
     pub entries: Vec<ReleaseEntry>,
 }
 
@@ -150,7 +151,13 @@ impl ReleaseEntry {
         if !config.changelog.is_grouped() {
             return linker.map_or_else(|| self.body.clone(), |l| l.linkify(&self.body));
         }
-        let item = groups::render_item(&self.raw, &self.summary, self.scope.as_deref());
+        // A copied entry names its package in front of its own scope.
+        let scope = match (&self.inherited_from, &self.scope) {
+            (Some(package), Some(scope)) => Some(format!("{package} ({scope})")),
+            (Some(package), None) => Some(package.clone()),
+            (None, scope) => scope.clone(),
+        };
+        let item = groups::render_item(&self.raw, &self.summary, scope.as_deref());
         let Some(linker) = linker else {
             return item;
         };
@@ -183,10 +190,18 @@ fn release_changelog(entries: &[ReleaseEntry], config: &Config, nested: bool) ->
         if !loose.is_empty() {
             parts.push(text(loose));
         }
+        // Several groups may share a title (one per package glob); their
+        // entries go under that heading once.
+        let mut titles: Vec<&str> = Vec::new();
         for g in config.changelog.from_groups() {
+            if !titles.contains(&g.title.as_str()) {
+                titles.push(&g.title);
+            }
+        }
+        for title in titles {
             let list: Vec<&ReleaseEntry> = entries
                 .iter()
-                .filter(|e| !e.skip && e.group.as_deref() == Some(g.title.as_str()))
+                .filter(|e| !e.skip && e.group.as_deref() == Some(title))
                 .collect();
             if !list.is_empty() {
                 let mut body = text(list);
@@ -196,7 +211,7 @@ fn release_changelog(entries: &[ReleaseEntry], config: &Config, nested: bool) ->
                 if nested {
                     body = demote_entry_headings(&body);
                 }
-                parts.push(format!("{} {}\n\n{body}", "#".repeat(level), g.title));
+                parts.push(format!("{} {title}\n\n{body}", "#".repeat(level)));
             }
         }
         return parts.join("\n\n");
@@ -519,17 +534,26 @@ fn add_dependency_entries(
         .collect();
 
     for (dependent, deps) in updated {
+        // Dependencies with nothing to copy (moved by a fixed group, say)
+        // are still listed with their versions, so no bump goes unmentioned.
+        let mut listed: Vec<&String> = deps.iter().collect();
         if inline {
-            let inherited = inherited_entries(dependent, updated, &own, config);
+            let (inherited, silent) = inherited_entries(dependent, updated, &own, config);
             if !inherited.is_empty() {
                 if let Some((_, entries)) = bumps.get_mut(dependent) {
                     entries.extend(inherited);
                 }
-                continue;
+                listed = deps
+                    .iter()
+                    .filter(|d| silent.contains(d.as_str()))
+                    .collect();
+                if listed.is_empty() {
+                    continue;
+                }
             }
         }
-        let lines: Vec<String> = deps
-            .iter()
+        let lines: Vec<String> = listed
+            .into_iter()
             .filter_map(|dep| {
                 let (bump, _) = bumps.get(dep)?;
                 let version = new_version(dep, *bump, packages, pre_state);
@@ -558,41 +582,53 @@ fn is_generated(changeset: &str) -> bool {
 }
 
 /// The changeset entries behind `dependent`'s cascade: those of every
-/// package the cascade reaches from it, through any number of packages that
-/// were themselves bumped only by the cascade. Each changeset appears once,
-/// and not at all when it already names `dependent`.
-fn inherited_entries(
+/// package the cascade reaches from it, however many packages sit in
+/// between, nearest first. Each changeset appears once, and not at all when
+/// it already names `dependent`; entries with no text aren't copied. Also
+/// returns the direct dependencies whose part of the cascade has no entry
+/// to copy at all.
+fn inherited_entries<'a>(
     dependent: &str,
-    updated: &BTreeMap<String, BTreeSet<String>>,
-    own: &BTreeMap<String, Vec<ReleaseEntry>>,
+    updated: &'a BTreeMap<String, BTreeSet<String>>,
+    own: &'a BTreeMap<String, Vec<ReleaseEntry>>,
     config: &Config,
-) -> Vec<ReleaseEntry> {
+) -> (Vec<ReleaseEntry>, BTreeSet<&'a str>) {
+    let copyable = |dep: &str| -> Vec<&'a ReleaseEntry> {
+        own.get(dep)
+            .into_iter()
+            .flatten()
+            .filter(|e| !e.raw.trim().is_empty())
+            .collect()
+    };
     let mut seen: BTreeSet<&str> = own
         .get(dependent)
         .into_iter()
         .flatten()
         .map(|e| e.changeset.as_str())
         .collect();
-    let mut visited: BTreeSet<&str> = BTreeSet::from([dependent]);
-    let mut queue: std::collections::VecDeque<&str> = updated
-        .get(dependent)
-        .into_iter()
-        .flatten()
-        .map(String::as_str)
-        .collect();
     let mut out = Vec::new();
-    while let Some(dep) = queue.pop_front() {
-        if !visited.insert(dep) {
-            continue;
-        }
-        for entry in own.get(dep).into_iter().flatten() {
-            if seen.insert(entry.changeset.as_str()) {
-                out.push(attribute(entry, dep, config));
+    let mut silent = BTreeSet::new();
+    for direct in updated.get(dependent).into_iter().flatten() {
+        let mut visited: BTreeSet<&str> = BTreeSet::from([dependent]);
+        let mut queue = std::collections::VecDeque::from([direct.as_str()]);
+        let mut contributes = false;
+        while let Some(dep) = queue.pop_front() {
+            if !visited.insert(dep) {
+                continue;
             }
+            for entry in copyable(dep) {
+                contributes = true;
+                if seen.insert(entry.changeset.as_str()) {
+                    out.push(attribute(entry, dep, config));
+                }
+            }
+            queue.extend(updated.get(dep).into_iter().flatten().map(String::as_str));
         }
-        queue.extend(updated.get(dep).into_iter().flatten().map(String::as_str));
+        if !contributes {
+            silent.insert(direct.as_str());
+        }
     }
-    out
+    (out, silent)
 }
 
 /// A copy of `entry` for a dependent's changelog, naming the package it
@@ -602,25 +638,35 @@ fn attribute(entry: &ReleaseEntry, package: &str, config: &Config) -> ReleaseEnt
     let mut e = entry.clone();
     e.bump = BumpLevel::Patch;
     e.inherited_from = Some(package.to_string());
-    // The package name stays visible in every layout: as the scope of a
-    // list item when grouped by type, else in front of the text.
-    if config.changelog.is_grouped() {
-        e.scope = Some(match &entry.scope {
-            Some(scope) => format!("{package} ({scope})"),
-            None => package.to_string(),
-        });
-    } else {
+    // The package name stays visible in every layout: in front of the text
+    // here, or next to the scope when rendered as a grouped list item.
+    if !config.changelog.is_grouped() {
         e.body = prefix_first_line(&entry.body, package);
     }
     (e.group, e.skip) = place(config, &e.kind, &e.summary, Some(package));
     e
 }
 
-/// `@s/ui: Fixed it.`, or `#### @s/ui: Fixed it` for a heading.
+/// `@s/ui: Fixed it.`, or `#### @s/ui: Fixed it` for a heading. A body that
+/// starts with a list, code, a table or a quote keeps its first line as
+/// written, under `@s/ui:` on a line of its own.
 fn prefix_first_line(body: &str, package: &str) -> String {
     let Some(first) = body.lines().position(|l| !l.trim().is_empty()) else {
-        return format!("{package}:");
+        return body.to_string();
     };
+    let line = body.lines().nth(first).unwrap_or_default();
+    let trimmed = line.trim_start();
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    let starts_block = groups::list_item_text(line).is_some()
+        || indent >= 4
+        || line.starts_with('\t')
+        || ["```", "~~~", "|", ">"]
+            .iter()
+            .any(|m| trimmed.starts_with(m));
+    if starts_block {
+        let rest: Vec<&str> = body.lines().skip(first).collect();
+        return format!("{package}:\n\n{}", rest.join("\n"));
+    }
     body.lines()
         .enumerate()
         .map(|(i, line)| {
@@ -1883,6 +1929,166 @@ mod tests {
         assert_eq!(
             web(&plan).changelog,
             "#### From shared packages\n\n##### @d/forms: Fixed dates\n\nDetails"
+        );
+    }
+
+    #[test]
+    fn bodies_that_start_a_block_get_the_package_on_its_own_line() {
+        for body in [
+            "- first fix\n- second fix",
+            "```js\nconst a = 1;\n```\n\nFixed the sample.",
+            "| a | b |\n|---|---|",
+            "> Quoted note",
+            "    indented code",
+            "1. numbered",
+        ] {
+            assert_eq!(
+                prefix_first_line(body, "@d/ui"),
+                format!("@d/ui:\n\n{body}"),
+                "{body}"
+            );
+        }
+        assert_eq!(prefix_first_line("", "@d/ui"), "");
+    }
+
+    #[test]
+    fn a_copied_list_body_stays_a_list_in_the_changelog() {
+        let dir = tempfile::tempdir().unwrap();
+        let changesets = vec![make_cs(
+            &[("@d/ui", BumpLevel::Patch)],
+            "- first fix\n- second fix",
+            "list",
+        )];
+        let plan = assemble(
+            &changesets,
+            &app_chain(dir.path()),
+            &inline_config(false),
+            None,
+        );
+        let admin = plan.releases.iter().find(|r| r.name == "@d/admin").unwrap();
+        assert_eq!(admin.changelog, "@d/ui:\n\n- first fix\n- second fix");
+    }
+
+    #[test]
+    fn an_empty_body_is_not_copied_and_the_version_list_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let changesets = vec![make_cs(&[("@d/ui", BumpLevel::Patch)], "", "empty")];
+        let plan = assemble(
+            &changesets,
+            &app_chain(dir.path()),
+            &inline_config(false),
+            None,
+        );
+        let admin = plan.releases.iter().find(|r| r.name == "@d/admin").unwrap();
+        assert_eq!(
+            admin.changelog,
+            "#### Updated dependencies\n\n- @d/ui@0.0.1"
+        );
+    }
+
+    #[test]
+    fn a_dependency_with_nothing_to_copy_is_still_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let packages = vec![
+            npm_pkg(dir.path(), "@d/ui", "0.1.0", &[]),
+            npm_pkg(dir.path(), "@d/core", "0.1.0", &[]),
+            npm_pkg(dir.path(), "@d/forms", "0.1.0", &[]),
+            npm_pkg(dir.path(), "@d/web", "0.1.0", &["@d/forms", "@d/ui"]),
+        ];
+        let mut config = inline_config(false);
+        config.groups.insert(
+            "core".to_string(),
+            crate::config::GroupConfig {
+                fixed: vec!["@d/ui".to_string(), "@d/core".to_string()],
+                linked: vec![],
+            },
+        );
+        let changesets = vec![
+            make_cs(&[("@d/core", BumpLevel::Patch)], "Core fix", "core"),
+            make_cs(&[("@d/forms", BumpLevel::Patch)], "Forms fix", "forms"),
+        ];
+        let plan = assemble(&changesets, &packages, &config, None);
+        assert_eq!(
+            web(&plan).changelog,
+            "@d/forms: Forms fix\n\n#### Updated dependencies\n\n- @d/ui@0.1.1"
+        );
+    }
+
+    #[test]
+    fn from_groups_sharing_a_title_list_each_entry_once() {
+        let mut config = inline_config(false);
+        config.changelog.groups = vec![
+            from_group("Shared", "@d/ui", &[], false),
+            from_group("Shared", "@d/forms", &[], false),
+        ];
+        let plan = web_with_own_and_inherited(&config);
+        assert_eq!(
+            web(&plan).changelog,
+            "Added a search page\n\n### Shared\n\n@d/forms: Fixed date parsing\n\n@d/ui: Fixed the focus ring"
+        );
+    }
+
+    #[test]
+    fn a_copied_entry_keeps_its_own_scope_in_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cs = make_cs(&[("@d/ui", BumpLevel::Patch)], "Fixed the ring", "focus");
+        cs.kind = Some("fix".to_string());
+        cs.scope = Some("button".to_string());
+        let plan = assemble(&[cs], &app_chain(dir.path()), &inline_config(true), None);
+        let admin = plan.releases.iter().find(|r| r.name == "@d/admin").unwrap();
+        assert_eq!(admin.entries[0].to_json()["scope"], "button");
+        assert!(
+            admin
+                .changelog
+                .contains("- **@d/ui (button):** Fixed the ring"),
+            "{}",
+            admin.changelog
+        );
+    }
+
+    #[test]
+    fn a_dependency_cycle_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let packages = vec![
+            npm_pkg(dir.path(), "a", "1.0.0", &["b"]),
+            npm_pkg(dir.path(), "b", "1.0.0", &["a"]),
+            npm_pkg(dir.path(), "app", "1.0.0", &["a"]),
+        ];
+        let changesets = vec![make_cs(&[("b", BumpLevel::Patch)], "B fix", "b")];
+        let plan = assemble(&changesets, &packages, &inline_config(false), None);
+        let app = plan.releases.iter().find(|r| r.name == "app").unwrap();
+        assert_eq!(app.changelog, "b: B fix");
+    }
+
+    #[test]
+    fn none_bump_changesets_of_a_dependency_are_not_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let changesets = vec![
+            make_cs(&[("@d/ui", BumpLevel::Patch)], "Ui fix", "fix"),
+            make_cs(&[("@d/ui", BumpLevel::None)], "Ui CI tweak", "ci"),
+        ];
+        let plan = assemble(
+            &changesets,
+            &app_chain(dir.path()),
+            &inline_config(false),
+            None,
+        );
+        let admin = plan.releases.iter().find(|r| r.name == "@d/admin").unwrap();
+        assert_eq!(admin.changelog, "@d/ui: Ui fix");
+    }
+
+    #[test]
+    fn copied_entries_get_issue_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = inline_config(false);
+        config.changelog.links = true;
+        config.changelog.repo_url = Some("https://github.com/o/r".to_string());
+        let changesets = vec![make_cs(&[("@d/ui", BumpLevel::Patch)], "Fixed #12", "fix")];
+        let plan = assemble(&changesets, &app_chain(dir.path()), &config, None);
+        let admin = plan.releases.iter().find(|r| r.name == "@d/admin").unwrap();
+        assert_eq!(
+            admin.changelog,
+            "@d/ui: Fixed [#12](https://github.com/o/r/issues/12)"
         );
     }
 }

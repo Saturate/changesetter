@@ -310,4 +310,20 @@ mod tests {
             "{body}"
         );
     }
+
+    #[test]
+    fn merged_sections_are_cut_and_named_together() {
+        let shared = "x".repeat(2500);
+        let p = plan(
+            vec![
+                release("@d/own", "1.0.0", "1.1.0", &"y".repeat(2500), &["own"]),
+                release("@d/web", "1.0.0", "1.0.1", &shared, &["fix"]),
+                release("@d/admin", "1.0.0", "1.0.1", &shared, &["fix"]),
+            ],
+            &[],
+        );
+        let body = render(&p, AZURE_LIMIT);
+        assert!(len(&body) <= AZURE_LIMIT);
+        assert!(body.contains("Not shown: @d/web, @d/admin."), "{body}");
+    }
 }

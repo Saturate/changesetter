@@ -125,8 +125,9 @@ Added a search page
 - The cascade is followed through every package in between, so an app gets `@acme/ui`'s entries through `@acme/shell` → `@acme/forms` → `@acme/ui`.
 - Packages bumped only by the cascade add nothing of their own; only real changesets are copied.
 - A changeset that names both the dependent and the dependency appears once, as the dependent's own entry.
-- A copied entry doesn't count as a breaking change for the dependent, which only gets a patch; the warning stays with the package it came from.
-- When there's nothing to copy (a dependency moved only by a fixed group), the version list above is written instead.
+- A copied entry doesn't raise the breaking-change warning for the dependent, which only gets a patch; the warning stays with the package it came from. In a grouped changelog it's still listed under the group its type picks, "Breaking changes" included, since that is what changed in the dependency.
+- A dependency with nothing to copy (moved only by a fixed group, or whose changesets have no text) is listed with its new version under "Updated dependencies", next to any copied entries.
+- A body that starts with a list, code, a table or a quote gets the package name on a line of its own above it, so the block stays intact.
 - In `--output json`, a copied entry's `from` names the package it came from.
 
 Where the copied entries go is up to [`[[changelog.groups]]`](#grouped-changelogs). Without a group for them they stay among the package's own entries, as above. A group with `from`, a glob over the package an entry came from, takes copied entries only; a package's own entries never match it. Listing only `from` groups gives their entries a heading each, after the package's own entries, which read as in an ungrouped changelog:
@@ -154,7 +155,7 @@ The package name stays in front of each copied entry under the heading too, so a
 
 The version PR description shows the same layout, and packages whose changelog text is identical share one section there, so a fix many apps inherit is listed once.
 
-`include_dependencies` is meant for per-package changelogs (`per_package = true`). In one shared monorepo changelog the copied entries repeat what the dependency's own section in the same file already says; under a `from` heading there, entry headings move one level down so they stay below it. In an ungrouped changelog a copied entry without a heading of its own can read as part of a heading entry above it, as any plain entry does; a `from` group or `group = true` keeps them apart.
+`include_dependencies` is meant for per-package changelogs (`per_package = true`). In one shared monorepo changelog the copied entries repeat what the dependency's own section in the same file already says; under a `from` heading there, entry headings move one level down so they stay below it. In an ungrouped changelog a copied entry without a heading of its own can read as part of a heading entry above it, as any plain entry does; a `from` group or `group = true` keeps them apart. Notes written by hand under `## Unreleased` move to the end of the next version's section, after any `from` or type group, as they do in any grouped changelog.
 
 ## Changelog
 
