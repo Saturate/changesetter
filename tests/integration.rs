@@ -2442,7 +2442,10 @@ fn doc_config_examples_keep_top_level_keys_top_level() {
         ("README.md", "## Package detection"),
         ("docs/content/docs/configuration.mdx", "## Full example"),
     ] {
-        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        // Windows checkouts may have CRLF line endings.
+        let text = std::fs::read_to_string(root.join(file))
+            .unwrap()
+            .replace("\r\n", "\n");
         let section = &text[text.find(heading).unwrap()..];
         let start = section.find("```toml\n").unwrap() + "```toml\n".len();
         let toml = &section[start..start + section[start..].find("```").unwrap()];
