@@ -19,6 +19,9 @@ pub enum ChangesetterError {
     )]
     UncoveredPackages { packages: Vec<String>, base: String },
 
+    #[error("ignore entries match no package: {}; ignore takes package names, not paths", entries.join(", "))]
+    UnmatchedIgnore { entries: Vec<String> },
+
     #[error("unknown bump level \"{level}\" in changeset {path}")]
     UnknownBumpLevel { level: String, path: PathBuf },
 

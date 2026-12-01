@@ -2432,3 +2432,23 @@ fn dependency_entries_case(extra: &str) -> String {
     );
     web
 }
+
+/// The config examples in the README and docs: top-level keys written after a
+/// `[table]` header land inside that table, where nothing reads them.
+#[test]
+fn doc_config_examples_keep_top_level_keys_top_level() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (file, heading) in [
+        ("README.md", "## Package detection"),
+        ("docs/content/docs/configuration.mdx", "## Full example"),
+    ] {
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        let section = &text[text.find(heading).unwrap()..];
+        let start = section.find("```toml\n").unwrap() + "```toml\n".len();
+        let toml = &section[start..start + section[start..].find("```").unwrap()];
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("changesetter.toml"), toml).unwrap();
+        let config = changesetter::config::Config::load(dir.path()).unwrap();
+        assert!(!config.ignore.is_empty(), "{file}: ignore isn't top-level");
+    }
+}

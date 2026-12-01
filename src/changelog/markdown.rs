@@ -6,17 +6,30 @@
 //! actions/release/release-notes.sh) read plain lines, so they stay linear and
 //! read old changelogs the same way they always have.
 
+/// The width of a line's leading spaces and tabs in columns, with tabs
+/// stopping at multiples of 4 as CommonMark counts them, and the byte offset
+/// where its text starts.
+pub(crate) fn indent_width(line: &str) -> (usize, usize) {
+    indent_width_from(line, 0)
+}
+
 /// A fence line: up to 3 spaces of indent, then 3 or more backticks or
 /// tildes. A backtick fence's info string can't contain a backtick. Returns
 /// the character, the run length, and whether nothing follows the run (only
 /// such a line can close a fence).
 pub(crate) fn fence_marker(line: &str) -> Option<(char, usize, bool)> {
+    fence_marker_at(line, 0)
+}
+
+/// `fence_marker` for a line inside a list item whose content starts at
+/// column `margin`: the 3 spaces of indent count from there.
+fn fence_marker_at(line: &str, margin: usize) -> Option<(char, usize, bool)> {
     let line = line.trim_end_matches(['\n', '\r']);
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    if indent > 3 {
+    let (cols, start) = indent_width(line);
+    if cols < margin || cols - margin > 3 {
         return None;
     }
-    let rest = &line[indent..];
+    let rest = &line[start..];
     let c = rest.chars().next().filter(|c| *c == '`' || *c == '~')?;
     let run = rest.chars().take_while(|x| *x == c).count();
     if run < 3 {
@@ -29,27 +42,170 @@ pub(crate) fn fence_marker(line: &str) -> Option<(char, usize, bool)> {
     Some((c, run, info.trim_matches([' ', '\t']).is_empty()))
 }
 
-/// One pass over the lines: which are fenced code (fence lines and what's
-/// between them), and the opening fence still open at the end, if any. An
-/// unclosed fence runs to the end, as CommonMark reads it.
-fn scan(lines: &[&str]) -> (Vec<bool>, Option<(char, usize)>) {
-    let mut code = vec![false; lines.len()];
-    let mut open: Option<(char, usize)> = None;
-    for (i, line) in lines.iter().enumerate() {
-        match (open, fence_marker(line)) {
-            (Some((c, len)), Some((m, run, true))) if m == c && run >= len => {
-                open = None;
-                code[i] = true;
-            }
-            (Some(_), _) => code[i] = true,
-            (None, Some((c, run, _))) => {
-                open = Some((c, run));
-                code[i] = true;
-            }
-            _ => {}
+/// A list item's marker at the start of `text`, which sits at column `col`:
+/// the column where the item's content starts and the byte offset of that
+/// content in `text`. One to four columns of spaces or tabs after the marker
+/// belong to it; with more, the content is indented code and only one does.
+/// A thematic break ("* * *", "- - -") isn't an item.
+fn list_item_content(text: &str, col: usize) -> Option<(usize, usize)> {
+    let line = text.trim_end_matches(['\n', '\r']);
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    let marker = match line.as_bytes().first()? {
+        b'-' | b'*' | b'+' if is_thematic_break(line) => return None,
+        b'-' | b'*' | b'+' => 1,
+        _ if (1..=9).contains(&digits) && line[digits..].starts_with(['.', ')']) => digits + 1,
+        _ => return None,
+    };
+    let after = &line[marker..];
+    let start = col + marker;
+    if after.is_empty() {
+        return Some((start + 1, line.len()));
+    }
+    let (end, bytes) = indent_width_from(after, start);
+    match end - start {
+        0 => None,
+        _ if bytes == after.len() => Some((start + 1, line.len())),
+        1..=4 => Some((end, marker + bytes)),
+        // Indented code in the item: only one column goes with the marker.
+        // The offset stops at the marker, since a tab can't be split, so the
+        // text after it still reads as indented, not as a fence.
+        _ => Some((start + 1, marker)),
+    }
+}
+
+/// A heading, thematic break or block quote: a line, without its indent,
+/// that starts a block other than a paragraph and can't continue one lazily.
+fn starts_non_paragraph(text: &str) -> bool {
+    atx_heading(text.trim_end_matches(['\n', '\r'])).is_some()
+        || is_thematic_break(text)
+        || text.starts_with('>')
+}
+
+/// A thematic break without its indent: 3 or more `-`, `*` or `_`, all the
+/// same, with only spaces or tabs between them.
+fn is_thematic_break(text: &str) -> bool {
+    let text = text.trim_matches([' ', '\t', '\r', '\n']);
+    let Some(c) = text.bytes().next().filter(|c| b"-*_".contains(c)) else {
+        return false;
+    };
+    text.bytes().filter(|b| *b == c).count() >= 3
+        && text.bytes().all(|b| b == c || b == b' ' || b == b'\t')
+}
+
+/// `indent_width` for text that starts at column `col`: the column its
+/// leading spaces and tabs reach, and their length in bytes.
+fn indent_width_from(text: &str, col: usize) -> (usize, usize) {
+    let mut cols = col;
+    for (i, c) in text.char_indices() {
+        match c {
+            ' ' => cols += 1,
+            '\t' => cols += 4 - cols % 4,
+            _ => return (cols, i),
         }
     }
-    (code, open)
+    (cols, text.len())
+}
+
+/// One pass over the lines: which are fenced code (fence lines and what's
+/// between them), and the opening fence still open at the end outside any
+/// list item, if any. An unclosed fence runs to the end, as CommonMark reads
+/// it, unless it's in a list item and the item ends.
+///
+/// List items are followed so a fence inside one is found by its indent from
+/// the item's content, not from the margin: under "- " a fence indented 4
+/// spaces or a tab is still a fence.
+fn scan(lines: &[&str]) -> (Vec<bool>, Option<(char, usize)>) {
+    let mut code = vec![false; lines.len()];
+    // Content columns of the list items the current line is inside.
+    let mut items: Vec<usize> = Vec::new();
+    // Whether the last line was paragraph text, which a less indented line
+    // can continue lazily without ending the item it's in.
+    let mut in_para = false;
+    // Whether the innermost item has had no content yet. An item can start
+    // with at most one blank line, so such an item ends at a blank line.
+    let mut empty_item = false;
+    // The open fence: its character, run length and the margin it's under.
+    let mut open: Option<(char, usize, usize)> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let blank = line.trim_matches([' ', '\t', '\r', '\n']).is_empty();
+        let (cols, start) = indent_width(line);
+        if let Some((c, len, margin)) = open {
+            if blank || cols >= margin {
+                code[i] = true;
+                if let Some((m, run, true)) = fence_marker_at(line, margin)
+                    && m == c
+                    && run >= len
+                {
+                    open = None;
+                }
+                continue;
+            }
+            // Text left of the item's content ends the item and its fence.
+            open = None;
+            in_para = false;
+        }
+        if blank {
+            in_para = false;
+            if empty_item {
+                items.pop();
+                empty_item = false;
+            }
+            continue;
+        }
+        empty_item = false;
+        let text = &line[start..];
+        let other_block = cols < 4 && starts_non_paragraph(text);
+        // Only paragraph text can sit left of an item's content and stay in
+        // it; anything else there, a list marker included, ends the items
+        // it's left of.
+        if !in_para
+            || other_block
+            || fence_marker_at(line, 0).is_some()
+            || list_item_content(text, cols).is_some()
+        {
+            items.retain(|m| *m <= cols);
+        }
+        let mut margin = items.last().copied().unwrap_or(0);
+        if let Some((c, run, _)) = fence_marker_at(line, margin) {
+            open = Some((c, run, margin));
+            code[i] = true;
+            in_para = false;
+            continue;
+        }
+        // Markers can follow each other on one line: "- - item".
+        let (mut col, mut offset) = (cols, start);
+        let mut item = false;
+        while col >= margin
+            && col - margin <= 3
+            && let Some((content, len)) = list_item_content(&line[offset..], col)
+        {
+            items.retain(|m| *m <= col);
+            items.push(content);
+            margin = content;
+            item = true;
+            offset += len;
+            col = content;
+        }
+        if item {
+            // A fence can open on the item's own line: "- ```".
+            if let Some((c, run, _)) = fence_marker_at(&line[offset..], 0) {
+                open = Some((c, run, margin));
+                code[i] = true;
+                in_para = false;
+                continue;
+            }
+            let rest = &line[offset..];
+            empty_item = rest.trim().is_empty();
+            in_para = !empty_item && !starts_non_paragraph(rest);
+        } else {
+            in_para = !other_block && cols < margin + 4;
+        }
+    }
+    // A fence inside a list item ends with the item, which the next entry
+    // or heading at the margin ends. Closing it at the margin instead would
+    // end the item and open a new fence there that runs to the end.
+    let unclosed = open.filter(|(_, _, margin)| *margin == 0);
+    (code, unclosed.map(|(c, run, _)| (c, run)))
 }
 
 /// Per line of `text` (split after each '\n'), whether it's fenced code.
@@ -325,5 +481,96 @@ mod tests {
             vec![true, true, true, true]
         );
         assert_eq!(fenced_lines("```\n## a\n"), vec![true, true]);
+    }
+
+    #[test]
+    fn blocks_left_of_an_item_end_it() {
+        // The item ended, so these later fences are top-level, unclosed, and
+        // get closed.
+        for body in [
+            "- ```\n  x\ntext\n  ```\n  y\n",
+            "- a\n# Title\n  ```\n  x\n",
+            "- a\n* * *\n  ```\n  x\n",
+            "- a\n> quote\n  ```\n  x\n",
+        ] {
+            assert!(demote_headings(body).ends_with("\n```\n"), "{body:?}");
+        }
+        // After a closed fence no paragraph is open, so "text" ends the item.
+        assert!(fenced_lines("- a\n  ```\n  y\n  ```\ntext\n  ```\ncode #12\n  ```\n")[6]);
+        // Paragraph text continues lazily and keeps the item open.
+        assert_eq!(
+            fenced_lines("- a\nlazy\n\n  ```\n  x\n  ```\n"),
+            [false, false, false, true, true, true]
+        );
+        // An empty item followed by a blank line ends there.
+        assert!(demote_headings("- \n\n  ```\n  x #1\n").ends_with("\n```\n"));
+        // Only paragraph text continues lazily, not a heading in an item.
+        assert!(demote_headings("- # Title\ntext\n  ```\n  x\n").ends_with("\n```\n"));
+        // A sibling marker after a nested item's paragraph starts an item.
+        assert_eq!(
+            fenced_lines("- a\n  - b\n- ```sh\n  # comment #4\n  ```\n"),
+            [false, false, true, true, true]
+        );
+        // A tab and more after the marker is indented code, not a fence.
+        assert_eq!(fenced_lines("-\t  ```\n  # not code\n"), [false, false]);
+        // A nested item on the same line.
+        assert_eq!(
+            fenced_lines("- - ```\n    x\n    ```\n"),
+            [true, true, true]
+        );
+    }
+
+    #[test]
+    fn an_unclosed_fence_in_a_list_item_is_left_to_the_item() {
+        // A closing fence at column 0 would end the item and open a fence
+        // that turns the rest of the changelog into code.
+        for body in [
+            "- item\n\n    ```\n    x\n",
+            "- item\n\n\t```\n\tx\n",
+            "- item\n\n  ```\n  x\n",
+        ] {
+            assert_eq!(demote_headings(body), body, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn fences_in_list_items_count_from_the_item_content() {
+        let fenced = |t: &str| {
+            fenced_lines(t)
+                .iter()
+                .map(|f| u8::from(*f))
+                .collect::<Vec<_>>()
+        };
+        // A tab or 4 spaces under "- " is 2 columns into the item's content.
+        assert_eq!(fenced("- item\n\n\t```\n\tx\n\t```\n"), [0, 0, 1, 1, 1]);
+        assert_eq!(
+            fenced("- item\n\n    ```\n    x\n    ```\n"),
+            [0, 0, 1, 1, 1]
+        );
+        assert_eq!(
+            fenced("10. item\n\n     ```\n     x\n     ```\n"),
+            [0, 0, 1, 1, 1]
+        );
+        assert_eq!(
+            fenced("- a\n  - b\n\n      ```\n      x\n      ```\n"),
+            [0, 0, 0, 1, 1, 1]
+        );
+        assert_eq!(fenced("- ```\n  x\n  ```\nafter\n"), [1, 1, 1, 0]);
+        // 4 columns past the content is indented code, not a fence.
+        assert_eq!(fenced("- item\n\n      ```\n      x\n"), [0, 0, 0, 0]);
+        // Without a list, a tab or 4 spaces is indented code.
+        assert_eq!(fenced("\t```\nx\n"), [0, 0]);
+        // A fence the item never closes ends with the item.
+        assert_eq!(fenced("- item\n\n  ```\n  x\n\ntext\n"), [0, 0, 1, 1, 1, 0]);
+        // A tab after the marker, and a thematic break that isn't an item.
+        assert_eq!(fenced("-\titem\n\n\t```\n\tx\n\t```\n"), [0, 0, 1, 1, 1]);
+        assert_eq!(fenced("* * *\n\n    ```\n  x\n"), [0, 0, 0, 0]);
+        assert_eq!(fenced("- - -\n\n  ```\n"), [0, 0, 1]);
+        assert_eq!(
+            fenced("- item\r\n\r\n    ```\r\n    x\r\n    ```\r\n"),
+            [0, 0, 1, 1, 1]
+        );
+        // After the list ends, fences count from the margin again.
+        assert_eq!(fenced("- item\n\ntext\n\n    ```\n"), [0, 0, 0, 0, 0]);
     }
 }

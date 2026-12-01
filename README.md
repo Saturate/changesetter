@@ -84,12 +84,13 @@ changesetter walks the repo (via `git ls-files`) and detects packages from manif
 No config needed for single-package repos. For monorepos, auto-detection finds all packages. Override with `changesetter.toml` if needed:
 
 ```toml
+# Top-level keys go before the first [table]; after one, TOML reads them as part of it.
+ignore = ["example-app", "internal-tools"]   # package names, not paths
+
 [[package]]
 name = "mylib"
 path = "crates/mylib"
 type = "cargo"
-
-ignore = ["examples", "internal-tools"]
 
 [changelog]
 per_package = true

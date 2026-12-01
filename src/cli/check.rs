@@ -19,7 +19,8 @@ pub struct CheckArgs {
     pub output: Option<String>,
 
     /// Fail, rather than warn, when files under a package changed since
-    /// --base and no changeset on the branch names that package
+    /// --base and no changeset on the branch names that package, or when an
+    /// `ignore` entry matches no package
     #[arg(long, requires = "base")]
     pub strict: bool,
 }
@@ -54,6 +55,19 @@ pub fn run_in(repo_root: &Path, args: &CheckArgs) -> anyhow::Result<()> {
         anyhow::bail!(ChangesetterError::NoChangesets);
     }
 
+    for u in &review.unmatched_ignores {
+        match &u.package_at_path {
+            Some(name) => eprintln!(
+                "warning: ignore entry \"{}\" matches no package name; ignore takes package names, and the package at that path is \"{name}\"",
+                u.entry
+            ),
+            None => eprintln!(
+                "warning: ignore entry \"{}\" matches no package name, so it ignores nothing",
+                u.entry
+            ),
+        }
+    }
+
     // A name `version` can't resolve passes a PR gate that doesn't check it,
     // then fails the version PR on main for everyone.
     if let Some(first) = review.unknown.first() {
@@ -78,10 +92,20 @@ pub fn run_in(repo_root: &Path, args: &CheckArgs) -> anyhow::Result<()> {
             packages: review.uncovered.clone(),
             base: base.to_string(),
         };
-        if args.strict {
+        if args.strict && review.unmatched_ignores.is_empty() {
             anyhow::bail!(err);
         }
+        // With unmatched ignores too, --strict fails on those below.
         eprintln!("warning: {err}");
+    }
+    if args.strict && !review.unmatched_ignores.is_empty() {
+        anyhow::bail!(ChangesetterError::UnmatchedIgnore {
+            entries: review
+                .unmatched_ignores
+                .iter()
+                .map(|u| u.entry.clone())
+                .collect(),
+        });
     }
     Ok(())
 }
@@ -101,6 +125,8 @@ struct Review {
     /// branch names. A cascade or a deliberate `none` changeset can cover a
     /// change, so this is a warning unless --strict.
     uncovered: Vec<String>,
+    /// `ignore` entries that match no package.
+    unmatched_ignores: Vec<crate::package::detector::UnmatchedIgnore>,
 }
 
 /// Package detection only runs when there is a changeset to check against
@@ -119,7 +145,8 @@ fn review(repo_root: &Path, found: &[Found], base: Option<&str>) -> anyhow::Resu
     let only_deletions = changesets.is_empty();
 
     let config = crate::config::Config::load(repo_root)?;
-    let packages = crate::package::detector::detect_packages(repo_root, &config)?;
+    let (packages, unmatched_ignores) =
+        crate::package::detector::detect_with_ignore_report(repo_root, &config)?;
     let known: Vec<String> = packages.iter().map(|p| p.name.clone()).collect();
 
     // `default` is the package in a single-package repo; `version` resolves
@@ -181,6 +208,7 @@ fn review(repo_root: &Path, found: &[Found], base: Option<&str>) -> anyhow::Resu
         known,
         unknown,
         uncovered,
+        unmatched_ignores,
     })
 }
 
@@ -362,6 +390,11 @@ fn json_report(found: &[Found], review: &Review) -> serde_json::Value {
         "bumps": max_bumps(found),
         "unknown_packages": unknown,
         "uncovered": review.uncovered,
+        "unmatched_ignores": review
+            .unmatched_ignores
+            .iter()
+            .map(|u| serde_json::json!({"entry": u.entry, "package_at_path": u.package_at_path}))
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -596,6 +629,7 @@ mod tests {
                 "bumps": {"mylib": "minor", "other": "minor"},
                 "unknown_packages": [],
                 "uncovered": [],
+                "unmatched_ignores": [],
             })
         );
     }
@@ -748,7 +782,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             find(dir.path(), Some("main")),
-            serde_json::json!({"changesets": [], "bumps": {}, "unknown_packages": [], "uncovered": []})
+            serde_json::json!({"changesets": [], "bumps": {}, "unknown_packages": [], "uncovered": [], "unmatched_ignores": []})
         );
     }
 
@@ -1101,6 +1135,37 @@ mylib: patch
         assert!(
             err.to_string().contains(
                 "a package changed since main but no changeset on this branch names it: other"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn ignore_entries_matching_no_package_warn_and_fail_strict() {
+        let dir = feature_branch();
+        std::fs::write(
+            dir.path().join("changesetter.toml"),
+            "ignore = [\"other\", \"mylib/\", \"typo\"]\n",
+        )
+        .unwrap();
+        write_changeset(dir.path(), "fix.md");
+        commit_all(dir.path(), "ignore by path");
+
+        let report = find(dir.path(), Some("main"));
+        assert_eq!(
+            report["unmatched_ignores"],
+            serde_json::json!([
+                {"entry": "mylib/", "package_at_path": "mylib"},
+                {"entry": "typo", "package_at_path": null},
+            ])
+        );
+        assert!(check_json(dir.path(), false).is_ok());
+
+        let err = check_json(dir.path(), true).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<ChangesetterError>(),
+                Some(ChangesetterError::UnmatchedIgnore { entries }) if entries == &["mylib/", "typo"]
             ),
             "{err}"
         );

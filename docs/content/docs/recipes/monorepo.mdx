@@ -80,7 +80,7 @@ If `core-lib` bumps from `1.0.0` to `1.1.0` and `my-api` depends on `core-lib`, 
 
 ## Ignoring packages
 
-Exclude auto-detected packages from versioning:
+Exclude auto-detected packages from versioning by package name, not path. Put `ignore` before the first `[table]` header:
 
 ```toml
 ignore = ["examples", "test-fixtures"]
