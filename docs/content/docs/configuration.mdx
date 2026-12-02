@@ -89,10 +89,18 @@ update_internal_dependencies = "patch"
 | Value | Behavior |
 |---|---|
 | `"patch"` | Always bump dependents by at least patch |
-| `"minor"` | Only bump if the dependency range breaks (treated as `"patch"` in current version) |
+| `"minor"` | Meant to bump only when the dependency range breaks. Ranges aren't read yet, so it works like `"patch"` |
 | `"none"` | Don't cascade (default) |
 
 Dependencies are detected from manifest files: `[dependencies]` in Cargo.toml, `dependencies`/`devDependencies` in package.json, `dependencies` in Chart.yaml.
+
+A cascade bumps the dependent's own version and writes its changelog entry. It doesn't change the version range the dependent declares. If `core` goes from 1.0.0 to 2.0.0 and `app` requires `core` at `^1.0.0`, `app` gets a patch bump and still requires `^1.0.0`:
+
+- Cargo then fails to build `app`, because the `version` next to a `path` dependency no longer matches.
+- npm stops linking the workspace copy of `core` and installs 1.x from the registry instead.
+- Helm keeps the old range in `Chart.yaml` until you change it.
+
+So when a release breaks a range, update the dependents' ranges in the same PR as the changeset. In npm workspaces, a `workspace:` range (pnpm, Yarn and Bun) always matches the local copy and becomes the released version on publish.
 
 A cascaded package's changelog gets an entry naming each bumped package it depends on with its new version:
 

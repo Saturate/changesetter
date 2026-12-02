@@ -18,6 +18,8 @@ changesetter auto-detects packages by scanning for known manifest files using `g
 | `Chart.yaml` | Helm | `name` | `version` |
 | `project.godot` | Godot | `config/name` under `[application]` | `config/version` under `[application]` |
 
+Dependency cascades read dependencies from Cargo.toml (`[dependencies]`), package.json (`dependencies` and `devDependencies`) and Chart.yaml (`dependencies`). They bump the dependent's version but leave the range it declares unchanged. See [Dependency cascading](/configuration#dependency-cascading).
+
 ## Cargo
 
 Detects single crates and workspaces. When a Cargo.toml has `workspace.package.version`, the workspace is treated as a single package by default. A virtual workspace root without that version is skipped; its member crates are still detected.
