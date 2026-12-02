@@ -18,7 +18,7 @@ changesetter auto-detects packages by scanning for known manifest files using `g
 | `Chart.yaml` | Helm | `name` | `version` |
 | `project.godot` | Godot | `config/name` under `[application]` | `config/version` under `[application]` |
 
-Dependency cascades read dependencies from Cargo.toml (`[dependencies]`), package.json (`dependencies` and `devDependencies`) and Chart.yaml (`dependencies`). They bump the dependent's version but leave the range it declares unchanged. See [Dependency cascading](/configuration#dependency-cascading).
+Only the Cargo, Node and Helm adapters read dependencies, so only those packages take part in dependency cascades. A cascade bumps the dependent's version but leaves the range it declares unchanged. See [Dependency cascading](/configuration#dependency-cascading).
 
 ## Cargo
 
