@@ -527,6 +527,10 @@ mod tests {
             "<a href=\"u\">#13</a>",
             "Para\n\n    code #19\n",
             "- item\n\n      code #23\n",
+            "- item\n\n\t```\n\t#24\n\t```\n",
+            "- item\n\n    ```\n    #25\n    ```\n",
+            "- a\n  - b\n\n      ~~~\n      #26\n      ~~~\n",
+            "- ```\n  #27\n  ```\n",
         ] {
             assert_eq!(l.linkify(text), text, "{text:?}");
         }

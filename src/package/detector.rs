@@ -15,6 +15,55 @@ use crate::package::types::Package;
 const EXCLUDED_DIRS: &[&str] = &["node_modules", "target", ".git", "vendor", "dist", "build"];
 
 pub fn detect_packages(repo_root: &Path, config: &Config) -> anyhow::Result<Vec<Package>> {
+    Ok(detect_with_ignore_report(repo_root, config)?.0)
+}
+
+/// An `ignore` entry that matches no package, and the name of the package
+/// whose directory it names, when it's a path rather than a name.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnmatchedIgnore {
+    pub entry: String,
+    pub package_at_path: Option<String>,
+}
+
+/// `detect_packages`, plus the `ignore` entries that matched nothing. Those
+/// are silent otherwise: a path or a typo ignores nothing, and the package
+/// still gets versioned and released.
+pub fn detect_with_ignore_report(
+    repo_root: &Path,
+    config: &Config,
+) -> anyhow::Result<(Vec<Package>, Vec<UnmatchedIgnore>)> {
+    let packages = detect_all(repo_root, config)?;
+    let unmatched = config
+        .ignore
+        .iter()
+        .filter(|entry| {
+            !packages
+                .keys()
+                .any(|name| crate::config::glob_match(entry, name))
+        })
+        .map(|entry| {
+            let wanted = entry.replace('\\', "/");
+            let wanted = wanted.trim_start_matches("./").trim_end_matches('/');
+            let wanted = if wanted.is_empty() { "." } else { wanted };
+            let package_at_path = packages
+                .values()
+                .find(|p| crate::cli::status::repo_relative(repo_root, &p.path) == wanted)
+                .map(|p| p.name.clone());
+            UnmatchedIgnore {
+                entry: entry.clone(),
+                package_at_path,
+            }
+        })
+        .collect();
+    let packages = packages
+        .into_values()
+        .filter(|p| !config.is_ignored(&p.name))
+        .collect();
+    Ok((packages, unmatched))
+}
+
+fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<BTreeMap<String, Package>> {
     let manifest_dirs = find_manifest_dirs(repo_root)?;
 
     let adapters: Vec<(&[&str], Box<dyn Adapter>)> = vec![
@@ -68,9 +117,7 @@ pub fn detect_packages(repo_root: &Path, config: &Config) -> anyhow::Result<Vec<
         }
     }
 
-    packages.retain(|name, _| !config.is_ignored(name));
-
-    Ok(packages.into_values().collect())
+    Ok(packages)
 }
 
 fn find_manifest_dirs(repo_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
@@ -281,6 +328,55 @@ mod tests {
         let pkgs = detect_packages(dir.path(), &config).unwrap();
         assert_eq!(pkgs.len(), 1);
         assert_eq!(pkgs[0].name, "mylib");
+    }
+
+    #[test]
+    fn ignore_entries_that_match_nothing_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        init_git(dir.path());
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"mylib\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("tools/gen")).unwrap();
+        std::fs::write(
+            dir.path().join("tools/gen/Cargo.toml"),
+            "[package]\nname = \"codegen\"\nversion = \"0.0.0\"\n",
+        )
+        .unwrap();
+        git_add_all(dir.path());
+
+        let config = Config {
+            ignore: [
+                "mylib",
+                "*gen",
+                "tools/gen",
+                "./tools/gen/",
+                "tools\\gen",
+                "./",
+                "typo",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Default::default()
+        };
+        let (pkgs, unmatched) = detect_with_ignore_report(dir.path(), &config).unwrap();
+        assert!(pkgs.is_empty());
+        let at = |entry: &str, pkg: Option<&str>| UnmatchedIgnore {
+            entry: entry.into(),
+            package_at_path: pkg.map(String::from),
+        };
+        assert_eq!(
+            unmatched,
+            [
+                at("tools/gen", Some("codegen")),
+                at("./tools/gen/", Some("codegen")),
+                at("tools\\gen", Some("codegen")),
+                at("./", Some("mylib")),
+                at("typo", None),
+            ]
+        );
     }
 
     const GODOT_PROJECT: &str = "; Engine configuration file.

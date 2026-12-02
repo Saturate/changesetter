@@ -30,11 +30,13 @@ type = "npm"
 
 ## Ignore
 
-Packages that are auto-detected but should never be versioned:
+Packages that are auto-detected but should never be versioned, by package name (the name in the manifest, or the configured `name`), not by path:
 
 ```toml
 ignore = ["examples", "internal-tools", "test-fixtures"]
 ```
+
+`ignore` is a top-level key, so it goes before the first `[table]` header. `changesetter check` warns about each entry that matches no package, and names the package when the entry is a package's directory; with `--strict` it fails. That includes a pattern written for packages that don't exist yet.
 
 Entries can use `*` (any run of characters, including none) and `?` (exactly one character), so one entry can cover a family of packages that grows over time:
 
@@ -365,7 +367,13 @@ Hooks run in order, from the repo root. If any hook exits non-zero, the release 
 
 ## Full example
 
+Top-level keys like `ignore` go before the first `[table]` or `[[table]]` header. TOML reads a key after a header as part of that table. Under most tables nothing reads it and nothing says so; under `[[changelog.groups]]` or `[[changelog.issue_links]]` the config fails to load.
+
 ```toml
+ignore = ["examples"]
+
+update_internal_dependencies = "patch"
+
 [[package]]
 name = "core"
 path = "crates/core"
@@ -378,10 +386,6 @@ type = "npm"
 
 [groups.core]
 fixed = ["core", "core-macros"]
-
-ignore = ["examples"]
-
-update_internal_dependencies = "patch"
 
 [changelog]
 file = "CHANGELOG.md"
