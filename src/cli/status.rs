@@ -511,6 +511,7 @@ mod tests {
                 no_commit: true,
                 snapshot: None,
                 origins: false,
+                check_tags: false,
             },
         )
         .unwrap();

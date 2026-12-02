@@ -149,6 +149,10 @@ The JSON has `releases` (each with `name`, `version`, `previous_version`, `bump`
 
 `--no-commit` bumps the manifests and writes the changelogs, then stops, leaving you to commit, tag and publish. Use it when the build has to run on the bumped version before anything is committed. See [Build before committing](/recipes/build-before-commit).
 
+Before it writes anything, `release` checks the tags it will create, also with `--dry-run` and `--no-commit`. If one already exists locally, an existing tag is in its way (git stores tags as paths, so a tag `ui` blocks `ui/v1.0.1`), two releases format to the same tag name, or git rejects the name (a space in a Godot project name, for example), it fails and leaves the repository as it was. It doesn't ask the remote, so a checkout without tags can't see a tag that exists only there. The GitHub Action and the Azure DevOps task push the release commit together with its tags, by name, in one `git push --atomic`, so such a tag rejects the whole push and the remote stays as it was. Push the same way in your own pipeline: `--follow-tags` skips a tag the remote already has, and lightweight tags.
+
+If tagging fails after the version commit, for example because tag signing fails, the error lists the tags that weren't created. Run [`changesetter tag --since HEAD^`](#changesetter-tag) to create them once the cause is fixed. In CI the commit was never pushed, so once the cause is fixed, rerunning the job is enough. A later `release` finds no changesets to release, so it warns when the last commit bumped versions that have no local tag. It skips that check in a shallow clone and in a clone without any tags, whose tags were usually never fetched.
+
 ### Entries
 
 Each entry in `releases[].entries` and `none_entries` has these fields:

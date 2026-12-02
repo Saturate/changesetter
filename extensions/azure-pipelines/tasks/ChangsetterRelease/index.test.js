@@ -11,14 +11,14 @@ const assert = require("assert");
 
 const taskPath = path.join(__dirname, "index.js");
 
-const state = { vars: {}, out: {}, warnings: [], result: null, calls: [], handler: null, binDir: "" };
+const state = { vars: {}, out: {}, warnings: [], result: null, calls: [], handler: null, binDir: "", versionPr: true };
 
 const tlStub = {
   getVariable: (k) => state.vars[k],
   setVariable: (k, v) => { state.out[k] = v; },
   warning: (m) => { state.warnings.push(m); console.log(`##[warning]${m}`); },
   getInput: () => undefined,
-  getBoolInput: () => true,
+  getBoolInput: (k) => (k === "versionPr" ? state.versionPr : true),
   prependPath: () => {},
   setResult: (r, m) => { state.result = { r, m }; },
   TaskResult: { Succeeded: 0, Failed: 2 },
@@ -134,7 +134,7 @@ function handlerFor(head, { merged, prStatus, openPr = null, queryData, target }
 }
 
 async function scenario(name, setup, check, binDir = path.dirname(REAL_CLI)) {
-  Object.assign(state, { vars: {}, out: {}, warnings: [], result: null, calls: [], handlerError: null });
+  Object.assign(state, { vars: {}, out: {}, warnings: [], result: null, calls: [], handlerError: null, versionPr: true });
   state.binDir = binDir;
   console.log(`\n=== ${name}`);
   const repo = setup();
@@ -387,6 +387,92 @@ const methods = () => state.calls.map((c) => `${c.method} ${new URL(c.url).pathn
     assert.strictEqual(state.result.r, 0, state.result.m);
     assert.strictEqual(state.out.released, "true");
     assert.strictEqual(state.out.versionPrId, "8");
+  });
+
+  await scenario("direct release: pushes the commit and its tag", () => {
+    const r = makeRepo("direct", { version: "1.1.0", changesets: ["feat-z"] });
+    state.versionPr = false;
+    state.handler = () => { throw new Error("direct mode calls no API"); };
+    return { ...r, vars: { "Build.SourceBranch": "refs/heads/main" } };
+  }, (r) => {
+    assert.strictEqual(state.result.r, 0, state.result.m);
+    assert.strictEqual(state.out.released, "true");
+    assert.match(remoteTags(r), /refs\/tags\/v1\.2\.0/);
+    assert.strictEqual(sh("git rev-parse origin/main", r.work), sh("git rev-parse HEAD", r.work));
+  });
+
+  await scenario("direct release, tag only on origin: push rejected, origin untouched", () => {
+    const r = makeRepo("direct-clash", { version: "1.1.0", changesets: ["feat-z"] });
+    sh(`git tag v1.2.0 ${r.base} && git push -q origin v1.2.0 && git tag -d v1.2.0`, r.work);
+    state.versionPr = false;
+    state.handler = () => { throw new Error("direct mode calls no API"); };
+    return { ...r, vars: { "Build.SourceBranch": "refs/heads/main" } };
+  }, (r) => {
+    assert.strictEqual(state.result.r, 2);
+    assert.strictEqual(sh("git ls-remote origin refs/heads/main", r.work).split("\t")[0], r.head);
+    assert.strictEqual(remoteTags(r).split("\n").length, 1);
+  });
+
+  await scenario("direct release fails: task fails with the CLI's error", () => {
+    const r = makeRepo("direct-local-clash", { version: "1.1.0", changesets: ["feat-z"] });
+    sh("git tag v1.2.0", r.work);
+    state.versionPr = false;
+    state.handler = () => { throw new Error("direct mode calls no API"); };
+    return { ...r, vars: { "Build.SourceBranch": "refs/heads/main" } };
+  }, (r) => {
+    assert.strictEqual(state.result.r, 2);
+    assert.match(state.result.m, /Tag already exists: v1\.2\.0/);
+    assert.strictEqual(sh("git rev-parse HEAD", r.work), r.head);
+  });
+
+  await scenario("direct release, none-only changeset: notes commit pushed, nothing released", () => {
+    const r = makeRepo("direct-none", { version: "1.1.0" });
+    fs.writeFileSync(path.join(r.work, ".changeset/docs.md"), "---\ndemo: none\n---\n\nDocs tweak\n");
+    sh(`git add -A && ${GIT_COMMIT} -q -m none && git push -q origin main`, r.work);
+    state.versionPr = false;
+    state.handler = () => { throw new Error("direct mode calls no API"); };
+    return { ...r, vars: { "Build.SourceBranch": "refs/heads/main" } };
+  }, (r) => {
+    assert.strictEqual(state.result.r, 0, state.result.m);
+    assert.strictEqual(state.out.released, "false");
+    assert.strictEqual(sh("git ls-remote origin refs/heads/main", r.work).split("\t")[0], sh("git rev-parse HEAD", r.work));
+    assert.match(sh("git log -1 --format=%s origin/main", r.work), /unreleased/);
+  });
+
+  await scenario("direct release, empty changeset: removal commit pushed", () => {
+    const r = makeRepo("direct-empty", { version: "1.1.0" });
+    fs.writeFileSync(path.join(r.work, ".changeset/refactor.md"), "---\n---\n\nInternal refactor\n");
+    sh(`git add -A && ${GIT_COMMIT} -q -m empty && git push -q origin main`, r.work);
+    state.versionPr = false;
+    state.handler = () => { throw new Error("direct mode calls no API"); };
+    return { ...r, vars: { "Build.SourceBranch": "refs/heads/main" } };
+  }, (r) => {
+    assert.strictEqual(state.result.r, 0, state.result.m);
+    assert.strictEqual(state.out.released, "false");
+    assert.strictEqual(sh("git ls-remote origin refs/heads/main", r.work).split("\t")[0], sh("git rev-parse HEAD", r.work));
+    assert.ok(!fs.existsSync(path.join(r.work, ".changeset/refactor.md")));
+  });
+
+  await scenario("direct release, tag fails after the commit: task names git's error", () => {
+    const r = makeRepo("direct-lock", { version: "1.1.0", changesets: ["feat-z"] });
+    fs.writeFileSync(path.join(r.work, ".git/refs/tags/v1.2.0.lock"), "");
+    state.versionPr = false;
+    state.handler = () => { throw new Error("direct mode calls no API"); };
+    return { ...r, vars: { "Build.SourceBranch": "refs/heads/main" } };
+  }, () => {
+    assert.strictEqual(state.result.r, 2);
+    assert.match(state.result.m, /changesetter release failed: git tag failed/);
+  });
+
+  await scenario("direct release on a PR build: refused before anything is committed", () => {
+    const r = makeRepo("direct-pr", { version: "1.1.0", changesets: ["feat-z"] });
+    state.versionPr = false;
+    state.handler = () => { throw new Error("direct mode calls no API"); };
+    return { ...r, vars: { "Build.SourceBranch": "refs/pull/7/merge" } };
+  }, (r) => {
+    assert.strictEqual(state.result.r, 2);
+    assert.match(state.result.m, /only on branch builds/);
+    assert.strictEqual(sh("git rev-parse HEAD", r.work), r.head);
   });
 
   const fakeCli = (name, script) => {

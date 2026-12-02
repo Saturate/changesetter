@@ -231,6 +231,45 @@ pub fn run_in(repo_root: &Path, args: &TagArgs) -> anyhow::Result<Vec<TagResult>
     Ok(results)
 }
 
+/// Tags missing for the versions that changed between `rev` and HEAD, as
+/// `tag --since <rev>` would create them.
+pub fn missing_since(repo_root: &Path, rev: &str) -> anyhow::Result<Vec<String>> {
+    // Reading the versions at `rev` checks out a whole worktree, so only do
+    // it when a manifest changed.
+    let changed =
+        crate::git::run_git(repo_root, &["diff", "--name-only", rev, "HEAD"])?.unwrap_or_default();
+    let manifest_changed = changed.lines().any(|line| {
+        Path::new(line)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .is_some_and(detector::is_manifest)
+    });
+    if !manifest_changed {
+        return Ok(Vec::new());
+    }
+    let config = Config::load(repo_root)?;
+    let packages = detector::detect_packages(repo_root, &config)?;
+    let is_monorepo = packages.len() > 1;
+    let previous = versions_at(repo_root, rev)?;
+    let mut missing = Vec::new();
+    for p in &packages {
+        let version = p.version.to_string();
+        // A package new since `rev`, or renamed, wasn't bumped by a release.
+        match previous.get(&p.name) {
+            Some(prev) if *prev != version => {}
+            _ => continue,
+        }
+        let path = repo_relative(repo_root, &p.path);
+        let Some(tag) = config.tag.tag_for(&p.name, &path, &version, is_monorepo) else {
+            continue;
+        };
+        if !crate::git::tag_exists(repo_root, &tag)? {
+            missing.push(tag);
+        }
+    }
+    Ok(missing)
+}
+
 fn notes_for(c: &Candidate) -> Option<String> {
     let text = std::fs::read_to_string(&c.changelog).ok()?;
     if !c.shared_changelog {
@@ -310,8 +349,10 @@ fn create_tag(
             format!("{m}\n")
         }
     });
-    if let Some(msg) = &message {
-        args.extend(["-a", "-m", msg, "--cleanup=verbatim"]);
+    match &message {
+        Some(msg) => args.extend(["-a", "-m", msg, "--cleanup=verbatim"]),
+        // tag.gpgSign would turn this into a signed tag that needs a message.
+        None => args.push("--no-sign"),
     }
     args.extend([tag, commit]);
     run_checked(repo_root, &args)?;

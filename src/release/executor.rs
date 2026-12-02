@@ -21,6 +21,10 @@ pub struct ExecuteOptions {
     /// Read where each changeset came from in git, for `--output json`.
     /// Always done when `[changelog] links` is on.
     pub origins: bool,
+    /// Fail before anything is written when a release's tag already exists
+    /// or two releases format to the same tag. `release` tags after it
+    /// commits, and with `--no-commit` the caller tags from the JSON.
+    pub check_tags: bool,
 }
 
 pub struct ExecuteResult {
@@ -90,6 +94,10 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         });
     }
 
+    if opts.check_tags && opts.snapshot.is_none() {
+        check_planned_tags(repo_root, &release_plan, &config, is_monorepo)?;
+    }
+
     let date = today();
 
     if opts.dry_run {
@@ -155,6 +163,111 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         is_monorepo,
         config,
     })
+}
+
+/// The tag `release` creates for a planned release, or `None` when
+/// `[tag] skip` covers the package.
+pub fn release_tag(
+    repo_root: &Path,
+    config: &Config,
+    is_monorepo: bool,
+    release: &plan::PlannedRelease,
+) -> Option<String> {
+    config.tag.tag_for(
+        &release.name,
+        &crate::cli::status::repo_relative(repo_root, &release.path),
+        &release.version.to_string(),
+        is_monorepo,
+    )
+}
+
+fn check_planned_tags(
+    repo_root: &Path,
+    release_plan: &ReleasePlan,
+    config: &Config,
+    is_monorepo: bool,
+) -> anyhow::Result<()> {
+    let mut by_tag: std::collections::BTreeMap<String, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for release in &release_plan.releases {
+        if let Some(tag) = release_tag(repo_root, config, is_monorepo, release) {
+            by_tag.entry(tag).or_default().push(&release.name);
+        }
+    }
+    let shared: Vec<String> = by_tag
+        .iter()
+        .filter(|(_, names)| names.len() > 1)
+        .map(|(tag, names)| format!("{tag} ({})", names.join(", ")))
+        .collect();
+    if !shared.is_empty() {
+        anyhow::bail!(
+            "More than one release maps to the same tag: {}. Nothing was changed. Put {{name}} in [tag] format, or [tag] skip all but one.",
+            shared.join("; ")
+        );
+    }
+    let invalid: Vec<&str> = by_tag
+        .keys()
+        .filter(|tag| {
+            // `git tag` refuses these on top of the ref format rules.
+            if tag.starts_with('-') || *tag == "HEAD" {
+                return true;
+            }
+            let ok = crate::git::run_git(
+                repo_root,
+                &["check-ref-format", &format!("refs/tags/{tag}")],
+            );
+            !matches!(ok, Ok(Some(_)))
+        })
+        .map(String::as_str)
+        .collect();
+    if !invalid.is_empty() {
+        anyhow::bail!(
+            "Not a valid git tag name: {}. Nothing was changed. Change [tag] format, or the package name if it has spaces or other characters git rejects.",
+            invalid.join(", ")
+        );
+    }
+    // Tags are stored as paths, so `ui/v1.0.1` can't sit next to a tag `ui`,
+    // or `ui` next to `ui/v1.0.1`.
+    let mut existing = Vec::new();
+    for tag in by_tag.keys() {
+        if crate::git::tag_exists(repo_root, tag)? {
+            existing.push(tag.clone());
+            continue;
+        }
+        let mut prefixes = tag.match_indices('/').map(|(i, _)| &tag[..i]);
+        if let Some(prefix) =
+            prefixes.find(|p| matches!(crate::git::tag_exists(repo_root, p), Ok(true)))
+        {
+            existing.push(format!("{prefix} (blocks {tag})"));
+            continue;
+        }
+        let below = crate::git::run_git(
+            repo_root,
+            &[
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname:strip=2)",
+                &format!("refs/tags/{tag}/"),
+            ],
+        )?
+        .unwrap_or_default();
+        if !below.trim().is_empty() {
+            existing.push(format!("{} (blocks {tag})", below.trim()));
+            continue;
+        }
+        if let Some(other) = by_tag.keys().find(|o| o.starts_with(&format!("{tag}/"))) {
+            anyhow::bail!(
+                "Tags {tag} and {other} can't both exist, since git stores tags as paths. Nothing was changed. Change [tag] format."
+            );
+        }
+    }
+    if !existing.is_empty() {
+        anyhow::bail!(
+            "Tag already exists: {}. Nothing was changed. If that version was already released, add a changeset that bumps past it; if the tag is wrong, delete it.",
+            existing.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// The pending changesets, with where each came from in git when the JSON
@@ -310,7 +423,13 @@ fn commit_version_changes(
 
     paths_to_stage.push(format!("{}/", config.changeset_dir_relative()));
 
-    let manifest_names = ["Cargo.toml", "package.json", "pyproject.toml", "Chart.yaml"];
+    let manifest_names = [
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "Chart.yaml",
+        "project.godot",
+    ];
     let lock_names = [
         "Cargo.lock",
         "package-lock.json",
@@ -526,6 +645,7 @@ mod tests {
             no_commit: true,
             snapshot: None,
             origins: false,
+            check_tags: false,
         };
         let result = execute_version(dir.path(), &opts).unwrap();
         assert!(result.plan.releases.is_empty());
@@ -545,6 +665,7 @@ mod tests {
             no_commit: false,
             snapshot: None,
             origins: false,
+            check_tags: false,
         };
         let result = execute_version(dir.path(), &opts).unwrap();
         assert_eq!(result.plan.releases.len(), 1);
@@ -568,6 +689,7 @@ mod tests {
             no_commit: true,
             snapshot: None,
             origins: false,
+            check_tags: false,
         };
         let result = execute_version(dir.path(), &opts).unwrap();
         assert_eq!(result.plan.releases.len(), 1);
@@ -612,6 +734,7 @@ mod tests {
             no_commit: false,
             snapshot: None,
             origins: false,
+            check_tags: false,
         };
         execute_version(dir.path(), &opts).unwrap();
 
@@ -639,6 +762,7 @@ mod tests {
             no_commit: true,
             snapshot: Some("canary".to_string()),
             origins: false,
+            check_tags: false,
         };
         execute_version(dir.path(), &opts).unwrap();
 

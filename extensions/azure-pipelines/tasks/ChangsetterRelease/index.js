@@ -1,5 +1,5 @@
 const tl = require("azure-pipelines-task-lib/task");
-const { execSync, execFile } = require("child_process");
+const { execSync, execFile, execFileSync, spawnSync } = require("child_process");
 const path = require("path");
 // prepare.js copies shared/ into each task, since Azure Pipelines ships every
 // task folder on its own.
@@ -11,19 +11,32 @@ function exec(cmd) {
 
 async function directRelease(binDir) {
   const bin = path.join(binDir, "changesetter");
+  // Checked before `release` commits anything: on a PR or tag build there is
+  // no branch to push the release to.
+  const branch = tl.getVariable("Build.SourceBranch") || "";
+  if (!branch.startsWith("refs/heads/")) {
+    throw new Error(`Direct release runs only on branch builds; Build.SourceBranch is "${branch}"`);
+  }
 
   exec(`git config user.name "Azure Pipelines"`);
   exec(`git config user.email "azuredevops@users.noreply.dev.azure.com"`);
 
-  let output;
-  try {
-    output = exec(`"${bin}" release --output json`);
-  } catch (err) {
-    console.log("changesetter release exited non-zero (likely no changesets)");
-    tl.setVariable("released", "false");
-    tl.setVariable("releases", "[]");
-    return;
+  // "Nothing to release" exits 0, so a failure here is real (an existing
+  // tag, a dirty tree, a bad changeset, a failing hook) and fails the task.
+  // Its stderr reaches the log either way: progress, and warnings such as
+  // versions the last commit left untagged.
+  const before = exec("git rev-parse HEAD").trim();
+  const run = spawnSync(bin, ["release", "--output", "json"], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  if (run.stderr) process.stderr.write(run.stderr);
+  if (run.error) throw run.error;
+  if (run.status !== 0) {
+    // Progress and post_bump hook output come before the CLI's own error,
+    // which is the last `error: ` line.
+    const lines = (run.stderr || "").trim().split("\n");
+    const reason = ([...lines].reverse().find((l) => l.startsWith("error: ")) || `exit code ${run.status}`).replace(/^error: /, "");
+    throw new Error(`changesetter release failed: ${reason}`);
   }
+  const output = run.stdout;
 
   let parsed;
   try {
@@ -36,16 +49,29 @@ async function directRelease(binDir) {
   }
 
   const releases = parsed.releases || [];
-  if (releases.length === 0) {
+  // Push whatever release committed: also notes from `none`-only changesets,
+  // or removed empty changesets, which release nothing.
+  const committed = exec("git rev-parse HEAD").trim() !== before;
+  if (!committed) {
     tl.setVariable("released", "false");
     tl.setVariable("releases", "[]");
     return;
   }
 
   // --atomic: if the branch moved since checkout, the push is rejected, and
-  // without it the tags still land, pointing at a commit on no branch.
-  exec("git push --atomic --follow-tags");
+  // without it the tags still land, pointing at a commit on no branch. The
+  // tags are named because --follow-tags silently skips one the remote
+  // already has, and every lightweight tag; named, such a tag rejects the
+  // whole push. The checkout is a detached HEAD, so the branch is named too.
+  const refs = releases.filter((r) => r.tag).map((r) => `refs/tags/${r.tag}`);
+  // No shell: a tag name can hold `$` or backticks, which git allows.
+  execFileSync("git", ["push", "--atomic", "origin", `HEAD:${branch}`, ...refs], { stdio: "inherit" });
 
+  if (releases.length === 0) {
+    tl.setVariable("released", "false");
+    tl.setVariable("releases", "[]");
+    return;
+  }
   tl.setVariable("released", "true");
   tl.setVariable("releases", JSON.stringify(releases));
   tl.setVariable("version", releases[0].version);

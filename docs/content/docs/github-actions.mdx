@@ -96,9 +96,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 ```
 
-When changesets are pending, the action bumps versions, updates changelogs, commits, tags, pushes, and creates GitHub Releases with the changelog as the body.
+When changesets are pending, the action bumps versions, updates changelogs, commits, tags, pushes, and creates GitHub Releases with the changelog as the body. The commit and its tags go up in one atomic push, so a tag that already exists on the remote rejects the whole push and leaves the remote as it was. Changesets that release nothing (only `none` bumps, or empty ones) still make a commit, which is pushed with `released` set to `false`.
 
-When no changesets are pending, the action does nothing.
+When no changesets are pending, the action does nothing. Direct release only runs on a push to a branch: on a tag or pull request run it fails before changing anything, since there is no branch to push the release to.
 
 ### Inputs
 

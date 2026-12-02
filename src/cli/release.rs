@@ -30,6 +30,7 @@ pub fn run_in(repo_root: &Path, args: &ReleaseArgs) -> anyhow::Result<()> {
         no_commit: args.no_commit,
         snapshot: None,
         origins: args.output.as_deref() == Some("json"),
+        check_tags: true,
     };
 
     let result = executor::execute_version(repo_root, &opts)?;
@@ -40,6 +41,10 @@ pub fn run_in(repo_root: &Path, args: &ReleaseArgs) -> anyhow::Result<()> {
         create_tags(repo_root, &result)?;
     }
 
+    if result.plan.releases.is_empty() && result.plan.none_entries.is_empty() && !args.dry_run {
+        warn_untagged_head(repo_root);
+    }
+
     if args.output.as_deref() == Some("json") {
         print_json_output(repo_root, &result)?;
     }
@@ -47,36 +52,68 @@ pub fn run_in(repo_root: &Path, args: &ReleaseArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A release that committed its versions but stopped before tagging leaves
+/// nothing for a rerun to do, so say what is missing instead of reporting a
+/// clean run. Only the last commit is checked: older untagged versions are
+/// usually deliberate. A shallow clone, or one without any tags, is skipped:
+/// its tags were usually never fetched, so every release would look untagged.
+fn warn_untagged_head(repo_root: &Path) {
+    let shallow = crate::git::run_git(repo_root, &["rev-parse", "--is-shallow-repository"]);
+    if !matches!(shallow, Ok(Some(ref out)) if out.trim() == "false") {
+        return;
+    }
+    let any_tag = crate::git::run_git(repo_root, &["for-each-ref", "--count=1", "refs/tags"]);
+    if !matches!(any_tag, Ok(Some(ref out)) if !out.trim().is_empty()) {
+        return;
+    }
+    let Ok(missing) = crate::cli::tag::missing_since(repo_root, "HEAD^") else {
+        return;
+    };
+    if !missing.is_empty() {
+        eprintln!(
+            "warning: the last commit changed versions that have no local tag: {}. Run `changesetter tag --since HEAD^` to create them.",
+            missing.join(", ")
+        );
+    }
+}
+
 fn release_tag(
     repo_root: &Path,
     result: &ExecuteResult,
     release: &crate::release::plan::PlannedRelease,
 ) -> Option<String> {
-    result.config.tag.tag_for(
-        &release.name,
-        &crate::cli::status::repo_relative(repo_root, &release.path),
-        &release.version.to_string(),
-        result.is_monorepo,
-    )
+    executor::release_tag(repo_root, &result.config, result.is_monorepo, release)
 }
 
 fn create_tags(repo_root: &Path, result: &ExecuteResult) -> anyhow::Result<()> {
+    let mut planned = Vec::new();
     for release in &result.plan.releases {
-        let Some(tag) = release_tag(repo_root, result, release) else {
-            eprintln!(
+        match release_tag(repo_root, result, release) {
+            Some(tag) => planned.push((tag, release)),
+            None => eprintln!(
                 "Not tagging {}@{} ([tag] skip)",
                 release.name, release.version
-            );
-            continue;
-        };
+            ),
+        }
+    }
 
+    for (i, (tag, release)) in planned.iter().enumerate() {
         let message = if result.config.release.tag_annotated {
             Some(release.changelog.as_str())
         } else {
             None
         };
 
-        crate::git::git_tag(repo_root, &tag, message)?;
+        // The version commit is already made and the changesets are gone, so
+        // a rerun finds nothing to release. `tag` picks up from here.
+        if let Err(e) = crate::git::git_tag(repo_root, tag, message) {
+            let missing: Vec<&str> = planned[i..].iter().map(|(t, _)| t.as_str()).collect();
+            anyhow::bail!(
+                "{}\nThe version commit is in place, but these tags were not created: {}. Fix the cause, then run `changesetter tag --since HEAD^` to create them. In CI the commit was never pushed, so once the cause is fixed, rerunning the job is enough.",
+                format!("{e:#}").trim_end(),
+                missing.join(", ")
+            );
+        }
         eprintln!("Tagged {tag}");
     }
 
@@ -231,6 +268,263 @@ mod tests {
             .unwrap();
         let tags = String::from_utf8_lossy(&output.stdout);
         assert!(tags.trim().is_empty());
+    }
+
+    fn two_package_repo(names: [&str; 2], config: &str) -> tempfile::TempDir {
+        let dir = setup_repo();
+        let p = dir.path();
+        std::fs::remove_file(p.join("Cargo.toml")).unwrap();
+        for name in names {
+            let rel = format!("packages/{}", name.replace('.', "-"));
+            std::fs::create_dir_all(p.join(&rel)).unwrap();
+            std::fs::write(
+                p.join(&rel).join("package.json"),
+                format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            format!(
+                "---\n\"{}\": patch\n\"{}\": patch\n---\n\nFix\n",
+                names[0], names[1]
+            ),
+        )
+        .unwrap();
+        std::fs::write(p.join("changesetter.toml"), config).unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "pkgs"]);
+        dir
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn release(repo: &Path) -> anyhow::Result<()> {
+        run_in(
+            repo,
+            &ReleaseArgs {
+                dry_run: false,
+                no_commit: false,
+                output: None,
+            },
+        )
+    }
+
+    #[test]
+    fn an_existing_tag_stops_the_release_before_anything_is_written() {
+        let dir = two_package_repo(["@s/api", "@s/ui"], "");
+        let p = dir.path();
+        git(p, &["tag", "@s/ui@v1.0.1"]);
+        let head = git(p, &["rev-parse", "HEAD"]);
+
+        let err = release(p).unwrap_err().to_string();
+
+        assert!(
+            err.contains("@s/ui@v1.0.1") && err.contains("Nothing was changed"),
+            "{err}"
+        );
+        assert_eq!(git(p, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+        assert_eq!(git(p, &["tag", "-l"]), "@s/ui@v1.0.1");
+    }
+
+    #[test]
+    fn releases_sharing_a_tag_stop_the_release_before_anything_is_written() {
+        let dir = two_package_repo(["@s/api", "@s/ui"], "[tag]\nformat = \"v{version}\"\n");
+        let p = dir.path();
+        let head = git(p, &["rev-parse", "HEAD"]);
+
+        let err = release(p).unwrap_err().to_string();
+
+        assert!(err.contains("v1.0.1 (@s/api, @s/ui)"), "{err}");
+        assert_eq!(git(p, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+        assert_eq!(git(p, &["tag", "-l"]), "");
+    }
+
+    #[test]
+    fn a_tag_name_git_rejects_stops_the_release_before_anything_is_written() {
+        let dir = two_package_repo(["a", "b..c"], "");
+        let p = dir.path();
+        let head = git(p, &["rev-parse", "HEAD"]);
+
+        let err = release(p).unwrap_err().to_string();
+
+        assert!(
+            err.contains("Not a valid git tag name: b..c@v1.0.1"),
+            "{err}"
+        );
+
+        let dash = two_package_repo(["-a", "b"], "");
+        let err = release(dash.path()).unwrap_err().to_string();
+        assert!(err.contains("Not a valid git tag name: -a@v1.0.1"), "{err}");
+        assert_eq!(git(dash.path(), &["status", "--porcelain"]), "");
+        assert_eq!(git(p, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn a_tag_blocked_by_an_existing_tag_path_stops_the_release() {
+        let dir = two_package_repo(["api", "ui"], "[tag]\nformat = \"{name}/v{version}\"\n");
+        let p = dir.path();
+        git(p, &["tag", "ui"]);
+        let head = git(p, &["rev-parse", "HEAD"]);
+
+        let err = release(p).unwrap_err().to_string();
+
+        assert!(err.contains("ui (blocks ui/v1.0.1)"), "{err}");
+        assert_eq!(git(p, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn lightweight_tags_are_created_when_git_signs_tags() {
+        let dir = two_package_repo(["a", "b"], "[release]\ntag_annotated = false\n");
+        let p = dir.path();
+        git(p, &["config", "tag.gpgsign", "true"]);
+
+        release(p).unwrap();
+
+        assert_eq!(git(p, &["tag", "-l"]), "a@v1.0.1\nb@v1.0.1");
+    }
+
+    #[test]
+    fn a_failed_tag_names_the_tags_left_to_create() {
+        // A stale lock file: the tag passes the pre-check, then `git tag`
+        // fails after the version commit and the first tag.
+        let dir = two_package_repo(["a", "b"], "");
+        let p = dir.path();
+        std::fs::create_dir_all(p.join(".git/refs/tags")).unwrap();
+        std::fs::write(p.join(".git/refs/tags/b@v1.0.1.lock"), "").unwrap();
+
+        let err = format!("{:#}", release(p).unwrap_err());
+
+        assert!(
+            err.contains("these tags were not created: b@v1.0.1"),
+            "{err}"
+        );
+        assert!(!err.contains("\n\nThe version commit"), "{err}");
+        assert_eq!(git(p, &["tag", "-l"]), "a@v1.0.1");
+        assert_eq!(
+            crate::cli::tag::missing_since(p, "HEAD^").unwrap(),
+            vec!["b@v1.0.1".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_release_commit_includes_godot_projects() {
+        let dir = setup_repo();
+        let p = dir.path();
+        std::fs::remove_file(p.join("Cargo.toml")).unwrap();
+        std::fs::write(
+            p.join("project.godot"),
+            "[application]\nconfig/name=\"game\"\nconfig/version=\"1.0.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            "---\ngame: patch\n---\n\nFix\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "godot"]);
+
+        release(p).unwrap();
+
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+        assert!(git(p, &["show", "HEAD:project.godot"]).contains("1.0.1"));
+    }
+
+    #[test]
+    fn dry_run_and_no_commit_check_tags_too() {
+        let dir = two_package_repo(["@s/api", "@s/ui"], "");
+        let p = dir.path();
+        git(p, &["tag", "@s/ui@v1.0.1"]);
+        for (dry_run, no_commit) in [(true, false), (false, true)] {
+            let err = run_in(
+                p,
+                &ReleaseArgs {
+                    dry_run,
+                    no_commit,
+                    output: None,
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("Tag already exists: @s/ui@v1.0.1"), "{err}");
+            assert_eq!(git(p, &["status", "--porcelain"]), "");
+        }
+    }
+
+    #[test]
+    fn missing_since_ignores_new_and_renamed_packages() {
+        let dir = two_package_repo(["@s/api", "@s/ui"], "");
+        let p = dir.path();
+        release(p).unwrap();
+
+        std::fs::create_dir_all(p.join("packages/new")).unwrap();
+        std::fs::write(
+            p.join("packages/new/package.json"),
+            r#"{"name":"@s/new","version":"0.1.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("packages/@s/ui/package.json"),
+            r#"{"name":"@s/ui2","version":"1.0.1"}"#,
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "add and rename"]);
+
+        assert!(
+            crate::cli::tag::missing_since(p, "HEAD^")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn missing_since_skips_commits_without_manifest_changes() {
+        let dir = two_package_repo(["@s/api", "@s/ui"], "");
+        let p = dir.path();
+        release(p).unwrap();
+        git(p, &["tag", "-d", "@s/ui@v1.0.1"]);
+        std::fs::write(p.join("notes.txt"), "x").unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "notes"]);
+
+        assert!(
+            crate::cli::tag::missing_since(p, "HEAD^")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn missing_since_lists_only_untagged_versions_from_the_last_commit() {
+        let dir = two_package_repo(["@s/api", "@s/ui"], "");
+        let p = dir.path();
+        release(p).unwrap();
+        assert!(
+            crate::cli::tag::missing_since(p, "HEAD^")
+                .unwrap()
+                .is_empty()
+        );
+
+        git(p, &["tag", "-d", "@s/ui@v1.0.1"]);
+        assert_eq!(
+            crate::cli::tag::missing_since(p, "HEAD^").unwrap(),
+            vec!["@s/ui@v1.0.1".to_string()]
+        );
+        // A rerun has nothing to release and only warns.
+        release(p).unwrap();
     }
 
     #[test]

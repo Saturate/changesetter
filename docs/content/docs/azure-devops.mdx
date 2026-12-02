@@ -142,20 +142,22 @@ steps:
     displayName: Configure git
 
   - script: |
-      OUTPUT=$(changesetter release --output json 2>&1) || EXIT_CODE=$?
+      set -euo pipefail
+      # Nothing to release exits 0, so a failure here is real.
+      BEFORE=$(git rev-parse HEAD)
+      OUTPUT=$(changesetter release --output json)
 
-      if [ "${EXIT_CODE:-0}" -ne 0 ]; then
-        echo "changesetter release failed"
-        exit 0
-      fi
-
-      if [ -z "$OUTPUT" ] || ! echo "$OUTPUT" | jq -e '.releases' > /dev/null 2>&1; then
-        echo "No releases to create."
+      # Push whatever release committed: also notes from `none`-only
+      # changesets, or removed empty changesets, which release nothing.
+      if [ "$(git rev-parse HEAD)" = "$BEFORE" ]; then
+        echo "Nothing to release."
         exit 0
       fi
 
       echo "$OUTPUT" | jq .
-      git push --atomic origin main --follow-tags
+      # Name the tags: --follow-tags skips one the remote already has.
+      # Tag names can't contain spaces, so word splitting is safe here.
+      git push --atomic origin HEAD:main $(echo "$OUTPUT" | jq -r '.releases[].tag // empty | "refs/tags/" + .')
     displayName: Release
 ```
 

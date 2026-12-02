@@ -25,6 +25,7 @@ pub fn run(args: &VersionArgs) -> anyhow::Result<()> {
         no_commit: args.no_commit,
         snapshot: args.snapshot.clone(),
         origins: false,
+        check_tags: false,
     };
 
     executor::execute_version(&repo_root, &opts)?;

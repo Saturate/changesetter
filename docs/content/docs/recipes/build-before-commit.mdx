@@ -38,19 +38,21 @@ git add -A
 git commit -m "chore: release ${TAG}"
 jq -r '.releases[0].changelog' release.json | git tag -a "$TAG" -F -
 
-# 4. Publish.
-git push --atomic --follow-tags
+# 4. Publish. The tag is named so one already on the remote rejects the
+#    whole push; --follow-tags would skip it.
+git push --atomic origin HEAD "refs/tags/$TAG"
 ./publish.sh "$TAG"
 ```
 
 `git add -A` also picks up anything the build wrote into the tree. Put build output in a gitignored directory, or stage only the manifests, changelogs and `.changeset/` directory.
 
-In a monorepo, `releases` has one item per released package. Loop over it for the tags:
+In a monorepo, `releases` has one item per released package. Loop over it for the tags, and push them all with the commit:
 
 ```bash
-jq -r '.releases[] | .tag' release.json | while read -r tag; do
+jq -r '.releases[].tag // empty' release.json | while read -r tag; do
   git tag "$tag"
 done
+git push --atomic origin HEAD $(jq -r '.releases[].tag // empty | "refs/tags/" + .' release.json)
 ```
 
 ## Release notes from the plan

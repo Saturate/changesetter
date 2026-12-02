@@ -247,8 +247,9 @@ pub fn git_tag(repo_root: &Path, tag: &str, message: Option<&str>) -> anyhow::Re
             .current_dir(repo_root)
             .output()?
     } else {
+        // tag.gpgSign would turn this into a signed tag that needs a message.
         Command::new("git")
-            .args(["tag", tag])
+            .args(["tag", "--no-sign", tag])
             .current_dir(repo_root)
             .output()?
     };

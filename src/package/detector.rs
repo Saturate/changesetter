@@ -194,7 +194,7 @@ fn walk_dir(current: &Path, dirs: &mut Vec<PathBuf>) {
     }
 }
 
-fn is_manifest(filename: &str) -> bool {
+pub(crate) fn is_manifest(filename: &str) -> bool {
     matches!(
         filename,
         "Cargo.toml" | "package.json" | "pyproject.toml" | "Chart.yaml" | "project.godot"
