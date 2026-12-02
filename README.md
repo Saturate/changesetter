@@ -127,7 +127,7 @@ fixed = ["core-lib", "core-macros"]
 linked = ["util-a", "util-b"]
 ```
 
-With `update_internal_dependencies = "patch"` in config, bumping a package cascades at least a patch bump to packages that depend on it. The dependents' changelogs list the bumped versions, or, with `include_dependencies = true` under `[changelog]`, the entries that caused the bump, optionally under their own heading through a `[[changelog.groups]]` entry with `from`. See [Dependency cascading](https://changesetter-delta.vercel.app/configuration#dependency-cascading).
+With `update_internal_dependencies = "patch"` in config, bumping a package cascades at least a patch bump to packages that depend on it. The dependents' changelogs list the bumped versions, or, with `include_dependencies = true` under `[changelog]`, the entries that caused the bump, optionally under their own heading through a `[[changelog.groups]]` entry with `from`. The cascade bumps versions only: the ranges dependents declare stay as they are, so a release that breaks a range (a major bump, or a minor one on 0.x) needs those ranges changed by hand. See [Dependency cascading](https://changesetter-delta.vercel.app/configuration#dependency-cascading).
 
 ## GitHub Actions
 
