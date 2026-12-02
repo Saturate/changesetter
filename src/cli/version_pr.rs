@@ -339,6 +339,7 @@ fn push_version_branch(repo_root: &Path, remote: &str, limit: usize) -> anyhow::
             no_commit: true,
             snapshot: None,
             origins: false,
+            check_tags: false,
         },
     )?;
     let body = crate::release::pr_body::render(&result.plan, limit);
