@@ -94,13 +94,20 @@ update_internal_dependencies = "patch"
 
 Dependencies are detected from manifest files: `[dependencies]` in Cargo.toml, `dependencies`/`devDependencies` in package.json, `dependencies` in Chart.yaml.
 
-A cascade bumps the dependent's own version and writes its changelog entry. It doesn't change the version range the dependent declares. If `core` goes from 1.0.0 to 2.0.0 and `app` requires `core` at `^1.0.0`, `app` gets a patch bump and still requires `^1.0.0`. A minor bump on 0.x (0.1.0 to 0.2.0) breaks a caret range the same way. After such a release:
+A cascade bumps the dependent's own version and writes its changelog entry. It doesn't change the version range the dependent declares. If `core` goes from 1.0.0 to 2.0.0 and `app` requires `core` at `^1.0.0`, `app` gets a patch bump and still requires `^1.0.0`. A minor bump on 0.x (0.1.0 to 0.2.0) breaks a caret range the same way, and a plain Cargo `version = "0.1.0"` is a caret range. After such a release:
 
 - Cargo fails to build `app` when its `path` dependency on `core` also has a `version`, inline or through `[workspace.dependencies]`.
 - npm stops linking the workspace copy of `core`. It installs a matching 1.x from the registry, or fails if none was published.
 - `helm dependency update` fails, since no `core` chart matches the range.
 
-Changing the range to `^2.0.0` in the same PR as the changeset doesn't help: `core` is still 1.0.0 until the release, so the new range breaks the build in the meantime. Widen it to cover both versions instead (`>=1.0.0, <3.0.0` in Cargo, `>=1.0.0 <3.0.0` in npm), and narrow it after the release. Edits on the version PR branch don't last, since `version-pr` rebuilds that branch when more changesets land. In pnpm, Yarn 2 or later, and Bun, `workspace:*` always matches the local copy, and that package manager's publish command replaces it with the released version. `npm publish` doesn't, and npm itself doesn't support `workspace:`.
+To release such a change:
+
+1. In the PR with the changeset, widen the range to cover both versions: `>=1.0.0, <3.0.0` in Cargo, `>=1.0.0 <3.0.0` in npm and Helm.
+2. After the release, narrow it to `^2.0.0` if you want.
+
+Changing the range straight to `^2.0.0` in the changeset's PR breaks the build until the release, since `core` is still 1.0.0 until then. Editing it on the version PR branch doesn't last either: `version-pr` rebuilds that branch on every push to main while changesets are pending.
+
+Alternatively, in pnpm, Yarn 2 or later, and Bun, a `workspace:*` range always matches the local copy, and that package manager's publish command replaces it with the released version. `npm publish` doesn't, and npm itself doesn't support `workspace:`.
 
 A cascaded package's changelog gets an entry naming each bumped package it depends on with its new version:
 
