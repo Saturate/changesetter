@@ -351,7 +351,8 @@ fn push_version_branch(
     let head = tag::resolve_commit(repo_root, "HEAD")?;
     let worktree = tag::TempWorktree::add(repo_root, &head)?;
     let wt = worktree.path.as_path();
-    let template = BodyTemplate::load(wt, &Config::load(wt)?.version_pr.template)?;
+    let config = Config::load(wt)?.version_pr;
+    let template = BodyTemplate::load(wt, &config.template)?;
     let result = executor::execute_version(
         wt,
         &ExecuteOptions {
@@ -369,6 +370,9 @@ fn push_version_branch(
             template: &template.source,
             forge,
             limit,
+            root: wt,
+            priority: &config.priority,
+            concise: &config.concise,
         },
     )?;
 

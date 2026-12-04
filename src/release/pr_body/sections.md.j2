@@ -9,6 +9,15 @@ Nothing is released; merging only removes changesets that bump nothing.
 
 {{ d.body }}
 {% endfor %}
+{% set concise = releases|rejectattr("carried_along")|selectattr("concise")|list %}
+{% if concise %}
+
+## Released without details
+
+{% for r in concise %}
+- {{ r.label }}
+{% endfor %}
+{% endif %}
 {% set carried = releases|selectattr("carried_along")|list %}
 {% if carried %}
 

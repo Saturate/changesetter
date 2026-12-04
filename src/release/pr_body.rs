@@ -4,6 +4,7 @@
 //! template can't measure its own output.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use anyhow::anyhow;
 use minijinja::syntax::SyntaxConfig;
@@ -12,6 +13,7 @@ use minijinja::{Environment, UndefinedBehavior, Value};
 use serde::Serialize;
 
 use crate::changelog::links::{Forge, pr_ref};
+use crate::config::glob_match;
 use crate::release::plan::{PlannedRelease, ReleasePlan};
 
 /// Azure DevOps rejects a pull request description over 4000 characters.
@@ -34,6 +36,12 @@ pub struct Body<'a> {
     pub template: &'a str,
     pub forge: Forge,
     pub limit: usize,
+    /// Release paths are matched relative to this.
+    pub root: &'a Path,
+    /// `[version_pr] priority`: globs whose details are kept longest, in order.
+    pub priority: &'a [String],
+    /// `[version_pr] concise`: globs for releases listed without details.
+    pub concise: &'a [String],
 }
 
 impl Body<'static> {
@@ -43,6 +51,9 @@ impl Body<'static> {
             template: SECTIONS,
             forge,
             limit,
+            root: Path::new(""),
+            priority: &[],
+            concise: &[],
         }
     }
 
@@ -52,6 +63,9 @@ impl Body<'static> {
             template: TABLE,
             forge,
             limit,
+            root: Path::new(""),
+            priority: &[],
+            concise: &[],
         }
     }
 }
@@ -80,6 +94,7 @@ pub struct ReleaseContext {
     pub bump: String,
     pub changelog: String,
     pub carried_along: bool,
+    pub concise: bool,
     pub details_cut: bool,
     pub prs: Vec<u64>,
     pub entries: Vec<EntryContext>,
@@ -146,12 +161,31 @@ fn details_text(release: &PlannedRelease) -> String {
     }
 }
 
+/// A release's path relative to `root`, with `/` separators, `.` for the
+/// root itself.
+fn relative_path(release: &PlannedRelease, root: &Path) -> String {
+    let rel = release.path.strip_prefix(root).unwrap_or(&release.path);
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    if rel.is_empty() { ".".to_string() } else { rel }
+}
+
+fn matches_any(patterns: &[String], release: &PlannedRelease, root: &Path) -> bool {
+    let path = relative_path(release, root);
+    patterns
+        .iter()
+        .any(|p| glob_match(p, &release.name) || glob_match(p, &path))
+}
+
+fn is_concise(release: &PlannedRelease, body: &Body) -> bool {
+    matches_any(body.concise, release, body.root)
+}
+
 /// Releases that get a details section, grouped by identical text, as
 /// indexes into `plan.releases`.
-fn detail_groups(plan: &ReleasePlan) -> Vec<Vec<usize>> {
+fn detail_groups(plan: &ReleasePlan, body: &Body) -> Vec<Vec<usize>> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (i, r) in plan.releases.iter().enumerate() {
-        if is_carried_along(r) {
+        if is_carried_along(r) || is_concise(r, body) {
             continue;
         }
         let text = details_text(r);
@@ -163,8 +197,24 @@ fn detail_groups(plan: &ReleasePlan) -> Vec<Vec<usize>> {
     groups.into_iter().map(|(_, members)| members).collect()
 }
 
+/// Detail groups ordered so popping from the end cuts the last section of
+/// the least important `priority` group first. Releases no glob matches rank after every group.
+/// A group shared across priorities ranks with its most important member.
+fn cut_order(plan: &ReleasePlan, body: &Body) -> Vec<Vec<usize>> {
+    let rank = |i: usize| {
+        let r = &plan.releases[i];
+        body.priority
+            .iter()
+            .position(|p| matches_any(std::slice::from_ref(p), r, body.root))
+            .unwrap_or(body.priority.len())
+    };
+    let mut groups = detail_groups(plan, body);
+    groups.sort_by_key(|members| members.iter().map(|&i| rank(i)).min());
+    groups
+}
+
 /// The template context with the releases in `cut` left out of the details.
-pub fn context(plan: &ReleasePlan, forge: Forge, limit: usize, cut: &BTreeSet<usize>) -> Context {
+pub fn context(plan: &ReleasePlan, body: &Body, cut: &BTreeSet<usize>) -> Context {
     let releases = plan
         .releases
         .iter()
@@ -178,13 +228,14 @@ pub fn context(plan: &ReleasePlan, forge: Forge, limit: usize, cut: &BTreeSet<us
             }
             ReleaseContext {
                 name: r.name.clone(),
-                path: r.path.to_string_lossy().replace('\\', "/"),
+                path: relative_path(r, body.root),
                 label: label(r),
                 previous_version: r.previous_version.to_string(),
                 version: r.version.to_string(),
                 bump: r.bump.to_string(),
                 changelog: r.changelog.trim().to_string(),
                 carried_along: is_carried_along(r),
+                concise: is_concise(r, body),
                 details_cut: cut.contains(&i),
                 prs,
                 entries: r
@@ -204,7 +255,7 @@ pub fn context(plan: &ReleasePlan, forge: Forge, limit: usize, cut: &BTreeSet<us
         .collect();
     let mut details = Vec::new();
     let mut omitted = Vec::new();
-    for members in detail_groups(plan) {
+    for members in detail_groups(plan, body) {
         let names: Vec<String> = members
             .iter()
             .map(|&i| plan.releases[i].name.clone())
@@ -230,8 +281,8 @@ pub fn context(plan: &ReleasePlan, forge: Forge, limit: usize, cut: &BTreeSet<us
         })
         .collect();
     Context {
-        forge: forge_name(forge),
-        limit,
+        forge: forge_name(body.forge),
+        limit: body.limit,
         releases,
         details,
         notes,
@@ -263,10 +314,10 @@ pub fn render(plan: &ReleasePlan, body: &Body) -> anyhow::Result<String> {
     let template = env
         .template_from_named_str(body.name, body.template)
         .map_err(|e| anyhow!("{e:#}"))?;
-    let mut cut_order = detail_groups(plan);
+    let mut cut_order = cut_order(plan, body);
     let mut cut = BTreeSet::new();
     loop {
-        let ctx = context(plan, body.forge, body.limit, &cut);
+        let ctx = context(plan, body, &cut);
         let out = template
             .render(Value::from(Serde(&ctx)))
             .map_err(|e| anyhow!("{e:#}"))?
@@ -346,8 +397,7 @@ mod tests {
             &Body {
                 name: "version PR template",
                 template,
-                forge,
-                limit: GITHUB_LIMIT,
+                ..Body::sections(forge, GITHUB_LIMIT)
             },
         )
     }
@@ -482,6 +532,113 @@ mod tests {
         );
         assert!(body.contains("### @d/lib-6 1.4.0 → 1.5.0"), "{body}");
         assert!(!body.contains("_Details cut"), "{body}");
+    }
+
+    fn at(mut r: PlannedRelease, root: &std::path::Path, rel: &str) -> PlannedRelease {
+        r.path = root.join(rel);
+        r
+    }
+
+    fn apps_and_libs(root: &std::path::Path) -> ReleasePlan {
+        let long = "y".repeat(1500);
+        plan(
+            vec![
+                at(
+                    release("@d/lib-a", "1.0.0", "1.0.1", &format!("a{long}"), &["a"]),
+                    root,
+                    "packages/a",
+                ),
+                at(
+                    release("@d/lib-b", "1.0.0", "1.0.1", &format!("b{long}"), &["b"]),
+                    root,
+                    "packages/b",
+                ),
+                at(
+                    release("@d/web", "1.0.0", "1.1.0", &format!("w{long}"), &["w"]),
+                    root,
+                    "apps/web",
+                ),
+            ],
+            &[],
+        )
+    }
+
+    #[test]
+    fn priority_cuts_later_groups_first() {
+        let root = std::path::Path::new("/repo");
+        let p = apps_and_libs(root);
+        let priority = ["apps/*".to_string(), "packages/*".to_string()];
+        let body = super::render(
+            &p,
+            &Body {
+                root,
+                priority: &priority,
+                ..Body::sections(Forge::AzureDevOps, AZURE_LIMIT)
+            },
+        )
+        .unwrap();
+        assert!(body.contains("## @d/web 1.0.0 → 1.1.0"), "{body}");
+        assert!(body.contains("Not shown: @d/lib-b."), "{body}");
+    }
+
+    #[test]
+    fn without_priority_the_last_section_is_cut_first() {
+        let root = std::path::Path::new("/repo");
+        let body = super::render(
+            &apps_and_libs(root),
+            &Body {
+                root,
+                ..Body::sections(Forge::AzureDevOps, AZURE_LIMIT)
+            },
+        )
+        .unwrap();
+        assert!(body.contains("Not shown: @d/web."), "{body}");
+    }
+
+    #[test]
+    fn concise_packages_get_no_details_and_are_never_cut() {
+        let root = std::path::Path::new("/repo");
+        let concise = ["packages/*".to_string()];
+        let p = apps_and_libs(root);
+        let body = super::render(
+            &p,
+            &Body {
+                root,
+                concise: &concise,
+                ..Body::sections(Forge::AzureDevOps, AZURE_LIMIT)
+            },
+        )
+        .unwrap();
+        assert!(!body.contains("Not shown"), "{body}");
+        assert!(!body.contains("## @d/lib-a"), "{body}");
+        assert!(
+            body.contains(
+                "## Released without details\n\n- @d/lib-a 1.0.0 → 1.0.1\n- @d/lib-b 1.0.0 → 1.0.1"
+            ),
+            "{body}"
+        );
+        let table = super::render(
+            &p,
+            &Body {
+                root,
+                concise: &concise,
+                ..Body::table(Forge::AzureDevOps, AZURE_LIMIT)
+            },
+        )
+        .unwrap();
+        assert!(table.contains("| @d/lib-a | 1.0.0 → 1.0.1 |"), "{table}");
+        assert!(!table.contains("### @d/lib-a"), "{table}");
+        let ctx = context(
+            &p,
+            &Body {
+                root,
+                concise: &concise,
+                ..Body::table(Forge::GitHub, 1)
+            },
+            &BTreeSet::new(),
+        );
+        assert_eq!(ctx.releases[0].path, "packages/a");
+        assert!(ctx.releases[0].concise && !ctx.releases[2].concise);
     }
 
     #[test]
