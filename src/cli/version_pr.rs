@@ -3,7 +3,7 @@ use std::path::Path;
 use clap::{Args, ValueEnum};
 
 use crate::cli::tag::{self, TagArgs, TagResult};
-use crate::config::Config;
+use crate::config::{Config, Preset, TemplateSource};
 use crate::forge::{self, Forge, OpenPr, ReleaseInfo, VERSION_BRANCH};
 use crate::release::executor::{self, ExecuteOptions};
 
@@ -233,7 +233,8 @@ pub fn run_with(
     let body = push_version_branch(
         repo_root,
         &args.remote,
-        &crate::release::pr_body::Body::sections(args.provider.forge(), forge.body_limit()),
+        args.provider.forge(),
+        forge.body_limit(),
     )?;
     outcome.version_pr = Some(match forge.open_version_pr()? {
         Some(pr) => {
@@ -344,22 +345,32 @@ fn tag_commit(
 fn push_version_branch(
     repo_root: &Path,
     remote: &str,
-    body: &crate::release::pr_body::Body,
+    forge: crate::changelog::links::Forge,
+    limit: usize,
 ) -> anyhow::Result<String> {
     let head = tag::resolve_commit(repo_root, "HEAD")?;
     let worktree = tag::TempWorktree::add(repo_root, &head)?;
     let wt = worktree.path.as_path();
+    let template = BodyTemplate::load(wt, &Config::load(wt)?.version_pr.template)?;
     let result = executor::execute_version(
         wt,
         &ExecuteOptions {
             dry_run: false,
             no_commit: true,
             snapshot: None,
-            origins: false,
+            origins: template.needs_origins,
             check_tags: false,
         },
     )?;
-    let body = crate::release::pr_body::render(&result.plan, body)?;
+    let body = crate::release::pr_body::render(
+        &result.plan,
+        &crate::release::pr_body::Body {
+            name: &template.name,
+            template: &template.source,
+            forge,
+            limit,
+        },
+    )?;
 
     git(wt, &["add", "-A"])?;
     // Hooks off: the throwaway checkout has none of the tooling a husky
@@ -392,6 +403,40 @@ fn push_version_branch(
         ],
     )?;
     Ok(body)
+}
+
+/// The version PR template as `[version_pr]` names it, read from the commit
+/// being released.
+struct BodyTemplate {
+    name: String,
+    source: String,
+    /// The built-in sections preset lists no pull requests, so it skips the
+    /// git lookups that find them.
+    needs_origins: bool,
+}
+
+impl BodyTemplate {
+    fn load(repo_root: &Path, source: &TemplateSource) -> anyhow::Result<Self> {
+        use crate::release::pr_body;
+        Ok(match source {
+            TemplateSource::Preset(Preset::Sections) => Self {
+                name: "sections preset".to_string(),
+                source: pr_body::SECTIONS.to_string(),
+                needs_origins: false,
+            },
+            TemplateSource::Inline(text) => Self {
+                name: "[version_pr] template".to_string(),
+                source: text.clone(),
+                needs_origins: true,
+            },
+            TemplateSource::File(file) => Self {
+                name: file.clone(),
+                source: std::fs::read_to_string(repo_root.join(file))
+                    .map_err(|e| anyhow::anyhow!("[version_pr] template_file {file}: {e}"))?,
+                needs_origins: true,
+            },
+        })
+    }
 }
 
 fn git(repo_root: &Path, args: &[&str]) -> anyhow::Result<String> {
@@ -928,6 +973,53 @@ mod tests {
         assert_eq!(sh(&r.work, &["status", "--porcelain"]), "");
         assert!(!remote_refs(&r).contains(VERSION_BRANCH));
         assert_eq!(sh(&r.work, &["worktree", "list"]).lines().count(), 1);
+    }
+
+    fn commit_config(r: &Repo, extra: &str, files: &[(&str, &str)]) {
+        let path = r.work.join("changesetter.toml");
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{config}{extra}")).unwrap();
+        for (file, text) in files {
+            std::fs::write(r.work.join(file), text).unwrap();
+        }
+        sh(&r.work, &["add", "-A"]);
+        sh(&r.work, &["commit", "-q", "-m", "template"]);
+    }
+
+    #[test]
+    fn a_broken_template_fails_before_anything_is_pushed() {
+        let r = repo(true);
+        commit_config(&r, "[version_pr]\ntemplate = \"{{ nope }}\"\n", &[]);
+        let forge = FakeForge::default();
+        let err = run_with(&r.work, &args(), &forge).unwrap_err();
+        assert!(format!("{err:#}").contains("undefined"), "{err:#}");
+        assert!(!remote_refs(&r).contains(VERSION_BRANCH));
+        assert!(
+            !forge
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| c == "open" || c.starts_with("create")),
+            "{:?}",
+            forge.calls.borrow()
+        );
+    }
+
+    #[test]
+    fn a_template_file_from_the_commit_writes_the_body_with_pr_numbers() {
+        let r = repo(true);
+        commit_config(
+            &r,
+            "[version_pr]\ntemplate_file = \"pr.md.j2\"\n",
+            &[(
+                "pr.md.j2",
+                "{% for r in releases %}{{ r.name }}={{ r.prs|map('string')|join(',') }};{% endfor %}",
+            )],
+        );
+        let forge = FakeForge::default();
+        run_with(&r.work, &args(), &forge).unwrap();
+        let body = &forge.bodies.borrow()[0];
+        assert_eq!(body, "@d/admin=;@d/ui=7;@d/web=;");
     }
 
     #[test]

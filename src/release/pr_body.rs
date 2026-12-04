@@ -27,6 +27,8 @@ const NO_ENTRY: &str = "_No changelog entry._";
 /// How to render the description.
 #[derive(Debug, Clone)]
 pub struct Body<'a> {
+    /// Names the template in error messages.
+    pub name: &'a str,
     pub template: &'a str,
     pub forge: Forge,
     pub limit: usize,
@@ -35,6 +37,7 @@ pub struct Body<'a> {
 impl Body<'static> {
     pub fn sections(forge: Forge, limit: usize) -> Self {
         Self {
+            name: "sections preset",
             template: SECTIONS,
             forge,
             limit,
@@ -246,7 +249,7 @@ fn environment(forge: Forge) -> Environment<'static> {
 pub fn render(plan: &ReleasePlan, body: &Body) -> anyhow::Result<String> {
     let env = environment(body.forge);
     let template = env
-        .template_from_named_str("version PR template", body.template)
+        .template_from_named_str(body.name, body.template)
         .map_err(|e| anyhow!("{e:#}"))?;
     let mut cut_order = detail_groups(plan);
     let mut cut = BTreeSet::new();
@@ -329,6 +332,7 @@ mod tests {
         super::render(
             p,
             &Body {
+                name: "version PR template",
                 template,
                 forge,
                 limit: GITHUB_LIMIT,
