@@ -492,12 +492,18 @@ impl BodyTemplate {
                 source: text.clone(),
                 needs_origins: true,
             },
-            TemplateSource::File(file) => Self {
-                name: file.clone(),
-                source: std::fs::read_to_string(repo_root.join(file))
-                    .map_err(|e| anyhow::anyhow!("[version_pr] template_file {file}: {e}"))?,
-                needs_origins: true,
-            },
+            TemplateSource::File(file) => {
+                let source = std::fs::read_to_string(repo_root.join(file))
+                    .map_err(|e| anyhow::anyhow!("[version_pr] template_file {file}: {e}"))?;
+                if source.trim().is_empty() {
+                    anyhow::bail!("[version_pr] template_file {file} is empty");
+                }
+                Self {
+                    name: file.clone(),
+                    source,
+                    needs_origins: true,
+                }
+            }
         })
     }
 }
@@ -1067,6 +1073,20 @@ mod tests {
             "{:?}",
             forge.calls.borrow()
         );
+    }
+
+    #[test]
+    fn an_empty_template_file_fails_before_anything_is_pushed() {
+        let r = repo(true);
+        commit_config(
+            &r,
+            "[version_pr]\ntemplate_file = \"pr.md.j2\"\n",
+            &[("pr.md.j2", "\n")],
+        );
+        let forge = FakeForge::default();
+        let err = run_with(&r.work, &args(), &forge).unwrap_err();
+        assert!(format!("{err:#}").contains("pr.md.j2 is empty"), "{err:#}");
+        assert!(!remote_refs(&r).contains(VERSION_BRANCH));
     }
 
     #[test]

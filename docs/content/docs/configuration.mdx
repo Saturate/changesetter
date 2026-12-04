@@ -399,7 +399,7 @@ Azure DevOps rejects a description over 4000 characters, and GitHub one over 655
 1. Packages that match no `priority` glob, last package first.
 2. Then the groups in `priority`, from the last glob to the first, last package first within each.
 
-Packages bumped only by a dependency cascade, and `concise` packages, have no details section, so nothing of theirs is dropped. The `table` preset keeps every package's row; only details are dropped, and a line under them names whose. When the rest is too long even without any details, such as a table of 150 packages on Azure DevOps, nothing is dropped: the description is cut at the end of a line, followed by a note that it was truncated.
+Packages bumped only by a dependency cascade, and `concise` packages, have no details section, so nothing of theirs is dropped. The `table` preset keeps every package's row; only details are dropped, and a line under them names whose. When the rest is too long even without any details, such as a table of 150 packages on Azure DevOps, nothing is dropped: the description is cut, at the end of a line where it can be, any code block the cut leaves open is closed, and a note says it was truncated.
 
 ### Writing a template
 
@@ -407,7 +407,7 @@ A template sees these variables:
 
 | Variable | Contents |
 |---|---|
-| `releases` | Every release, cut or not. Each has `name`, `display_name` (the name, or the path for a release without one, like a Cargo workspace root), `path` (relative to the repo root), `label` (`name 1.0.0 → 1.1.0`), `previous_version`, `version`, `bump`, `changelog`, `carried_along` (bumped only by a dependency cascade or fixed group), `concise`, `details_cut`, `prs` (pull request numbers, each once) and `entries` |
+| `releases` | Every release, cut or not. Each has `name`, `display_name` (the name, or the path for a release without one, like a Cargo workspace root), `path` (relative to the repo root), `label` (`name 1.0.0 → 1.1.0`, only the versions for a release without a name), `previous_version`, `version`, `bump`, `changelog`, `carried_along` (bumped only by a dependency cascade or fixed group), `concise`, `details_cut`, `prs` (pull request numbers, each once) and `entries` |
 | `releases[].entries` | Each has `summary`, `kind`, `scope`, `pr`, `commit` and `generated` (written by changesetter for a cascade or fixed group) |
 | `details` | Details sections still shown, in plan order. Each has `names`, `labels` and `body`; packages with identical changelog text share one |
 | `omitted` | Display names of packages whose details were dropped |
@@ -417,7 +417,7 @@ A template sees these variables:
 
 `pr_ref` writes a pull request the way the forge auto-links it, `#12` on GitHub and `!12` on Azure DevOps, so a reference costs no URL. It works as a function, `{{ pr_ref(12) }}`, and as a filter, `{{ r.prs|map("pr_ref")|join(" ") }}`.
 
-`details` and `omitted` can be empty, so test them with `{% if details %}` rather than reading `details[0]`, which fails only on the release where every section is dropped. A line holding only a `{% ... %}` tag leaves no blank line behind (`trim_blocks` and `lstrip_blocks` are on), and trailing whitespace is trimmed from the result. A variable that doesn't exist is an error, as is a syntax error. Both fail `version-pr` before the version branch is pushed or the version PR is touched; tags for a version PR that just merged are still pushed first. The error's first line names the template and line, such as `(in .changeset/version-pr.md.j2:4)`, and the lines around it follow. Text is never HTML-escaped, whatever the template file is called.
+A template should get shorter as details are dropped, as the presets do, since that's what the limit relies on. `details` and `omitted` can be empty, so test them with `{% if details %}` rather than reading `details[0]`, which fails only on the release where every section is dropped. A line holding only a `{% ... %}` tag leaves no blank line behind (`trim_blocks` and `lstrip_blocks` are on), and trailing whitespace is trimmed from the result. A variable that doesn't exist is an error, as is a syntax error. Both fail `version-pr` before the version branch is pushed or the version PR is touched; tags for a version PR that just merged are still pushed first. The error's first line names the template and line, such as `(in .changeset/version-pr.md.j2:4)`, and the lines around it follow. Text is never HTML-escaped, whatever the template file is called.
 
 Run [`changesetter version-pr --provider azure --print-context`](/cli#changesetter-version-pr) to see the variables for your repo's pending changesets. It needs no token and pushes nothing. Like `version-pr`, it reads the config, template and changesets from the committed HEAD, not your working tree, and runs `post_bump` hooks in a temporary worktree, so commit a template change before checking it.
 

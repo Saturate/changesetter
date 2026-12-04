@@ -73,6 +73,9 @@ impl TryFrom<RawVersionPr> for VersionPrConfig {
         let template = match (raw.preset, raw.template, raw.template_file) {
             (None, None, None) => TemplateSource::default(),
             (Some(preset), None, None) => TemplateSource::Preset(preset),
+            (None, Some(inline), None) if inline.trim().is_empty() => {
+                return Err("[version_pr]: template is empty".to_string());
+            }
             (None, Some(inline), None) => TemplateSource::Inline(inline),
             (None, None, Some(file)) => TemplateSource::File(file),
             _ => {
@@ -752,6 +755,12 @@ post_bump = ["cargo check", "cargo fmt"]
             format!("{err:#}").contains("set only one of preset, template and template_file"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn version_pr_rejects_an_empty_template() {
+        let err = load_str("[version_pr]\ntemplate = \"  \"\n").unwrap_err();
+        assert!(format!("{err:#}").contains("template is empty"), "{err:#}");
     }
 
     #[test]

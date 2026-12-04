@@ -356,10 +356,13 @@ pub fn render(plan: &ReleasePlan, body: &Body) -> anyhow::Result<String> {
 
 const TRUNCATED: &str = "\n\n_Truncated to fit the description limit. The changelog files in this PR have every entry._";
 
-/// Cuts `text` to `limit` units at the end of a line and says so. Used when
-/// the parts no cut can shorten, like the list of releases, are over the limit.
+/// Cuts `text` to `limit` units, at the end of a line where there is one,
+/// closes a code block the cut leaves open, and says it was truncated. Used
+/// when the parts no cut can shorten, like the list of releases, are over
+/// the limit.
 fn truncate(text: &str, limit: usize) -> String {
-    let room = limit.saturating_sub(len(TRUNCATED));
+    const FENCE_ROOM: usize = 1 + MAX_FENCE;
+    let room = limit.saturating_sub(len(TRUNCATED) + FENCE_ROOM);
     if room == 0 {
         return take_units(TRUNCATED.trim_start(), limit);
     }
@@ -368,7 +371,41 @@ fn truncate(text: &str, limit: usize) -> String {
         Some(end) => kept[..end].trim_end(),
         None => kept.as_str(),
     };
-    format!("{kept}{TRUNCATED}")
+    match open_fence(kept) {
+        Some(fence) => format!("{kept}\n{fence}{TRUNCATED}"),
+        None => format!("{kept}{TRUNCATED}"),
+    }
+}
+
+const MAX_FENCE: usize = 10;
+
+/// The fence of a code block `text` leaves open, if any.
+fn open_fence(text: &str) -> Option<String> {
+    let mut open: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim_start();
+        let marker: String = line
+            .chars()
+            .take_while(|c| *c == '`' || *c == '~')
+            .collect();
+        if marker.len() < 3
+            || marker
+                .chars()
+                .any(|c| c != marker.chars().next().unwrap_or('`'))
+        {
+            continue;
+        }
+        match &open {
+            Some(fence)
+                if marker.starts_with(fence.as_str()) && line[marker.len()..].trim().is_empty() =>
+            {
+                open = None
+            }
+            Some(_) => {}
+            None => open = Some(marker),
+        }
+    }
+    open.map(|fence| fence.chars().take(MAX_FENCE).collect())
 }
 
 fn take_units(text: &str, limit: usize) -> String {
@@ -755,6 +792,35 @@ mod tests {
         .unwrap();
         let kept = out.rsplit_once("\n\n_Truncated").unwrap().0;
         assert!(kept.ends_with("2.0.1"), "{kept}");
+    }
+
+    #[test]
+    fn truncation_closes_a_code_block_it_cuts_into() {
+        let code = format!("```rust\n{}```", "let x = 1;\n".repeat(500));
+        let mut releases = vec![release("@d/core", "1.0.0", "1.1.0", &code, &["fix"])];
+        for i in 0..120 {
+            releases.push(release(
+                &format!("@d/site-with-long-name-{i}"),
+                "2.0.0",
+                "2.0.1",
+                "#### Updated dependencies",
+                &["dependency-cascade"],
+            ));
+        }
+        let out = render(&plan(releases, &[]), AZURE_LIMIT);
+        assert!(len(&out) <= AZURE_LIMIT, "{}", len(&out));
+        assert_eq!(out.matches("```").count() % 2, 0, "{out}");
+        assert!(out.ends_with("```\n\n_Truncated to fit the description limit. The changelog files in this PR have every entry._"), "{out}");
+    }
+
+    #[test]
+    fn truncation_without_a_line_break_still_fits() {
+        let out = truncate(&"x".repeat(5000), 200);
+        assert!(len(&out) <= 200, "{}", len(&out));
+        assert!(
+            out.starts_with("xxx") && out.ends_with("every entry._"),
+            "{out}"
+        );
     }
 
     #[test]
