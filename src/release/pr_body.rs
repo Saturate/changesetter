@@ -367,11 +367,8 @@ fn truncate(text: &str, limit: usize) -> String {
         if room == 0 {
             return take_units(TRUNCATED.trim_start(), limit);
         }
-        let kept = take_units(text, room);
-        let kept = match kept.rfind('\n') {
-            Some(end) => kept[..end].trim_end(),
-            None => kept.as_str(),
-        };
+        let taken = take_units(text, room);
+        let kept = whole_lines(text, &taken);
         let close = crate::changelog::markdown::unclosed_fence(kept)
             .map(|(c, run)| format!("\n{}", c.to_string().repeat(run)));
         let needed = close.as_deref().map_or(0, len);
@@ -379,6 +376,27 @@ fn truncate(text: &str, limit: usize) -> String {
             return format!("{kept}{}{TRUNCATED}", close.unwrap_or_default());
         }
         reserved = needed;
+    }
+}
+
+/// `taken`, a prefix of `text`, cut back to the end of its last whole line,
+/// and back past a code fence that would open on that line with nothing in it.
+fn whole_lines<'a>(text: &str, taken: &'a str) -> &'a str {
+    let ends_a_line = taken.len() == text.len() || text[taken.len()..].starts_with('\n');
+    let mut kept = match taken.rfind('\n') {
+        _ if ends_a_line => taken.trim_end(),
+        Some(end) => taken[..end].trim_end(),
+        None => taken,
+    };
+    loop {
+        let (before, last) = kept.rsplit_once('\n').unwrap_or(("", kept));
+        let opens_empty_block = crate::changelog::markdown::fence_marker(last).is_some()
+            && crate::changelog::markdown::unclosed_fence(kept).is_some()
+            && crate::changelog::markdown::unclosed_fence(before).is_none();
+        if !opens_empty_block {
+            return kept;
+        }
+        kept = before.trim_end();
     }
 }
 
@@ -812,6 +830,20 @@ mod tests {
         let text = format!("intro\n\n    ```\n{}", "a line of filler text\n".repeat(50));
         let out = truncate(&text, 200);
         assert!(!out.contains("\n```\n\n_Truncated"), "{out}");
+    }
+
+    #[test]
+    fn truncation_keeps_a_line_that_ends_exactly_at_the_cut() {
+        let text = format!("aaa\nbbb\n{}", "c".repeat(100));
+        let out = truncate(&text, 7 + len(TRUNCATED));
+        assert_eq!(out, format!("aaa\nbbb{TRUNCATED}"));
+    }
+
+    #[test]
+    fn truncation_drops_a_code_block_it_would_leave_empty() {
+        let text = format!("intro\n\n```\n{}", "x\n".repeat(200));
+        let out = truncate(&text, len(TRUNCATED) + 15);
+        assert_eq!(out, format!("intro{TRUNCATED}"));
     }
 
     #[test]
