@@ -424,6 +424,11 @@ impl BodyTemplate {
                 source: pr_body::SECTIONS.to_string(),
                 needs_origins: false,
             },
+            TemplateSource::Preset(Preset::Table) => Self {
+                name: "table preset".to_string(),
+                source: pr_body::TABLE.to_string(),
+                needs_origins: true,
+            },
             TemplateSource::Inline(text) => Self {
                 name: "[version_pr] template".to_string(),
                 source: text.clone(),

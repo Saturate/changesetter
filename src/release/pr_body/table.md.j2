@@ -1,0 +1,35 @@
+This PR was opened by [changesetter](https://github.com/Saturate/changesetter). Merging it releases the packages below; the details are what goes into each package's changelog.
+{% if not releases and not notes %}
+
+Nothing is released; merging only removes changesets that bump nothing.
+{% endif %}
+{% if releases %}
+
+| Package | Version | PRs |
+| --- | --- | --- |
+{% for r in releases %}
+| {{ r.name }} | {{ r.previous_version }} → {{ r.version }} | {% if r.carried_along %}dependencies only{% else %}{{ r.prs|map("pr_ref")|join(" ") }}{% endif %} |
+{% endfor %}
+{% endif %}
+{% if details %}
+
+## Details
+{% for d in details %}
+
+### {{ d.labels|join(", ") }}
+
+{{ d.body }}
+{% endfor %}
+{% endif %}
+{% if omitted %}
+
+_Details cut to fit the description limit: {{ omitted|join(", ") }}. The changelog files in this PR have every entry._
+{% endif %}
+{% if notes %}
+
+## Not versioned
+
+{% for n in notes %}
+- {{ n.title }}
+{% endfor %}
+{% endif %}

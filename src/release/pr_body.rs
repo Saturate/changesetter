@@ -21,6 +21,8 @@ pub const GITHUB_LIMIT: usize = 65536;
 
 /// Today's layout: a section per package, carried-along packages as one line each.
 pub const SECTIONS: &str = include_str!("pr_body/sections.md.j2");
+/// A table of every release, then details sections, which are what gets cut.
+pub const TABLE: &str = include_str!("pr_body/table.md.j2");
 
 const NO_ENTRY: &str = "_No changelog entry._";
 
@@ -39,6 +41,15 @@ impl Body<'static> {
         Self {
             name: "sections preset",
             template: SECTIONS,
+            forge,
+            limit,
+        }
+    }
+
+    pub fn table(forge: Forge, limit: usize) -> Self {
+        Self {
+            name: "table preset",
+            template: TABLE,
             forge,
             limit,
         }
@@ -239,6 +250,7 @@ fn environment(forge: Forge) -> Environment<'static> {
             .expect("default delimiters are valid"),
     );
     env.add_function("pr_ref", move |n: u64| pr_ref(forge, n));
+    env.add_filter("pr_ref", move |n: u64| pr_ref(forge, n));
     env
 }
 
@@ -388,6 +400,88 @@ mod tests {
         )
         .unwrap();
         assert_eq!(body, "3 9");
+    }
+
+    fn release_with_prs(name: &str, changelog: &str, prs: &[u64]) -> PlannedRelease {
+        let ids: Vec<String> = prs.iter().map(|n| format!("cs-{n}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut r = release(name, "1.4.0", "1.5.0", changelog, &ids);
+        for (e, n) in r.entries.iter_mut().zip(prs) {
+            e.origin = Some(crate::changeset::types::Origin {
+                commit: format!("{n:07}"),
+                author: "Ada".into(),
+                pr: Some(*n),
+            });
+        }
+        r
+    }
+
+    fn nineteen_releases() -> ReleasePlan {
+        let mut releases = Vec::new();
+        for i in 0..6 {
+            let text = format!(
+                "#### Checkout step {i}\n\n{}",
+                "Reworked the form validation and error summary. ".repeat(8)
+            );
+            releases.push(release_with_prs(
+                &format!("@d/app-{i}"),
+                &text,
+                &[4000 + i, 4010 + i],
+            ));
+        }
+        for i in 0..7 {
+            releases.push(release_with_prs(
+                &format!("@d/lib-{i}"),
+                &format!("#### Fix {i}\n\nFixed an edge case in the date parser."),
+                &[4020 + i],
+            ));
+        }
+        for i in 0..6 {
+            releases.push(release(
+                &format!("@d/site-{i}"),
+                "2.0.0",
+                "2.0.1",
+                "#### Updated dependencies",
+                &["dependency-cascade"],
+            ));
+        }
+        plan(releases, &["Moved CI to a new pool"])
+    }
+
+    #[test]
+    fn the_table_lists_every_release_while_details_are_cut() {
+        let p = nineteen_releases();
+        let body = super::render(&p, &Body::table(Forge::AzureDevOps, AZURE_LIMIT)).unwrap();
+        assert!(len(&body) <= AZURE_LIMIT, "{}", len(&body));
+        for r in &p.releases {
+            assert!(
+                body.contains(&format!("| {} |", r.name)),
+                "{} missing\n{body}",
+                r.name
+            );
+        }
+        assert!(
+            body.contains("| @d/app-0 | 1.4.0 → 1.5.0 | !4000 !4010 |"),
+            "{body}"
+        );
+        assert!(
+            body.contains("| @d/site-0 | 2.0.0 → 2.0.1 | dependencies only |"),
+            "{body}"
+        );
+        assert!(body.contains("_Details cut to fit"), "{body}");
+        insta::assert_snapshot!(body);
+    }
+
+    #[test]
+    fn the_table_shows_all_details_when_they_fit() {
+        let p = nineteen_releases();
+        let body = super::render(&p, &Body::table(Forge::GitHub, GITHUB_LIMIT)).unwrap();
+        assert!(
+            body.contains("| @d/app-0 | 1.4.0 → 1.5.0 | #4000 #4010 |"),
+            "{body}"
+        );
+        assert!(body.contains("### @d/lib-6 1.4.0 → 1.5.0"), "{body}");
+        assert!(!body.contains("_Details cut"), "{body}");
     }
 
     #[test]

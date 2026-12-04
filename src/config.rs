@@ -53,6 +53,7 @@ impl Default for TemplateSource {
 #[serde(rename_all = "lowercase")]
 pub enum Preset {
     Sections,
+    Table,
 }
 
 #[derive(Deserialize, Default)]
