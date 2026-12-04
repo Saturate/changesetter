@@ -298,7 +298,7 @@ Where an entry came from is read from local git, with no network calls:
 
 Issue references are a prefix followed by digits, standing alone: not inside a word or after a `\`. Code (fenced, indented or in backticks), existing links, link reference definitions, URLs written out in the text and HTML tags and anchors are left alone. `#123` links to the repo's issues on GitHub and GitLab. `[[changelog.issue_links]]` adds other prefixes, and the digits replace `{id}` in `url`. A `#` entry there replaces the default.
 
-The pull request and commit are added only in grouped changelogs, where every entry is one list item. In a flat changelog, `links = true` links issue references only. `status --output json` and `release --output json` have `commit`, `author` and `pr` for every entry either way. Without `--output json` or `links`, the history isn't read at all.
+The pull request and commit are added only in grouped changelogs, where every entry is one list item. In a flat changelog, `links = true` links issue references only. `status --output json` and `release --output json` have `commit`, `author` and `pr` for every entry either way. Without `--output json`, `links` or a [version PR template](#version-pr-description) other than the `sections` preset, the history isn't read at all.
 
 `repo_url` defaults to the `origin` remote. A remote with no web pages (a local path or `file://`) gives no links, and an SSH host alias from `~/.ssh/config` can't be turned into the real host, so set `repo_url` in those cases.
 
@@ -390,7 +390,7 @@ concise = ["tools/*"]
 | `priority` | `[]` | Globs over a package's name or path, in the order its details are kept when the description is too long |
 | `concise` | `[]` | Globs over a package's name or path for packages listed without a details section |
 
-Set at most one of `preset`, `template` and `template_file`.
+Set at most one of `preset`, `template` and `template_file`. The `table` preset and custom templates get each release's pull requests from the git history, [as links do](#links), so check out with full history (`fetch-depth: 0`, or `fetchDepth: 0` on Azure Pipelines). In a shallow clone they're empty, and `version-pr` warns.
 
 ### Length limit
 

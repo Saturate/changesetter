@@ -208,13 +208,13 @@ fn scan(lines: &[&str]) -> (Vec<bool>, Option<(char, usize)>) {
     (code, unclosed.map(|(c, run, _)| (c, run)))
 }
 
-/// Per line of `text` (split after each '\n'), whether it's fenced code.
 /// The fence character and run length of a code block `text` leaves open.
 pub(crate) fn unclosed_fence(text: &str) -> Option<(char, usize)> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     scan(&lines).1
 }
 
+/// Per line of `text` (split after each '\n'), whether it's fenced code.
 pub(crate) fn fenced_lines(text: &str) -> Vec<bool> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     scan(&lines).0

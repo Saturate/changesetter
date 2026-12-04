@@ -416,6 +416,18 @@ fn context_json(repo_root: &Path, provider: Provider) -> anyhow::Result<serde_js
     Ok(serde_json::to_value(ctx)?)
 }
 
+/// A warning when the template lists pull requests, which are read from
+/// the history, and the checkout is shallow, so it has none to read.
+fn shallow_warning(repo_root: &Path, needs_origins: bool) -> anyhow::Result<Option<&'static str>> {
+    if !needs_origins {
+        return Ok(None);
+    }
+    let shallow = git(repo_root, &["rev-parse", "--is-shallow-repository"])?;
+    Ok((shallow.trim() == "true").then_some(
+        "warning: shallow clone: the version PR template's pull request numbers come from the history; check out with full history (fetch-depth: 0) to list them",
+    ))
+}
+
 /// A version bump in a throwaway checkout, with what the description
 /// needs from that checkout's config.
 struct Bumped {
@@ -428,6 +440,9 @@ impl Bumped {
     fn in_checkout(wt: &Path, always_origins: bool) -> anyhow::Result<Self> {
         let config = Config::load(wt)?.version_pr;
         let template = BodyTemplate::load(wt, &config.template)?;
+        if let Some(warning) = shallow_warning(wt, always_origins || template.needs_origins)? {
+            eprintln!("{warning}");
+        }
         let result = executor::execute_version(
             wt,
             &ExecuteOptions {
@@ -1124,6 +1139,26 @@ mod tests {
         assert_eq!(ctx["omitted"], serde_json::json!([]));
         assert!(!remote_refs(&r).contains(VERSION_BRANCH));
         assert_eq!(sh(&r.work, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn a_shallow_clone_warns_when_the_template_lists_pull_requests() {
+        let r = repo(true);
+        let shallow = r._tmp.path().join("shallow-warn");
+        sh(
+            r._tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                &format!("file://{}", r.origin.display()),
+                shallow.to_str().unwrap(),
+            ],
+        );
+        assert!(shallow_warning(&shallow, true).unwrap().is_some());
+        assert!(shallow_warning(&shallow, false).unwrap().is_none());
+        assert!(shallow_warning(&r.work, true).unwrap().is_none());
     }
 
     #[test]
