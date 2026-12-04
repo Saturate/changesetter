@@ -152,8 +152,8 @@ impl Linker {
     }
 
     /// " ([#24](…/pull/24), [a1b2c3d](…/commit/…))" for an entry's origin,
-    /// or the same without links when there's no repo URL. Empty without an
-    /// origin.
+    /// with `!24` on GitLab and Azure DevOps, or the same without links when
+    /// there's no repo URL. Empty without an origin.
     pub fn origin_suffix(&self, origin: Option<&Origin>) -> String {
         let Some(origin) = origin else {
             return String::default();

@@ -361,23 +361,25 @@ const TRUNCATED: &str = "\n\n_Truncated to fit the description limit. The change
 /// when the parts no cut can shorten, like the list of releases, are over
 /// the limit.
 fn truncate(text: &str, limit: usize) -> String {
-    const FENCE_ROOM: usize = 1 + MAX_FENCE;
-    let room = limit.saturating_sub(len(TRUNCATED) + FENCE_ROOM);
-    if room == 0 {
-        return take_units(TRUNCATED.trim_start(), limit);
-    }
-    let kept = take_units(text, room);
-    let kept = match kept.rfind('\n') {
-        Some(end) => kept[..end].trim_end(),
-        None => kept.as_str(),
-    };
-    match open_fence(kept) {
-        Some(fence) => format!("{kept}\n{fence}{TRUNCATED}"),
-        None => format!("{kept}{TRUNCATED}"),
+    let mut reserved = 0;
+    loop {
+        let room = limit.saturating_sub(len(TRUNCATED) + reserved);
+        if room == 0 {
+            return take_units(TRUNCATED.trim_start(), limit);
+        }
+        let kept = take_units(text, room);
+        let kept = match kept.rfind('\n') {
+            Some(end) => kept[..end].trim_end(),
+            None => kept.as_str(),
+        };
+        let close = open_fence(kept).map(|fence| format!("\n{fence}"));
+        let needed = close.as_deref().map_or(0, len);
+        if needed <= reserved {
+            return format!("{kept}{}{TRUNCATED}", close.unwrap_or_default());
+        }
+        reserved = needed;
     }
 }
-
-const MAX_FENCE: usize = 10;
 
 /// The fence of a code block `text` leaves open, if any.
 fn open_fence(text: &str) -> Option<String> {
@@ -405,7 +407,7 @@ fn open_fence(text: &str) -> Option<String> {
             None => open = Some(marker),
         }
     }
-    open.map(|fence| fence.chars().take(MAX_FENCE).collect())
+    open
 }
 
 fn take_units(text: &str, limit: usize) -> String {
@@ -811,6 +813,15 @@ mod tests {
         assert!(len(&out) <= AZURE_LIMIT, "{}", len(&out));
         assert_eq!(out.matches("```").count() % 2, 0, "{out}");
         assert!(out.ends_with("```\n\n_Truncated to fit the description limit. The changelog files in this PR have every entry._"), "{out}");
+    }
+
+    #[test]
+    fn truncation_with_a_long_fence_still_fits() {
+        let fence = "`".repeat(40);
+        let text = format!("{fence}\n{}", "let x = 1;\n".repeat(500));
+        let out = truncate(&text, 300);
+        assert!(len(&out) <= 300, "{}", len(&out));
+        assert!(out.contains(&format!("\n{fence}\n\n_Truncated")), "{out}");
     }
 
     #[test]
