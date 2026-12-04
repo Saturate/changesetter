@@ -288,7 +288,7 @@ With `links = true`, each entry in a grouped changelog ends with the pull reques
 - **world:** New biomes, closes [#12](https://github.com/acme/game/issues/12) and [GAME-7](https://jira.example.com/browse/GAME-7) ([#31](https://github.com/acme/game/pull/31), [63c42f2](https://github.com/acme/game/commit/63c42f2…))
 ```
 
-The links point at `repo_url`, which defaults to the `origin` remote turned into a web URL (credentials and `.git` dropped). GitHub, GitLab (any host with `gitlab` in its name) and Azure DevOps URLs are understood; other hosts get GitHub-style paths. Without a usable URL, the pull request and commit are written as plain text: `(#31, 63c42f2)`.
+The links point at `repo_url`, which defaults to the `origin` remote turned into a web URL (credentials and `.git` dropped). GitHub, GitLab (any host with `gitlab` in its name) and Azure DevOps URLs are understood; other hosts get GitHub-style paths. On GitLab and Azure DevOps the pull request link reads `[!31](…)`, as those forges write merge and pull requests; there `#31` is an issue or a work item. Without a usable URL, the pull request and commit are written as plain text: `(#31, 63c42f2)`.
 
 Where an entry came from is read from local git, with no network calls:
 
@@ -369,6 +369,82 @@ tag_annotated = true
 | `commit_message` | `"chore: release {versions}"` | Commit message template. `{versions}` expands to `name@version, ...` |
 | `tag_annotated` | `true` | Use annotated tags with changelog as the message. Set `false` for lightweight tags |
 
+## Version PR description
+
+`changesetter version-pr` writes the version PR's description from a [minijinja](https://docs.rs/minijinja) template, which uses Jinja2 syntax. Pick a built-in preset or write your own:
+
+```toml
+[version_pr]
+preset = "table"          # or "sections", the default
+# template = """..."""    # a template inline
+# template_file = ".changeset/version-pr.md.j2"
+priority = ["apps/*", "packages/*"]
+concise = ["tools/*"]
+```
+
+| Field | Default | Description |
+|---|---|---|
+| `preset` | `"sections"` | `sections`: a section per package with its changelog entries, packages bumped only by a dependency cascade on one line each. `table`: a table of every package with its version and pull requests, then the changelog entries under `## Details` |
+| `template` | | A template written inline |
+| `template_file` | | Path to a template file, relative to the repo root. It's read from the commit being released, like the changesets |
+| `priority` | `[]` | Globs over a package's name or path, in the order its details are kept when the description is too long |
+| `concise` | `[]` | Globs over a package's name or path for packages listed without a details section |
+
+Set at most one of `preset`, `template` and `template_file`.
+
+### Length limit
+
+Azure DevOps rejects a description over 4000 characters, and GitHub one over 65536. When the rendered description is too long, changesetter drops one details section, renders the template again, and repeats until it fits. A section shared by several packages (identical changelog text) is dropped as one. Sections go in this order:
+
+1. Packages that match no `priority` glob, last package first.
+2. Then the groups in `priority`, from the last glob to the first, last package first within each.
+
+Packages bumped only by a dependency cascade, and `concise` packages, have no details section, so nothing of theirs is dropped. The `table` preset keeps every package's row; only details are dropped, and a line under them names whose. If the text is still too long when every section is gone, it's cut at the limit.
+
+### Writing a template
+
+A template sees these variables:
+
+| Variable | Contents |
+|---|---|
+| `releases` | Every release, cut or not. Each has `name`, `path` (relative to the repo root), `label` (`name 1.0.0 → 1.1.0`), `previous_version`, `version`, `bump`, `changelog`, `carried_along` (bumped only by a dependency cascade or fixed group), `concise`, `details_cut`, `prs` (pull request numbers, each once) and `entries` |
+| `releases[].entries` | Each has `summary`, `kind`, `scope`, `pr`, `commit` and `generated` (written by changesetter for a cascade or fixed group) |
+| `details` | Details sections still shown, in plan order. Each has `names`, `labels` and `body`; packages with identical changelog text share one |
+| `omitted` | Names of packages whose details were dropped |
+| `notes` | None-bump changesets with a title: `title`, `summary`, `pr` |
+| `forge` | `github` or `azure_devops` |
+| `limit` | The forge's description limit |
+
+`pr_ref` writes a pull request the way the forge auto-links it, `#12` on GitHub and `!12` on Azure DevOps, so a reference costs no URL. It works as a function, `{{ pr_ref(12) }}`, and as a filter, `{{ r.prs|map("pr_ref")|join(" ") }}`.
+
+A line holding only a `{% ... %}` tag leaves no blank line behind (`trim_blocks` and `lstrip_blocks` are on), and trailing whitespace is trimmed from the result. A variable that doesn't exist is an error, as is a syntax error. Both fail `version-pr` before it pushes anything, and the message ends with the template and line, such as `(in .changeset/version-pr.md.j2:4)`, followed by the lines around it.
+
+Run [`changesetter version-pr --provider azure --print-context`](/cli#changesetter-version-pr) to see the variables for your repo's pending changesets. It needs no token and pushes nothing.
+
+A template with a short intro and a table:
+
+```jinja
+Merging this releases {{ releases|length }} packages.
+
+| Package | Version | PRs |
+| --- | --- | --- |
+{% for r in releases %}
+| {{ r.name }} | {{ r.version }} | {% if r.carried_along %}dependencies only{% else %}{{ r.prs|map("pr_ref")|join(" ") }}{% endif %} |
+{% endfor %}
+{% for d in details %}
+
+### {{ d.labels|join(", ") }}
+
+{{ d.body }}
+{% endfor %}
+{% if omitted %}
+
+_Not shown: {{ omitted|join(", ") }}._
+{% endif %}
+```
+
+The presets are in the repository at `src/release/pr_body/`, to copy from.
+
 ## Hooks
 
 Commands to run after version bumps, before committing:
@@ -417,4 +493,8 @@ tag_annotated = true
 
 [hooks]
 post_bump = ["cargo check"]
+
+[version_pr]
+preset = "table"
+priority = ["web"]
 ```
