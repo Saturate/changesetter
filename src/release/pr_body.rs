@@ -1,6 +1,17 @@
 //! The version PR's description: what merging it releases, written as the
-//! changelog will read, for the person approving the release.
+//! changelog will read, for the person approving the release. It's rendered
+//! from a minijinja template, and the length limit is applied here because a
+//! template can't measure its own output.
 
+use std::collections::BTreeSet;
+
+use anyhow::anyhow;
+use minijinja::syntax::SyntaxConfig;
+use minijinja::value::Serde;
+use minijinja::{Environment, UndefinedBehavior, Value};
+use serde::Serialize;
+
+use crate::changelog::links::{Forge, pr_ref};
 use crate::release::plan::{PlannedRelease, ReleasePlan};
 
 /// Azure DevOps rejects a pull request description over 4000 characters.
@@ -8,7 +19,81 @@ pub const AZURE_LIMIT: usize = 4000;
 /// GitHub's limit on a pull request body.
 pub const GITHUB_LIMIT: usize = 65536;
 
-const INTRO: &str = "This PR was opened by [changesetter](https://github.com/Saturate/changesetter). Merging it releases the packages below; each section is what goes into that package's changelog.";
+/// Today's layout: a section per package, carried-along packages as one line each.
+pub const SECTIONS: &str = include_str!("pr_body/sections.md.j2");
+
+const NO_ENTRY: &str = "_No changelog entry._";
+
+/// How to render the description.
+#[derive(Debug, Clone)]
+pub struct Body<'a> {
+    pub template: &'a str,
+    pub forge: Forge,
+    pub limit: usize,
+}
+
+impl Body<'static> {
+    pub fn sections(forge: Forge, limit: usize) -> Self {
+        Self {
+            template: SECTIONS,
+            forge,
+            limit,
+        }
+    }
+}
+
+/// What a template sees, and what `--print-context` prints.
+#[derive(Debug, Clone, Serialize)]
+pub struct Context {
+    pub forge: &'static str,
+    pub limit: usize,
+    pub releases: Vec<ReleaseContext>,
+    /// Details sections in plan order, one per distinct changelog text, so
+    /// packages with the same text share one. Cut sections are left out.
+    pub details: Vec<DetailContext>,
+    pub notes: Vec<NoteContext>,
+    /// Names of packages whose details were cut to fit the limit.
+    pub omitted: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReleaseContext {
+    pub name: String,
+    pub path: String,
+    pub label: String,
+    pub previous_version: String,
+    pub version: String,
+    pub bump: String,
+    pub changelog: String,
+    pub carried_along: bool,
+    pub details_cut: bool,
+    pub prs: Vec<u64>,
+    pub entries: Vec<EntryContext>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EntryContext {
+    pub summary: String,
+    pub kind: String,
+    pub scope: Option<String>,
+    pub pr: Option<u64>,
+    pub commit: Option<String>,
+    pub generated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DetailContext {
+    pub names: Vec<String>,
+    pub labels: Vec<String>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NoteContext {
+    pub title: String,
+    pub summary: String,
+    pub pr: Option<u64>,
+}
 
 /// Entries changesetter writes itself when a dependency bump cascades, or a
 /// fixed group pulls a package along, rather than from a changeset.
@@ -30,102 +115,166 @@ fn label(release: &PlannedRelease) -> String {
     format!("{name}{} → {}", release.previous_version, release.version)
 }
 
-/// Renders the description and cuts it to `limit` UTF-16 code units. Packages with
-/// their own changesets get a section each; packages released only because
-/// a dependency or fixed group moved are one line each, since their entry
-/// says nothing a reviewer needs to read. When it doesn't fit, whole
-/// sections are dropped from the end and a note names what was left out.
-pub fn render(plan: &ReleasePlan, limit: usize) -> String {
-    // Packages with the same changelog text share one section, as when a
-    // fix is inlined into every app that depends on the fixed package.
-    let mut shared: Vec<(Vec<String>, Vec<String>, String)> = Vec::new();
-    let mut carried = Vec::new();
-    for r in &plan.releases {
+fn forge_name(forge: Forge) -> &'static str {
+    match forge {
+        Forge::GitHub => "github",
+        Forge::GitLab => "gitlab",
+        Forge::AzureDevOps => "azure_devops",
+    }
+}
+
+fn details_text(release: &PlannedRelease) -> String {
+    let changelog = release.changelog.trim();
+    if changelog.is_empty() {
+        NO_ENTRY.to_string()
+    } else {
+        changelog.to_string()
+    }
+}
+
+/// Releases that get a details section, grouped by identical text, as
+/// indexes into `plan.releases`.
+fn detail_groups(plan: &ReleasePlan) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, r) in plan.releases.iter().enumerate() {
         if is_carried_along(r) {
-            carried.push(format!("- {}", label(r)));
             continue;
         }
-        let changelog = r.changelog.trim();
-        let body = if changelog.is_empty() {
-            "_No changelog entry._".to_string()
-        } else {
-            changelog.to_string()
-        };
-        match shared.iter_mut().find(|(_, _, b)| *b == body) {
-            Some((names, labels, _)) => {
-                names.push(r.name.clone());
-                labels.push(label(r));
-            }
-            None => shared.push((vec![r.name.clone()], vec![label(r)], body)),
+        let text = details_text(r);
+        match groups.iter_mut().find(|(t, _)| *t == text) {
+            Some((_, members)) => members.push(i),
+            None => groups.push((text, vec![i])),
         }
     }
-    let mut sections: Vec<(String, String)> = shared
-        .into_iter()
-        .map(|(names, labels, body)| {
-            (
-                names.join(", "),
-                format!("## {}\n\n{body}", labels.join(", ")),
-            )
+    groups.into_iter().map(|(_, members)| members).collect()
+}
+
+/// The template context with the releases in `cut` left out of the details.
+pub fn context(plan: &ReleasePlan, forge: Forge, limit: usize, cut: &BTreeSet<usize>) -> Context {
+    let releases = plan
+        .releases
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let mut prs: Vec<u64> = Vec::new();
+            for pr in r.entries.iter().filter_map(|e| e.origin.as_ref()?.pr) {
+                if !prs.contains(&pr) {
+                    prs.push(pr);
+                }
+            }
+            ReleaseContext {
+                name: r.name.clone(),
+                path: r.path.to_string_lossy().replace('\\', "/"),
+                label: label(r),
+                previous_version: r.previous_version.to_string(),
+                version: r.version.to_string(),
+                bump: r.bump.to_string(),
+                changelog: r.changelog.trim().to_string(),
+                carried_along: is_carried_along(r),
+                details_cut: cut.contains(&i),
+                prs,
+                entries: r
+                    .entries
+                    .iter()
+                    .map(|e| EntryContext {
+                        summary: e.summary.clone(),
+                        kind: e.kind.clone(),
+                        scope: e.scope.clone(),
+                        pr: e.origin.as_ref().and_then(|o| o.pr),
+                        commit: e.origin.as_ref().map(|o| o.commit.clone()),
+                        generated: e.generated,
+                    })
+                    .collect(),
+            }
         })
         .collect();
-    if !carried.is_empty() {
-        sections.push((
-            "dependency updates".to_string(),
-            format!("## Dependency updates only\n\n{}", carried.join("\n")),
-        ));
+    let mut details = Vec::new();
+    let mut omitted = Vec::new();
+    for members in detail_groups(plan) {
+        let names: Vec<String> = members
+            .iter()
+            .map(|&i| plan.releases[i].name.clone())
+            .collect();
+        if members.iter().any(|i| cut.contains(i)) {
+            omitted.extend(names);
+            continue;
+        }
+        details.push(DetailContext {
+            names,
+            labels: members.iter().map(|&i| label(&plan.releases[i])).collect(),
+            body: details_text(&plan.releases[members[0]]),
+        });
     }
-    let notes: Vec<String> = plan
+    let notes = plan
         .none_entries
         .iter()
         .filter(|n| !n.title.trim().is_empty())
-        .map(|n| format!("- {}", n.title.trim()))
+        .map(|n| NoteContext {
+            title: n.title.trim().to_string(),
+            summary: n.summary.clone(),
+            pr: n.origin.as_ref().and_then(|o| o.pr),
+        })
         .collect();
-    if !notes.is_empty() {
-        sections.push((
-            "unversioned notes".to_string(),
-            format!("## Not versioned\n\n{}", notes.join("\n")),
-        ));
+    Context {
+        forge: forge_name(forge),
+        limit,
+        releases,
+        details,
+        notes,
+        omitted,
     }
-    if sections.is_empty() {
-        return format!(
-            "{INTRO}\n\nNothing is released; merging only removes changesets that bump nothing."
-        );
-    }
+}
 
-    let full = std::iter::once(INTRO.to_string())
-        .chain(sections.iter().map(|(_, s)| s.clone()))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if len(&full) <= limit {
-        return full;
-    }
+fn environment(forge: Forge) -> Environment<'static> {
+    let mut env = Environment::new();
+    env.set_undefined_behavior(UndefinedBehavior::Strict);
+    env.set_syntax(
+        SyntaxConfig::builder()
+            .trim_blocks(true)
+            .lstrip_blocks(true)
+            .build()
+            .expect("default delimiters are valid"),
+    );
+    env.add_function("pr_ref", move |n: u64| pr_ref(forge, n));
+    env
+}
 
-    let mut out = INTRO.to_string();
-    let mut shown = 0;
-    for (i, (_, section)) in sections.iter().enumerate() {
-        let left_out = &sections[i + 1..];
-        let note = truncation_note(left_out.iter().map(|(n, _)| n.as_str()));
-        let candidate = format!("{out}\n\n{section}");
-        if len(&candidate) + 2 + len(&note) > limit {
-            break;
+/// Renders the description within `body.limit` UTF-16 code units. When it
+/// doesn't fit, details sections are cut from the end, a section shared by
+/// several packages as one, and rendered again; the template names what was
+/// cut through `omitted`. Text still over the limit is truncated.
+pub fn render(plan: &ReleasePlan, body: &Body) -> anyhow::Result<String> {
+    let env = environment(body.forge);
+    let template = env
+        .template_from_named_str("version PR template", body.template)
+        .map_err(|e| anyhow!("{e:#}"))?;
+    let mut cut_order = detail_groups(plan);
+    let mut cut = BTreeSet::new();
+    loop {
+        let ctx = context(plan, body.forge, body.limit, &cut);
+        let out = template
+            .render(Value::from(Serde(&ctx)))
+            .map_err(|e| anyhow!("{e:#}"))?
+            .trim_end()
+            .to_string();
+        if len(&out) <= body.limit {
+            return Ok(out);
         }
-        out = candidate;
-        shown += 1;
+        match cut_order.pop() {
+            Some(members) => cut.extend(members),
+            None => return Ok(truncate(&out, body.limit)),
+        }
     }
-    let note = truncation_note(sections[shown..].iter().map(|(n, _)| n.as_str()));
-    let mut out = format!("{out}\n\n{note}");
-    // A limit too small for the intro and the note still gets a valid body.
-    if len(&out) > limit {
-        let mut used = 0;
-        out = out
-            .chars()
-            .take_while(|c| {
-                used += c.len_utf16();
-                used <= limit
-            })
-            .collect();
-    }
-    out
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    let mut used = 0;
+    text.chars()
+        .take_while(|c| {
+            used += c.len_utf16();
+            used <= limit
+        })
+        .collect()
 }
 
 /// Length as Azure DevOps and GitHub count it: UTF-16 code units, so an
@@ -134,20 +283,15 @@ fn len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
-fn truncation_note<'a>(left_out: impl Iterator<Item = &'a str>) -> String {
-    let names: Vec<&str> = left_out.collect();
-    if names.is_empty() {
-        return String::new();
-    }
-    let list = names.join(", ");
-    format!(
-        "_Cut to fit the description limit. Not shown: {list}. The changelog files in this PR have every entry._"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const INTRO: &str = "This PR was opened by [changesetter](https://github.com/Saturate/changesetter). Merging it releases the packages below; each section is what goes into that package's changelog.";
+
+    fn render(p: &ReleasePlan, limit: usize) -> String {
+        super::render(p, &Body::sections(Forge::AzureDevOps, limit)).unwrap()
+    }
     use crate::changeset::types::BumpLevel;
     use crate::package::types::Version;
     use crate::release::plan::NoneEntry;
@@ -179,6 +323,67 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    fn custom(p: &ReleasePlan, template: &str, forge: Forge) -> anyhow::Result<String> {
+        super::render(
+            p,
+            &Body {
+                template,
+                forge,
+                limit: GITHUB_LIMIT,
+            },
+        )
+    }
+
+    #[test]
+    fn a_template_syntax_error_names_the_line() {
+        let err = custom(&plan(vec![], &[]), "ok\n{% for %}", Forge::GitHub).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("version PR template:2"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_variable_is_an_error_not_blank_text() {
+        let p = plan(vec![release("@d/a", "1.0.0", "1.0.1", "Fix", &["a"])], &[]);
+        let err = custom(
+            &p,
+            "{% for r in releases %}{{ r.versoin }}{% endfor %}",
+            Forge::GitHub,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("undefined"), "{err:#}");
+    }
+
+    #[test]
+    fn pr_ref_spells_pull_requests_for_the_forge() {
+        let p = plan(vec![], &[]);
+        assert_eq!(
+            custom(&p, "{{ pr_ref(5) }}", Forge::AzureDevOps).unwrap(),
+            "!5"
+        );
+        assert_eq!(custom(&p, "{{ pr_ref(5) }}", Forge::GitHub).unwrap(), "#5");
+    }
+
+    #[test]
+    fn releases_list_their_pull_requests_once_each() {
+        let mut r = release("@d/a", "1.0.0", "1.0.1", "Fix", &["a", "b", "c"]);
+        for (e, pr) in r.entries.iter_mut().zip([Some(3), Some(3), Some(9)]) {
+            e.origin = Some(crate::changeset::types::Origin {
+                commit: "abc".into(),
+                author: "Ada".into(),
+                pr,
+            });
+        }
+        let body = custom(
+            &plan(vec![r], &[]),
+            "{% for r in releases %}{{ r.prs|map('string')|join(' ') }}{% endfor %}",
+            Forge::GitHub,
+        )
+        .unwrap();
+        assert_eq!(body, "3 9");
     }
 
     #[test]

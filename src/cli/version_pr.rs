@@ -13,6 +13,15 @@ pub enum Provider {
     Github,
 }
 
+impl Provider {
+    fn forge(self) -> crate::changelog::links::Forge {
+        match self {
+            Provider::Azure => crate::changelog::links::Forge::AzureDevOps,
+            Provider::Github => crate::changelog::links::Forge::GitHub,
+        }
+    }
+}
+
 #[derive(Args)]
 pub struct VersionPrArgs {
     /// Where the repository is hosted. Azure reads SYSTEM_ACCESSTOKEN,
@@ -221,7 +230,11 @@ pub fn run_with(
         return Ok(outcome);
     }
 
-    let body = push_version_branch(repo_root, &args.remote, forge.body_limit())?;
+    let body = push_version_branch(
+        repo_root,
+        &args.remote,
+        &crate::release::pr_body::Body::sections(args.provider.forge(), forge.body_limit()),
+    )?;
     outcome.version_pr = Some(match forge.open_version_pr()? {
         Some(pr) => {
             forge.update_version_pr(&pr, &body)?;
@@ -328,7 +341,11 @@ fn tag_commit(
 /// the version branch, and returns the PR description. The caller's
 /// checkout is never touched: uncommitted edits and stray files in it stay
 /// out of the version PR, and a failed bump leaves it as it was.
-fn push_version_branch(repo_root: &Path, remote: &str, limit: usize) -> anyhow::Result<String> {
+fn push_version_branch(
+    repo_root: &Path,
+    remote: &str,
+    body: &crate::release::pr_body::Body,
+) -> anyhow::Result<String> {
     let head = tag::resolve_commit(repo_root, "HEAD")?;
     let worktree = tag::TempWorktree::add(repo_root, &head)?;
     let wt = worktree.path.as_path();
@@ -342,7 +359,7 @@ fn push_version_branch(repo_root: &Path, remote: &str, limit: usize) -> anyhow::
             check_tags: false,
         },
     )?;
-    let body = crate::release::pr_body::render(&result.plan, limit);
+    let body = crate::release::pr_body::render(&result.plan, body)?;
 
     git(wt, &["add", "-A"])?;
     // Hooks off: the throwaway checkout has none of the tooling a husky
