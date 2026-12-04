@@ -372,42 +372,14 @@ fn truncate(text: &str, limit: usize) -> String {
             Some(end) => kept[..end].trim_end(),
             None => kept.as_str(),
         };
-        let close = open_fence(kept).map(|fence| format!("\n{fence}"));
+        let close = crate::changelog::markdown::unclosed_fence(kept)
+            .map(|(c, run)| format!("\n{}", c.to_string().repeat(run)));
         let needed = close.as_deref().map_or(0, len);
         if needed <= reserved {
             return format!("{kept}{}{TRUNCATED}", close.unwrap_or_default());
         }
         reserved = needed;
     }
-}
-
-/// The fence of a code block `text` leaves open, if any.
-fn open_fence(text: &str) -> Option<String> {
-    let mut open: Option<String> = None;
-    for line in text.lines() {
-        let line = line.trim_start();
-        let marker: String = line
-            .chars()
-            .take_while(|c| *c == '`' || *c == '~')
-            .collect();
-        if marker.len() < 3
-            || marker
-                .chars()
-                .any(|c| c != marker.chars().next().unwrap_or('`'))
-        {
-            continue;
-        }
-        match &open {
-            Some(fence)
-                if marker.starts_with(fence.as_str()) && line[marker.len()..].trim().is_empty() =>
-            {
-                open = None
-            }
-            Some(_) => {}
-            None => open = Some(marker),
-        }
-    }
-    open
 }
 
 fn take_units(text: &str, limit: usize) -> String {
@@ -822,6 +794,24 @@ mod tests {
         let out = truncate(&text, 300);
         assert!(len(&out) <= 300, "{}", len(&out));
         assert!(out.contains(&format!("\n{fence}\n\n_Truncated")), "{out}");
+    }
+
+    #[test]
+    fn inline_triple_backticks_do_not_open_a_code_block() {
+        let text = format!(
+            "intro\n```npm i x``` now works\n{}",
+            "a line of filler text\n".repeat(50)
+        );
+        let out = truncate(&text, 200);
+        assert!(!out.contains("\n```\n"), "{out}");
+        assert!(out.ends_with("filler text\n\n_Truncated to fit the description limit. The changelog files in this PR have every entry._"), "{out}");
+    }
+
+    #[test]
+    fn indented_code_does_not_open_a_code_block() {
+        let text = format!("intro\n\n    ```\n{}", "a line of filler text\n".repeat(50));
+        let out = truncate(&text, 200);
+        assert!(!out.contains("\n```\n\n_Truncated"), "{out}");
     }
 
     #[test]
