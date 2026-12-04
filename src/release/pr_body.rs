@@ -371,6 +371,9 @@ fn truncate(text: &str, limit: usize) -> String {
         let kept = whole_lines(text, &taken);
         let close = crate::changelog::markdown::unclosed_fence(kept)
             .map(|(c, run)| format!("\n{}", c.to_string().repeat(run)));
+        if kept.is_empty() {
+            return take_units(TRUNCATED.trim_start(), limit);
+        }
         let needed = close.as_deref().map_or(0, len);
         if needed <= reserved {
             return format!("{kept}{}{TRUNCATED}", close.unwrap_or_default());
@@ -382,7 +385,7 @@ fn truncate(text: &str, limit: usize) -> String {
 /// `taken`, a prefix of `text`, cut back to the end of its last whole line,
 /// and back past a code fence that would open on that line with nothing in it.
 fn whole_lines<'a>(text: &str, taken: &'a str) -> &'a str {
-    let ends_a_line = taken.len() == text.len() || text[taken.len()..].starts_with('\n');
+    let ends_a_line = taken.len() == text.len() || text[taken.len()..].starts_with(['\n', '\r']);
     let mut kept = match taken.rfind('\n') {
         _ if ends_a_line => taken.trim_end(),
         Some(end) => taken[..end].trim_end(),
@@ -844,6 +847,19 @@ mod tests {
         let text = format!("intro\n\n```\n{}", "x\n".repeat(200));
         let out = truncate(&text, len(TRUNCATED) + 15);
         assert_eq!(out, format!("intro{TRUNCATED}"));
+    }
+
+    #[test]
+    fn truncation_keeps_a_crlf_line_that_ends_exactly_at_the_cut() {
+        let out = truncate("aaaa\r\nbbbb\r\ncccc\r\ndddd", len(TRUNCATED) + 10);
+        assert_eq!(out, format!("aaaa\r\nbbbb{TRUNCATED}"));
+    }
+
+    #[test]
+    fn truncation_that_keeps_nothing_has_no_leading_blank_lines() {
+        let text = format!("```\n{}", "x\n".repeat(200));
+        let out = truncate(&text, len(TRUNCATED) + 3);
+        assert_eq!(out, TRUNCATED.trim_start());
     }
 
     #[test]

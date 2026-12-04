@@ -369,7 +369,7 @@ fn push_version_branch(
     let head = tag::resolve_commit(repo_root, "HEAD")?;
     let worktree = tag::TempWorktree::add(repo_root, &head)?;
     let wt = worktree.path.as_path();
-    let bump = Bumped::in_checkout(wt, false)?;
+    let bump = Bumped::in_checkout(wt, BumpFor::VersionPr)?;
     let body = crate::release::pr_body::render(&bump.plan, &bump.body(wt, forge, limit))?;
 
     git(wt, &["add", "-A"])?;
@@ -410,7 +410,7 @@ fn context_json(repo_root: &Path, provider: Provider) -> anyhow::Result<serde_js
     let head = tag::resolve_commit(repo_root, "HEAD")?;
     let worktree = tag::TempWorktree::add(repo_root, &head)?;
     let wt = worktree.path.as_path();
-    let bump = Bumped::in_checkout(wt, true)?;
+    let bump = Bumped::in_checkout(wt, BumpFor::PrintContext)?;
     let body = bump.body(wt, provider.forge(), provider.limit());
     let ctx = crate::release::pr_body::context(&bump.plan, &body, &Default::default());
     Ok(serde_json::to_value(ctx)?)
@@ -433,14 +433,26 @@ fn shallow_warning(repo_root: &Path, needs_origins: bool) -> anyhow::Result<Opti
 struct Bumped {
     plan: crate::release::plan::ReleasePlan,
     config: crate::config::VersionPrConfig,
-    template: BodyTemplate,
+    /// `None` for `--print-context`, which shows the template's input and
+    /// works before the template file exists.
+    template: Option<BodyTemplate>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BumpFor {
+    VersionPr,
+    PrintContext,
 }
 
 impl Bumped {
-    fn in_checkout(wt: &Path, always_origins: bool) -> anyhow::Result<Self> {
+    fn in_checkout(wt: &Path, purpose: BumpFor) -> anyhow::Result<Self> {
         let config = Config::load(wt)?.version_pr;
-        let template = BodyTemplate::load(wt, &config.template)?;
-        if let Some(warning) = shallow_warning(wt, always_origins || template.needs_origins)? {
+        let template = match purpose {
+            BumpFor::VersionPr => Some(BodyTemplate::load(wt, &config.template)?),
+            BumpFor::PrintContext => None,
+        };
+        let origins = template.as_ref().is_none_or(|t| t.needs_origins);
+        if let Some(warning) = shallow_warning(wt, origins)? {
             eprintln!("{warning}");
         }
         let result = executor::execute_version(
@@ -449,7 +461,7 @@ impl Bumped {
                 dry_run: false,
                 no_commit: true,
                 snapshot: None,
-                origins: always_origins || template.needs_origins,
+                origins,
                 check_tags: false,
             },
         )?;
@@ -466,9 +478,13 @@ impl Bumped {
         forge: crate::changelog::links::Forge,
         limit: usize,
     ) -> crate::release::pr_body::Body<'a> {
+        let (name, template) = self
+            .template
+            .as_ref()
+            .map_or(("", ""), |t| (t.name.as_str(), t.source.as_str()));
         crate::release::pr_body::Body {
-            name: &self.template.name,
-            template: &self.template.source,
+            name,
+            template,
             forge,
             limit,
             root: wt,
@@ -1159,6 +1175,14 @@ mod tests {
         assert!(shallow_warning(&shallow, true).unwrap().is_some());
         assert!(shallow_warning(&shallow, false).unwrap().is_none());
         assert!(shallow_warning(&r.work, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn print_context_works_before_the_template_file_exists() {
+        let r = repo(true);
+        commit_config(&r, "[version_pr]\ntemplate_file = \"pr.md.j2\"\n", &[]);
+        let ctx = context_json(&r.work, Provider::Azure).unwrap();
+        assert_eq!(ctx["forge"], "azure_devops");
     }
 
     #[test]
