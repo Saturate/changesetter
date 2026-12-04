@@ -8,7 +8,7 @@ Nothing is released; merging only removes changesets that bump nothing.
 | Package | Version | PRs |
 | --- | --- | --- |
 {% for r in releases %}
-| {{ r.name }} | {{ r.previous_version }} → {{ r.version }} | {% if r.carried_along %}dependencies only{% else %}{{ r.prs|map("pr_ref")|join(" ") }}{% endif %} |
+| {{ r.display_name }} | {{ r.previous_version }} → {{ r.version }} | {% if r.carried_along %}dependencies only{% else %}{{ r.prs|map("pr_ref")|join(" ") }}{% endif %} |
 {% endfor %}
 {% endif %}
 {% if details %}

@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::anyhow;
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::Serde;
-use minijinja::{Environment, UndefinedBehavior, Value};
+use minijinja::{AutoEscape, Environment, UndefinedBehavior, Value};
 use serde::Serialize;
 
 use crate::changelog::links::{Forge, pr_ref};
@@ -87,6 +87,8 @@ pub struct Context {
 #[derive(Debug, Clone, Serialize)]
 pub struct ReleaseContext {
     pub name: String,
+    /// `name`, or `path` when the release has no name.
+    pub display_name: String,
     pub path: String,
     pub label: String,
     pub previous_version: String,
@@ -164,9 +166,17 @@ fn details_text(release: &PlannedRelease) -> String {
 /// A release's path relative to `root`, with `/` separators, `.` for the
 /// root itself.
 fn relative_path(release: &PlannedRelease, root: &Path) -> String {
-    let rel = release.path.strip_prefix(root).unwrap_or(&release.path);
-    let rel = rel.to_string_lossy().replace('\\', "/");
-    if rel.is_empty() { ".".to_string() } else { rel }
+    crate::cli::status::repo_relative(root, &release.path)
+}
+
+/// The name, or the path for a release without one, such as a Cargo
+/// workspace root versioned through `[workspace.package]`.
+fn display_name(release: &PlannedRelease, root: &Path) -> String {
+    if release.name.is_empty() {
+        relative_path(release, root)
+    } else {
+        release.name.clone()
+    }
 }
 
 fn matches_any(patterns: &[String], release: &PlannedRelease, root: &Path) -> bool {
@@ -228,6 +238,7 @@ pub fn context(plan: &ReleasePlan, body: &Body, cut: &BTreeSet<usize>) -> Contex
             }
             ReleaseContext {
                 name: r.name.clone(),
+                display_name: display_name(r, body.root),
                 path: relative_path(r, body.root),
                 label: label(r),
                 previous_version: r.previous_version.to_string(),
@@ -258,7 +269,7 @@ pub fn context(plan: &ReleasePlan, body: &Body, cut: &BTreeSet<usize>) -> Contex
     for members in detail_groups(plan, body) {
         let names: Vec<String> = members
             .iter()
-            .map(|&i| plan.releases[i].name.clone())
+            .map(|&i| display_name(&plan.releases[i], body.root))
             .collect();
         if members.iter().any(|i| cut.contains(i)) {
             omitted.extend(names);
@@ -293,6 +304,7 @@ pub fn context(plan: &ReleasePlan, body: &Body, cut: &BTreeSet<usize>) -> Contex
 fn environment(forge: Forge) -> Environment<'static> {
     let mut env = Environment::new();
     env.set_undefined_behavior(UndefinedBehavior::Strict);
+    env.set_auto_escape_callback(|_| AutoEscape::None);
     env.set_syntax(
         SyntaxConfig::builder()
             .trim_blocks(true)
@@ -314,26 +326,52 @@ pub fn render(plan: &ReleasePlan, body: &Body) -> anyhow::Result<String> {
     let template = env
         .template_from_named_str(body.name, body.template)
         .map_err(|e| anyhow!("{e:#}"))?;
-    let mut cut_order = cut_order(plan, body);
-    let mut cut = BTreeSet::new();
-    loop {
-        let ctx = context(plan, body, &cut);
-        let out = template
+    let render_with = |cut: &BTreeSet<usize>| -> anyhow::Result<String> {
+        let ctx = context(plan, body, cut);
+        Ok(template
             .render(Value::from(Serde(&ctx)))
             .map_err(|e| anyhow!("{e:#}"))?
             .trim_end()
-            .to_string();
+            .to_string())
+    };
+    let mut cut = BTreeSet::new();
+    let full = render_with(&cut)?;
+    if len(&full) <= body.limit {
+        return Ok(full);
+    }
+    let mut cut_order = cut_order(plan, body);
+    let everything: BTreeSet<usize> = cut_order.iter().flatten().copied().collect();
+    if len(&render_with(&everything)?) > body.limit {
+        return Ok(truncate(&full, body.limit));
+    }
+    while let Some(members) = cut_order.pop() {
+        cut.extend(members);
+        let out = render_with(&cut)?;
         if len(&out) <= body.limit {
             return Ok(out);
         }
-        match cut_order.pop() {
-            Some(members) => cut.extend(members),
-            None => return Ok(truncate(&out, body.limit)),
-        }
     }
+    unreachable!("cutting every details section fits, checked above")
 }
 
+const TRUNCATED: &str = "\n\n_Truncated to fit the description limit. The changelog files in this PR have every entry._";
+
+/// Cuts `text` to `limit` units at the end of a line and says so. Used when
+/// the parts no cut can shorten, like the list of releases, are over the limit.
 fn truncate(text: &str, limit: usize) -> String {
+    let room = limit.saturating_sub(len(TRUNCATED));
+    if room == 0 {
+        return take_units(TRUNCATED.trim_start(), limit);
+    }
+    let kept = take_units(text, room);
+    let kept = match kept.rfind('\n') {
+        Some(end) => kept[..end].trim_end(),
+        None => kept.as_str(),
+    };
+    format!("{kept}{TRUNCATED}")
+}
+
+fn take_units(text: &str, limit: usize) -> String {
     let mut used = 0;
     text.chars()
         .take_while(|c| {
@@ -400,6 +438,30 @@ mod tests {
                 ..Body::sections(forge, GITHUB_LIMIT)
             },
         )
+    }
+
+    #[test]
+    fn a_template_named_like_html_is_not_escaped() {
+        let p = plan(
+            vec![release(
+                "@d/a",
+                "1.0.0",
+                "1.0.1",
+                "Fix <b> & \"quotes\"",
+                &["a"],
+            )],
+            &[],
+        );
+        let out = super::render(
+            &p,
+            &Body {
+                name: ".changeset/pr.html.j2",
+                template: "{% for d in details %}{{ d.body }}{% endfor %}",
+                ..Body::sections(Forge::GitHub, GITHUB_LIMIT)
+            },
+        )
+        .unwrap();
+        assert_eq!(out, "Fix <b> & \"quotes\"");
     }
 
     #[test]
@@ -639,6 +701,78 @@ mod tests {
         );
         assert_eq!(ctx.releases[0].path, "packages/a");
         assert!(ctx.releases[0].concise && !ctx.releases[2].concise);
+    }
+
+    fn many_cascades_and_one_fix() -> ReleasePlan {
+        let mut releases = vec![release(
+            "@d/core",
+            "1.0.0",
+            "1.1.0",
+            "One useful fix.",
+            &["fix"],
+        )];
+        for i in 0..150 {
+            releases.push(release(
+                &format!("@d/site-with-long-name-{i}"),
+                "2.0.0",
+                "2.0.1",
+                "#### Updated dependencies",
+                &["dependency-cascade"],
+            ));
+        }
+        plan(releases, &["Moved CI to a new pool"])
+    }
+
+    #[test]
+    fn details_are_kept_when_cutting_them_cannot_make_it_fit() {
+        let marker = "\n\n_Truncated to fit the description limit. The changelog files in this PR have every entry._";
+        let sections = super::render(
+            &many_cascades_and_one_fix(),
+            &Body::sections(Forge::AzureDevOps, AZURE_LIMIT),
+        )
+        .unwrap();
+        assert!(len(&sections) <= AZURE_LIMIT, "{}", len(&sections));
+        assert!(sections.contains("One useful fix."), "{sections}");
+        assert!(sections.ends_with(marker), "{sections}");
+        let table = super::render(
+            &many_cascades_and_one_fix(),
+            &Body::table(Forge::AzureDevOps, AZURE_LIMIT),
+        )
+        .unwrap();
+        assert!(len(&table) <= AZURE_LIMIT, "{}", len(&table));
+        assert!(
+            table.ends_with(&format!("dependencies only |{marker}")),
+            "{table}"
+        );
+    }
+
+    #[test]
+    fn truncation_ends_on_a_whole_line() {
+        let out = super::render(
+            &many_cascades_and_one_fix(),
+            &Body::sections(Forge::AzureDevOps, AZURE_LIMIT),
+        )
+        .unwrap();
+        let kept = out.rsplit_once("\n\n_Truncated").unwrap().0;
+        assert!(kept.ends_with("2.0.1"), "{kept}");
+    }
+
+    #[test]
+    fn a_nameless_release_is_shown_by_its_path() {
+        let mut root_release = release("", "0.1.0", "0.2.0", &"x".repeat(3000), &["a"]);
+        root_release.path = std::path::PathBuf::from(".");
+        let p = plan(
+            vec![
+                release("@d/ui", "1.0.0", "1.0.1", "Fix", &["b"]),
+                root_release,
+            ],
+            &[],
+        );
+        let table = super::render(&p, &Body::table(Forge::GitHub, 1000)).unwrap();
+        assert!(table.contains("| . | 0.1.0 → 0.2.0 |"), "{table}");
+        assert!(table.contains("limit: .. The"), "{table}");
+        let sections = render(&p, 1000);
+        assert!(sections.contains("Not shown: .. The"), "{sections}");
     }
 
     #[test]
