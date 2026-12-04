@@ -14,6 +14,13 @@ pub enum Provider {
 }
 
 impl Provider {
+    fn limit(self) -> usize {
+        match self {
+            Provider::Azure => crate::release::pr_body::AZURE_LIMIT,
+            Provider::Github => crate::release::pr_body::GITHUB_LIMIT,
+        }
+    }
+
     fn forge(self) -> crate::changelog::links::Forge {
         match self {
             Provider::Azure => crate::changelog::links::Forge::AzureDevOps,
@@ -58,6 +65,12 @@ pub struct VersionPrArgs {
     /// Output format (json for CI consumption)
     #[arg(long)]
     pub output: Option<String>,
+
+    /// Print what the version PR template sees, as JSON, and exit. Bumps in
+    /// a throwaway checkout, pushes nothing and calls no API, so it needs
+    /// no token.
+    #[arg(long)]
+    pub print_context: bool,
 }
 
 #[derive(Debug)]
@@ -128,6 +141,11 @@ impl Outcome {
 
 pub fn run(args: &VersionPrArgs) -> anyhow::Result<()> {
     let repo_root = crate::git::find_repo_root()?;
+    if args.print_context {
+        let ctx = context_json(&repo_root, args.provider)?;
+        println!("{}", serde_json::to_string_pretty(&ctx)?);
+        return Ok(());
+    }
     let forge: Box<dyn Forge> = match args.provider {
         Provider::Azure => Box::new(forge::Azure::from_env(&args.base)?),
         Provider::Github => Box::new(forge::GitHub::from_env(&args.base)?),
@@ -351,30 +369,8 @@ fn push_version_branch(
     let head = tag::resolve_commit(repo_root, "HEAD")?;
     let worktree = tag::TempWorktree::add(repo_root, &head)?;
     let wt = worktree.path.as_path();
-    let config = Config::load(wt)?.version_pr;
-    let template = BodyTemplate::load(wt, &config.template)?;
-    let result = executor::execute_version(
-        wt,
-        &ExecuteOptions {
-            dry_run: false,
-            no_commit: true,
-            snapshot: None,
-            origins: template.needs_origins,
-            check_tags: false,
-        },
-    )?;
-    let body = crate::release::pr_body::render(
-        &result.plan,
-        &crate::release::pr_body::Body {
-            name: &template.name,
-            template: &template.source,
-            forge,
-            limit,
-            root: wt,
-            priority: &config.priority,
-            concise: &config.concise,
-        },
-    )?;
+    let bump = Bumped::in_checkout(wt, false)?;
+    let body = crate::release::pr_body::render(&bump.plan, &bump.body(wt, forge, limit))?;
 
     git(wt, &["add", "-A"])?;
     // Hooks off: the throwaway checkout has none of the tooling a husky
@@ -407,6 +403,64 @@ fn push_version_branch(
         ],
     )?;
     Ok(body)
+}
+
+/// The template context for HEAD's pending changesets, as JSON.
+fn context_json(repo_root: &Path, provider: Provider) -> anyhow::Result<serde_json::Value> {
+    let head = tag::resolve_commit(repo_root, "HEAD")?;
+    let worktree = tag::TempWorktree::add(repo_root, &head)?;
+    let wt = worktree.path.as_path();
+    let bump = Bumped::in_checkout(wt, true)?;
+    let body = bump.body(wt, provider.forge(), provider.limit());
+    let ctx = crate::release::pr_body::context(&bump.plan, &body, &Default::default());
+    Ok(serde_json::to_value(ctx)?)
+}
+
+/// A version bump in a throwaway checkout, with what the description
+/// needs from that checkout's config.
+struct Bumped {
+    plan: crate::release::plan::ReleasePlan,
+    config: crate::config::VersionPrConfig,
+    template: BodyTemplate,
+}
+
+impl Bumped {
+    fn in_checkout(wt: &Path, always_origins: bool) -> anyhow::Result<Self> {
+        let config = Config::load(wt)?.version_pr;
+        let template = BodyTemplate::load(wt, &config.template)?;
+        let result = executor::execute_version(
+            wt,
+            &ExecuteOptions {
+                dry_run: false,
+                no_commit: true,
+                snapshot: None,
+                origins: always_origins || template.needs_origins,
+                check_tags: false,
+            },
+        )?;
+        Ok(Self {
+            plan: result.plan,
+            config,
+            template,
+        })
+    }
+
+    fn body<'a>(
+        &'a self,
+        wt: &'a Path,
+        forge: crate::changelog::links::Forge,
+        limit: usize,
+    ) -> crate::release::pr_body::Body<'a> {
+        crate::release::pr_body::Body {
+            name: &self.template.name,
+            template: &self.template.source,
+            forge,
+            limit,
+            root: wt,
+            priority: &self.config.priority,
+            concise: &self.config.concise,
+        }
+    }
 }
 
 /// The version PR template as `[version_pr]` names it, read from the commit
@@ -648,6 +702,7 @@ mod tests {
             no_github_release: false,
             draft: false,
             output: None,
+            print_context: false,
         }
     }
 
@@ -1029,6 +1084,26 @@ mod tests {
         run_with(&r.work, &args(), &forge).unwrap();
         let body = &forge.bodies.borrow()[0];
         assert_eq!(body, "@d/admin=;@d/ui=7;@d/web=;");
+    }
+
+    #[test]
+    fn print_context_shows_the_template_input_without_pushing() {
+        let r = repo(true);
+        let ctx = context_json(&r.work, Provider::Azure).unwrap();
+        assert_eq!(ctx["forge"], "azure_devops");
+        assert_eq!(ctx["limit"], 4000);
+        let ui = ctx["releases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "@d/ui")
+            .unwrap();
+        assert_eq!(ui["path"], "packages/ui");
+        assert_eq!(ui["prs"], serde_json::json!([7]));
+        assert_eq!(ctx["details"][0]["names"], serde_json::json!(["@d/ui"]));
+        assert_eq!(ctx["omitted"], serde_json::json!([]));
+        assert!(!remote_refs(&r).contains(VERSION_BRANCH));
+        assert_eq!(sh(&r.work, &["status", "--porcelain"]), "");
     }
 
     #[test]
