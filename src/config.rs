@@ -77,6 +77,9 @@ impl TryFrom<RawVersionPr> for VersionPrConfig {
                 return Err("[version_pr]: template is empty".to_string());
             }
             (None, Some(inline), None) => TemplateSource::Inline(inline),
+            (None, None, Some(file)) if file.trim().is_empty() => {
+                return Err("[version_pr]: template_file is empty".to_string());
+            }
             (None, None, Some(file)) => TemplateSource::File(file),
             _ => {
                 return Err(
@@ -761,6 +764,11 @@ post_bump = ["cargo check", "cargo fmt"]
     fn version_pr_rejects_an_empty_template() {
         let err = load_str("[version_pr]\ntemplate = \"  \"\n").unwrap_err();
         assert!(format!("{err:#}").contains("template is empty"), "{err:#}");
+        let err = load_str("[version_pr]\ntemplate_file = \"\"\n").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("template_file is empty"),
+            "{err:#}"
+        );
     }
 
     #[test]
