@@ -320,11 +320,14 @@ fn environment(forge: Forge) -> Environment<'static> {
 /// Renders the description within `body.limit` UTF-16 code units. When it
 /// doesn't fit, details sections are cut from the end, a section shared by
 /// several packages as one, and rendered again; the template names what was
-/// cut through `omitted`. Text still over the limit is truncated.
+/// cut through `omitted`. Text still over the limit is truncated. A
+/// template saved with CRLF line ends, as a Windows checkout gives, renders
+/// with LF like the rest of the body.
 pub fn render(plan: &ReleasePlan, body: &Body) -> anyhow::Result<String> {
     let env = environment(body.forge);
+    let source = body.template.replace("\r\n", "\n");
     let template = env
-        .template_from_named_str(body.name, body.template)
+        .template_from_named_str(body.name, &source)
         .map_err(|e| anyhow!("{e:#}"))?;
     let render_with = |cut: &BTreeSet<usize>| -> anyhow::Result<String> {
         let ctx = context(plan, body, cut);
@@ -503,6 +506,18 @@ mod tests {
             format!("{err:#}").contains("version PR template:2"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn a_template_saved_with_crlf_renders_lf() {
+        let p = plan(vec![release("@d/a", "1.0.0", "1.0.1", "Fix", &["a"])], &[]);
+        let body = custom(
+            &p,
+            "Intro\r\n\r\n{% for r in releases %}\r\n- {{ r.name }}\r\n{% endfor %}\r\n",
+            Forge::GitHub,
+        )
+        .unwrap();
+        assert_eq!(body, "Intro\n\n- @d/a");
     }
 
     #[test]
