@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use clap::{Args, ValueEnum};
@@ -412,7 +413,7 @@ fn context_json(repo_root: &Path, provider: Provider) -> anyhow::Result<serde_js
     let wt = worktree.path.as_path();
     let bump = Bumped::in_checkout(wt, BumpFor::PrintContext)?;
     let body = bump.body(wt, provider.forge(), provider.limit());
-    let ctx = crate::release::pr_body::context(&bump.plan, &body, &Default::default());
+    let ctx = crate::release::pr_body::context(&bump.plan, &body, &BTreeSet::default());
     Ok(serde_json::to_value(ctx)?)
 }
 
