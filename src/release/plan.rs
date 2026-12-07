@@ -2207,7 +2207,14 @@ mod tests {
             &inline_config(false),
             None,
         );
-        let body = crate::release::pr_body::render(&plan, crate::release::pr_body::GITHUB_LIMIT);
+        let body = crate::release::pr_body::render(
+            &plan,
+            &crate::release::pr_body::Body::sections(
+                crate::changelog::links::Forge::GitHub,
+                crate::release::pr_body::GITHUB_LIMIT,
+            ),
+        )
+        .unwrap();
         assert_eq!(body.matches("@d/ui: Ui fix").count(), 1, "{body}");
         assert!(body.contains("@d/admin 1.0.0 → 1.0.1"), "{body}");
         assert!(body.contains("@d/web 0.1.0 → 0.1.1"), "{body}");
@@ -2279,7 +2286,14 @@ mod tests {
             make_cs(&[("@d/admin", BumpLevel::Minor)], "Admin feature", "feat"),
         ];
         let plan = assemble(&changesets, &app_chain(dir.path()), &config, None);
-        let body = crate::release::pr_body::render(&plan, crate::release::pr_body::GITHUB_LIMIT);
+        let body = crate::release::pr_body::render(
+            &plan,
+            &crate::release::pr_body::Body::sections(
+                crate::changelog::links::Forge::GitHub,
+                crate::release::pr_body::GITHUB_LIMIT,
+            ),
+        )
+        .unwrap();
         // web only has a hidden copy: one line. admin has its own entry: a section.
         assert!(body.contains("## Dependency updates only"), "{body}");
         assert!(body.contains("- @d/web 0.1.0 → 0.1.1"), "{body}");

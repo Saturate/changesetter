@@ -19,6 +19,80 @@ pub struct Config {
     pub tag: TagConfig,
     pub release: ReleaseConfig,
     pub hooks: HooksConfig,
+    pub version_pr: VersionPrConfig,
+}
+
+/// `[version_pr]`: how the version PR's description is written.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "RawVersionPr")]
+pub struct VersionPrConfig {
+    pub template: TemplateSource,
+    /// Globs over a package's name or path, in the order their details are
+    /// kept when the description is too long: later groups are cut first.
+    pub priority: Vec<String>,
+    /// Globs over a package's name or path for packages listed without a
+    /// details section.
+    pub concise: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplateSource {
+    Preset(Preset),
+    Inline(String),
+    /// Relative to the repository root.
+    File(String),
+}
+
+impl Default for TemplateSource {
+    fn default() -> Self {
+        Self::Preset(Preset::Sections)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Preset {
+    Sections,
+    Table,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawVersionPr {
+    preset: Option<Preset>,
+    template: Option<String>,
+    template_file: Option<String>,
+    priority: Vec<String>,
+    concise: Vec<String>,
+}
+
+impl TryFrom<RawVersionPr> for VersionPrConfig {
+    type Error = String;
+
+    fn try_from(raw: RawVersionPr) -> Result<Self, Self::Error> {
+        let template = match (raw.preset, raw.template, raw.template_file) {
+            (None, None, None) => TemplateSource::default(),
+            (Some(preset), None, None) => TemplateSource::Preset(preset),
+            (None, Some(inline), None) if inline.trim().is_empty() => {
+                return Err("[version_pr]: template is empty".to_string());
+            }
+            (None, Some(inline), None) => TemplateSource::Inline(inline),
+            (None, None, Some(file)) if file.trim().is_empty() => {
+                return Err("[version_pr]: template_file is empty".to_string());
+            }
+            (None, None, Some(file)) => TemplateSource::File(file),
+            _ => {
+                return Err(
+                    "[version_pr]: set only one of preset, template and template_file".to_string(),
+                );
+            }
+        };
+        Ok(Self {
+            template,
+            priority: raw.priority,
+            concise: raw.concise,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -649,6 +723,58 @@ post_bump = ["cargo check", "cargo fmt"]
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("changesetter.toml"), toml).unwrap();
         Config::load(dir.path())
+    }
+
+    #[test]
+    fn version_pr_defaults_to_the_sections_preset() {
+        let config = load_str("").unwrap();
+        assert_eq!(
+            config.version_pr.template,
+            TemplateSource::Preset(Preset::Sections)
+        );
+        assert!(config.version_pr.priority.is_empty());
+        assert!(config.version_pr.concise.is_empty());
+    }
+
+    #[test]
+    fn version_pr_reads_one_template_source() {
+        let inline = load_str("[version_pr]\ntemplate = \"{{ limit }}\"\n").unwrap();
+        assert_eq!(
+            inline.version_pr.template,
+            TemplateSource::Inline("{{ limit }}".to_string())
+        );
+        let file = load_str("[version_pr]\ntemplate_file = \".changeset/pr.md.j2\"\n").unwrap();
+        assert_eq!(
+            file.version_pr.template,
+            TemplateSource::File(".changeset/pr.md.j2".to_string())
+        );
+    }
+
+    #[test]
+    fn version_pr_rejects_more_than_one_template_source() {
+        let err = load_str("[version_pr]\npreset = \"sections\"\ntemplate_file = \"pr.md.j2\"\n")
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("set only one of preset, template and template_file"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn version_pr_rejects_an_empty_template() {
+        let err = load_str("[version_pr]\ntemplate = \"  \"\n").unwrap_err();
+        assert!(format!("{err:#}").contains("template is empty"), "{err:#}");
+        let err = load_str("[version_pr]\ntemplate_file = \"\"\n").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("template_file is empty"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn version_pr_rejects_unknown_keys_and_presets() {
+        assert!(load_str("[version_pr]\ntempalte = \"x\"\n").is_err());
+        assert!(load_str("[version_pr]\npreset = \"fancy\"\n").is_err());
     }
 
     #[test]

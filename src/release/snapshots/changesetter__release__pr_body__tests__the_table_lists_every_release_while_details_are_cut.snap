@@ -1,0 +1,77 @@
+---
+source: src/release/pr_body.rs
+expression: body
+---
+This PR was opened by [changesetter](https://github.com/Saturate/changesetter). Merging it releases the packages below; the details are what goes into each package's changelog.
+
+| Package | Version | PRs |
+| --- | --- | --- |
+| @d/app-0 | 1.4.0 → 1.5.0 | !4000 !4010 |
+| @d/app-1 | 1.4.0 → 1.5.0 | !4001 !4011 |
+| @d/app-2 | 1.4.0 → 1.5.0 | !4002 !4012 |
+| @d/app-3 | 1.4.0 → 1.5.0 | !4003 !4013 |
+| @d/app-4 | 1.4.0 → 1.5.0 | !4004 !4014 |
+| @d/app-5 | 1.4.0 → 1.5.0 | !4005 !4015 |
+| @d/lib-0 | 1.4.0 → 1.5.0 | !4020 |
+| @d/lib-1 | 1.4.0 → 1.5.0 | !4021 |
+| @d/lib-2 | 1.4.0 → 1.5.0 | !4022 |
+| @d/lib-3 | 1.4.0 → 1.5.0 | !4023 |
+| @d/lib-4 | 1.4.0 → 1.5.0 | !4024 |
+| @d/lib-5 | 1.4.0 → 1.5.0 | !4025 |
+| @d/lib-6 | 1.4.0 → 1.5.0 | !4026 |
+| @d/site-0 | 2.0.0 → 2.0.1 | dependencies only |
+| @d/site-1 | 2.0.0 → 2.0.1 | dependencies only |
+| @d/site-2 | 2.0.0 → 2.0.1 | dependencies only |
+| @d/site-3 | 2.0.0 → 2.0.1 | dependencies only |
+| @d/site-4 | 2.0.0 → 2.0.1 | dependencies only |
+| @d/site-5 | 2.0.0 → 2.0.1 | dependencies only |
+
+## Details
+
+### @d/app-0 1.4.0 → 1.5.0
+
+#### Checkout step 0
+
+Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary.
+
+### @d/app-1 1.4.0 → 1.5.0
+
+#### Checkout step 1
+
+Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary.
+
+### @d/app-2 1.4.0 → 1.5.0
+
+#### Checkout step 2
+
+Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary.
+
+### @d/app-3 1.4.0 → 1.5.0
+
+#### Checkout step 3
+
+Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary.
+
+### @d/app-4 1.4.0 → 1.5.0
+
+#### Checkout step 4
+
+Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary.
+
+### @d/app-5 1.4.0 → 1.5.0
+
+#### Checkout step 5
+
+Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary. Reworked the form validation and error summary.
+
+### @d/lib-0 1.4.0 → 1.5.0
+
+#### Fix 0
+
+Fixed an edge case in the date parser.
+
+_Details cut to fit the description limit: @d/lib-1, @d/lib-2, @d/lib-3, @d/lib-4, @d/lib-5, @d/lib-6. The changelog files in this PR have every entry._
+
+## Not versioned
+
+- Moved CI to a new pool

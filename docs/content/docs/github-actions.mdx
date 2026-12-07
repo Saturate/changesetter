@@ -149,7 +149,7 @@ jobs:
 ```
 
 The flow:
-1. Push to main with pending changesets: creates/updates a PR on `changesetter/version-packages` branch with label `changesetter:version`. Its description is a changelog preview: a section per package with its version change and the entries going into its changelog, and packages bumped only by a dependency cascade on one line each.
+1. Push to main with pending changesets: creates/updates a PR on `changesetter/version-packages` branch with label `changesetter:version`. Its description is a changelog preview: a section per package with its version change and the entries going into its changelog, and packages bumped only by a dependency cascade on one line each. [`[version_pr]`](/configuration#version-pr-description) picks another layout or your own template.
 2. Push to main whose HEAD is the merge commit of a version PR: releases every package whose version the PR changed. Each gets a tag in your configured tag format at the merge commit, annotated with that version's changelog section, plus a GitHub Release with the same notes. Pre-release versions become pre-releases.
 3. Any other push without pending changesets: does nothing
 
@@ -162,7 +162,7 @@ The action runs [`changesetter version-pr --provider github`](/cli#changesetter-
 Requirements:
 - changesetter 0.9.0 or newer (`changesetter version-pr`). The default `version: latest` covers this.
 - `pull-requests: write` to create PRs.
-- Any fetch depth. A shallow checkout fetches the merge and its parent when it needs them, and existing tags are checked on origin.
+- Any fetch depth for releasing. A shallow checkout fetches the merge and its parent when it needs them, and existing tags are checked on origin. A [`[version_pr]`](/configuration#version-pr-description) `table` preset or custom template lists pull request numbers, which are read from the history: use `fetch-depth: 0`, or they're left out.
 
 The `concurrency` group prevents races when multiple pushes arrive in quick succession. `cancel-in-progress: false` keeps the release run for a merge from being cancelled by the next push; if one is cancelled anyway, the next push picks it up.
 

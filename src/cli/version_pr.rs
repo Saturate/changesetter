@@ -1,9 +1,10 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use clap::{Args, ValueEnum};
 
 use crate::cli::tag::{self, TagArgs, TagResult};
-use crate::config::Config;
+use crate::config::{Config, Preset, TemplateSource};
 use crate::forge::{self, Forge, OpenPr, ReleaseInfo, VERSION_BRANCH};
 use crate::release::executor::{self, ExecuteOptions};
 
@@ -11,6 +12,22 @@ use crate::release::executor::{self, ExecuteOptions};
 pub enum Provider {
     Azure,
     Github,
+}
+
+impl Provider {
+    fn limit(self) -> usize {
+        match self {
+            Provider::Azure => crate::release::pr_body::AZURE_LIMIT,
+            Provider::Github => crate::release::pr_body::GITHUB_LIMIT,
+        }
+    }
+
+    fn forge(self) -> crate::changelog::links::Forge {
+        match self {
+            Provider::Azure => crate::changelog::links::Forge::AzureDevOps,
+            Provider::Github => crate::changelog::links::Forge::GitHub,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -49,6 +66,12 @@ pub struct VersionPrArgs {
     /// Output format (json for CI consumption)
     #[arg(long)]
     pub output: Option<String>,
+
+    /// Print what the version PR template sees, as JSON, and exit. Bumps in
+    /// a throwaway checkout, pushes nothing and calls no API, so it needs
+    /// no token.
+    #[arg(long)]
+    pub print_context: bool,
 }
 
 #[derive(Debug)]
@@ -119,6 +142,11 @@ impl Outcome {
 
 pub fn run(args: &VersionPrArgs) -> anyhow::Result<()> {
     let repo_root = crate::git::find_repo_root()?;
+    if args.print_context {
+        let ctx = context_json(&repo_root, args.provider)?;
+        println!("{}", serde_json::to_string_pretty(&ctx)?);
+        return Ok(());
+    }
     let forge: Box<dyn Forge> = match args.provider {
         Provider::Azure => Box::new(forge::Azure::from_env(&args.base)?),
         Provider::Github => Box::new(forge::GitHub::from_env(&args.base)?),
@@ -221,7 +249,12 @@ pub fn run_with(
         return Ok(outcome);
     }
 
-    let body = push_version_branch(repo_root, &args.remote, forge.body_limit())?;
+    let body = push_version_branch(
+        repo_root,
+        &args.remote,
+        args.provider.forge(),
+        forge.body_limit(),
+    )?;
     outcome.version_pr = Some(match forge.open_version_pr()? {
         Some(pr) => {
             forge.update_version_pr(&pr, &body)?;
@@ -328,21 +361,17 @@ fn tag_commit(
 /// the version branch, and returns the PR description. The caller's
 /// checkout is never touched: uncommitted edits and stray files in it stay
 /// out of the version PR, and a failed bump leaves it as it was.
-fn push_version_branch(repo_root: &Path, remote: &str, limit: usize) -> anyhow::Result<String> {
+fn push_version_branch(
+    repo_root: &Path,
+    remote: &str,
+    forge: crate::changelog::links::Forge,
+    limit: usize,
+) -> anyhow::Result<String> {
     let head = tag::resolve_commit(repo_root, "HEAD")?;
     let worktree = tag::TempWorktree::add(repo_root, &head)?;
     let wt = worktree.path.as_path();
-    let result = executor::execute_version(
-        wt,
-        &ExecuteOptions {
-            dry_run: false,
-            no_commit: true,
-            snapshot: None,
-            origins: false,
-            check_tags: false,
-        },
-    )?;
-    let body = crate::release::pr_body::render(&result.plan, limit);
+    let bump = Bumped::in_checkout(wt, BumpFor::VersionPr)?;
+    let body = crate::release::pr_body::render(&bump.plan, &bump.body(wt, forge, limit))?;
 
     git(wt, &["add", "-A"])?;
     // Hooks off: the throwaway checkout has none of the tooling a husky
@@ -375,6 +404,140 @@ fn push_version_branch(repo_root: &Path, remote: &str, limit: usize) -> anyhow::
         ],
     )?;
     Ok(body)
+}
+
+/// The template context for HEAD's pending changesets, as JSON.
+fn context_json(repo_root: &Path, provider: Provider) -> anyhow::Result<serde_json::Value> {
+    let head = tag::resolve_commit(repo_root, "HEAD")?;
+    let worktree = tag::TempWorktree::add(repo_root, &head)?;
+    let wt = worktree.path.as_path();
+    let bump = Bumped::in_checkout(wt, BumpFor::PrintContext)?;
+    let body = bump.body(wt, provider.forge(), provider.limit());
+    let ctx = crate::release::pr_body::context(&bump.plan, &body, &BTreeSet::default());
+    Ok(serde_json::to_value(ctx)?)
+}
+
+/// A warning when the template lists pull requests, which are read from
+/// the history, and the checkout is shallow, so it has none to read.
+fn shallow_warning(repo_root: &Path, needs_origins: bool) -> anyhow::Result<Option<&'static str>> {
+    if !needs_origins {
+        return Ok(None);
+    }
+    let shallow = git(repo_root, &["rev-parse", "--is-shallow-repository"])?;
+    Ok((shallow.trim() == "true").then_some(
+        "warning: shallow clone: the version PR template's pull request numbers come from the history; check out with full history (fetch-depth: 0) to list them",
+    ))
+}
+
+/// A version bump in a throwaway checkout, with what the description
+/// needs from that checkout's config.
+struct Bumped {
+    plan: crate::release::plan::ReleasePlan,
+    config: crate::config::VersionPrConfig,
+    /// `None` for `--print-context`, which shows the template's input and
+    /// works before the template file exists.
+    template: Option<BodyTemplate>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BumpFor {
+    VersionPr,
+    PrintContext,
+}
+
+impl Bumped {
+    fn in_checkout(wt: &Path, purpose: BumpFor) -> anyhow::Result<Self> {
+        let config = Config::load(wt)?.version_pr;
+        let template = match purpose {
+            BumpFor::VersionPr => Some(BodyTemplate::load(wt, &config.template)?),
+            BumpFor::PrintContext => None,
+        };
+        let origins = template.as_ref().is_none_or(|t| t.needs_origins);
+        if let Some(warning) = shallow_warning(wt, origins)? {
+            eprintln!("{warning}");
+        }
+        let result = executor::execute_version(
+            wt,
+            &ExecuteOptions {
+                dry_run: false,
+                no_commit: true,
+                snapshot: None,
+                origins,
+                check_tags: false,
+            },
+        )?;
+        Ok(Self {
+            plan: result.plan,
+            config,
+            template,
+        })
+    }
+
+    fn body<'a>(
+        &'a self,
+        wt: &'a Path,
+        forge: crate::changelog::links::Forge,
+        limit: usize,
+    ) -> crate::release::pr_body::Body<'a> {
+        let (name, template) = self
+            .template
+            .as_ref()
+            .map_or(("", ""), |t| (t.name.as_str(), t.source.as_str()));
+        crate::release::pr_body::Body {
+            name,
+            template,
+            forge,
+            limit,
+            root: wt,
+            priority: &self.config.priority,
+            concise: &self.config.concise,
+        }
+    }
+}
+
+/// The version PR template as `[version_pr]` names it, read from the commit
+/// being released.
+struct BodyTemplate {
+    name: String,
+    source: String,
+    /// The built-in sections preset lists no pull requests, so it skips the
+    /// git lookups that find them.
+    needs_origins: bool,
+}
+
+impl BodyTemplate {
+    fn load(repo_root: &Path, source: &TemplateSource) -> anyhow::Result<Self> {
+        use crate::release::pr_body;
+        Ok(match source {
+            TemplateSource::Preset(Preset::Sections) => Self {
+                name: "sections preset".to_string(),
+                source: pr_body::SECTIONS.to_string(),
+                needs_origins: false,
+            },
+            TemplateSource::Preset(Preset::Table) => Self {
+                name: "table preset".to_string(),
+                source: pr_body::TABLE.to_string(),
+                needs_origins: true,
+            },
+            TemplateSource::Inline(text) => Self {
+                name: "[version_pr] template".to_string(),
+                source: text.clone(),
+                needs_origins: true,
+            },
+            TemplateSource::File(file) => {
+                let source = std::fs::read_to_string(repo_root.join(file))
+                    .map_err(|e| anyhow::anyhow!("[version_pr] template_file {file}: {e}"))?;
+                if source.trim().is_empty() {
+                    anyhow::bail!("[version_pr] template_file {file} is empty");
+                }
+                Self {
+                    name: file.clone(),
+                    source,
+                    needs_origins: true,
+                }
+            }
+        })
+    }
 }
 
 fn git(repo_root: &Path, args: &[&str]) -> anyhow::Result<String> {
@@ -577,6 +740,7 @@ mod tests {
             no_github_release: false,
             draft: false,
             output: None,
+            print_context: false,
         }
     }
 
@@ -911,6 +1075,115 @@ mod tests {
         assert_eq!(sh(&r.work, &["status", "--porcelain"]), "");
         assert!(!remote_refs(&r).contains(VERSION_BRANCH));
         assert_eq!(sh(&r.work, &["worktree", "list"]).lines().count(), 1);
+    }
+
+    fn commit_config(r: &Repo, extra: &str, files: &[(&str, &str)]) {
+        let path = r.work.join("changesetter.toml");
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{config}{extra}")).unwrap();
+        for (file, text) in files {
+            std::fs::write(r.work.join(file), text).unwrap();
+        }
+        sh(&r.work, &["add", "-A"]);
+        sh(&r.work, &["commit", "-q", "-m", "template"]);
+    }
+
+    #[test]
+    fn a_broken_template_fails_before_anything_is_pushed() {
+        let r = repo(true);
+        commit_config(&r, "[version_pr]\ntemplate = \"{{ nope }}\"\n", &[]);
+        let forge = FakeForge::default();
+        let err = run_with(&r.work, &args(), &forge).unwrap_err();
+        assert!(format!("{err:#}").contains("undefined"), "{err:#}");
+        assert!(!remote_refs(&r).contains(VERSION_BRANCH));
+        assert!(
+            !forge
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| c == "open" || c.starts_with("create")),
+            "{:?}",
+            forge.calls.borrow()
+        );
+    }
+
+    #[test]
+    fn an_empty_template_file_fails_before_anything_is_pushed() {
+        let r = repo(true);
+        commit_config(
+            &r,
+            "[version_pr]\ntemplate_file = \"pr.md.j2\"\n",
+            &[("pr.md.j2", "\n")],
+        );
+        let forge = FakeForge::default();
+        let err = run_with(&r.work, &args(), &forge).unwrap_err();
+        assert!(format!("{err:#}").contains("pr.md.j2 is empty"), "{err:#}");
+        assert!(!remote_refs(&r).contains(VERSION_BRANCH));
+    }
+
+    #[test]
+    fn a_template_file_from_the_commit_writes_the_body_with_pr_numbers() {
+        let r = repo(true);
+        commit_config(
+            &r,
+            "[version_pr]\ntemplate_file = \"pr.md.j2\"\n",
+            &[(
+                "pr.md.j2",
+                "{% for r in releases %}{{ r.name }}={{ r.prs|map('string')|join(',') }};{% endfor %}",
+            )],
+        );
+        let forge = FakeForge::default();
+        run_with(&r.work, &args(), &forge).unwrap();
+        let body = &forge.bodies.borrow()[0];
+        assert_eq!(body, "@d/admin=;@d/ui=7;@d/web=;");
+    }
+
+    #[test]
+    fn print_context_shows_the_template_input_without_pushing() {
+        let r = repo(true);
+        let ctx = context_json(&r.work, Provider::Azure).unwrap();
+        assert_eq!(ctx["forge"], "azure_devops");
+        assert_eq!(ctx["limit"], 4000);
+        let ui = ctx["releases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "@d/ui")
+            .unwrap();
+        assert_eq!(ui["path"], "packages/ui");
+        assert_eq!(ui["prs"], serde_json::json!([7]));
+        assert_eq!(ctx["details"][0]["names"], serde_json::json!(["@d/ui"]));
+        assert_eq!(ctx["omitted"], serde_json::json!([]));
+        assert!(!remote_refs(&r).contains(VERSION_BRANCH));
+        assert_eq!(sh(&r.work, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn a_shallow_clone_warns_when_the_template_lists_pull_requests() {
+        let r = repo(true);
+        let shallow = r._tmp.path().join("shallow-warn");
+        sh(
+            r._tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                &format!("file://{}", r.origin.display()),
+                shallow.to_str().unwrap(),
+            ],
+        );
+        assert!(shallow_warning(&shallow, true).unwrap().is_some());
+        assert!(shallow_warning(&shallow, false).unwrap().is_none());
+        assert!(shallow_warning(&r.work, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn print_context_works_before_the_template_file_exists() {
+        let r = repo(true);
+        commit_config(&r, "[version_pr]\ntemplate_file = \"pr.md.j2\"\n", &[]);
+        let ctx = context_json(&r.work, Provider::Azure).unwrap();
+        assert_eq!(ctx["forge"], "azure_devops");
     }
 
     #[test]

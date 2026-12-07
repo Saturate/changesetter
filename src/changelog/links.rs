@@ -18,6 +18,16 @@ pub enum Forge {
     AzureDevOps,
 }
 
+/// A pull request as the forge refers to it in text it auto-links: `#7` on
+/// GitHub, `!7` on GitLab and Azure DevOps, where `#7` is an issue or work
+/// item.
+pub fn pr_ref(forge: Forge, n: u64) -> String {
+    match forge {
+        Forge::GitHub => format!("#{n}"),
+        Forge::GitLab | Forge::AzureDevOps => format!("!{n}"),
+    }
+}
+
 impl Repo {
     /// The repo for a web URL, or a remote URL as `git remote get-url` gives
     /// it (`git@host:o/r.git`, `ssh://git@host/o/r`, `https://user@host/o/r`).
@@ -142,8 +152,8 @@ impl Linker {
     }
 
     /// " ([#24](…/pull/24), [a1b2c3d](…/commit/…))" for an entry's origin,
-    /// or the same without links when there's no repo URL. Empty without an
-    /// origin.
+    /// with `!24` on GitLab and Azure DevOps, or the same without links when
+    /// there's no repo URL. Empty without an origin.
     pub fn origin_suffix(&self, origin: Option<&Origin>) -> String {
         let Some(origin) = origin else {
             return String::default();
@@ -151,7 +161,9 @@ impl Linker {
         let short = &origin.commit[..origin.commit.len().min(7)];
         let mut parts = Vec::new();
         match (&self.repo, origin.pr) {
-            (Some(repo), Some(n)) => parts.push(format!("[#{n}]({})", repo.pr_url(n))),
+            (Some(repo), Some(n)) => {
+                parts.push(format!("[{}]({})", pr_ref(repo.forge, n), repo.pr_url(n)))
+            }
             (None, Some(n)) => parts.push(format!("#{n}")),
             _ => {}
         }
@@ -488,6 +500,30 @@ mod tests {
         let no_pr = Origin { pr: None, ..origin };
         assert_eq!(linker(None, &[]).origin_suffix(Some(&no_pr)), " (a1b2c3d)");
         assert_eq!(linker(None, &[]).origin_suffix(None), "");
+    }
+
+    #[test]
+    fn origin_suffix_labels_pull_requests_as_the_forge_refers_to_them() {
+        let origin = Origin {
+            commit: "a1b2c3d".into(),
+            author: "Ada".into(),
+            pr: Some(42),
+        };
+        assert_eq!(
+            linker(Some("https://dev.azure.com/o/p/_git/r"), &[]).origin_suffix(Some(&origin)),
+            " ([!42](https://dev.azure.com/o/p/_git/r/pullrequest/42), [a1b2c3d](https://dev.azure.com/o/p/_git/r/commit/a1b2c3d))"
+        );
+        assert_eq!(
+            linker(Some("https://gitlab.com/o/r"), &[]).origin_suffix(Some(&origin)),
+            " ([!42](https://gitlab.com/o/r/-/merge_requests/42), [a1b2c3d](https://gitlab.com/o/r/-/commit/a1b2c3d))"
+        );
+    }
+
+    #[test]
+    fn pr_ref_uses_bang_where_hash_means_an_issue_or_work_item() {
+        assert_eq!(pr_ref(Forge::GitHub, 7), "#7");
+        assert_eq!(pr_ref(Forge::GitLab, 7), "!7");
+        assert_eq!(pr_ref(Forge::AzureDevOps, 7), "!7");
     }
 
     #[test]
