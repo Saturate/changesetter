@@ -1,5 +1,8 @@
 //! The pull request APIs `version-pr` talks to: finding the version PR a
-//! commit merged, and creating or updating the open one.
+//! commit merged, creating or updating the open one, and finding the pull
+//! request behind a squash merge whose message doesn't name it.
+
+use std::collections::HashMap;
 
 use anyhow::Context;
 
@@ -42,6 +45,13 @@ pub trait Forge {
     /// one. Returns its URL when this call created it.
     fn publish_release(&self, _release: &ReleaseInfo) -> anyhow::Result<Option<String>> {
         anyhow::bail!("this provider has no releases to publish")
+    }
+    /// The pull request merged as each of `commits`, by lowercase commit id,
+    /// for commits whose message names none: a squash merge with a message
+    /// of its own. Forges whose merge messages name the pull request leave
+    /// this empty.
+    fn prs_merged_as(&self, _commits: &[String]) -> anyhow::Result<HashMap<String, u64>> {
+        Ok(HashMap::new())
     }
     /// The longest description the forge accepts, in characters.
     fn body_limit(&self) -> usize;
@@ -260,13 +270,15 @@ impl Azure {
     }
 }
 
-impl Forge for Azure {
-    // Looks the commit up by merge commit instead of listing completed
-    // version PRs: the newest completed one stays "merged" forever, so every
-    // later push would look like a version PR merge.
-    fn merged_version_pr(&self, commit: &str) -> anyhow::Result<Option<MergedPr>> {
+impl Azure {
+    /// The completed pull requests whose merge commit is one of `commits`,
+    /// each with the commit it merged as.
+    fn completed_merged_as(
+        &self,
+        commits: &[&str],
+    ) -> anyhow::Result<Vec<(String, serde_json::Value)>> {
         let body = serde_json::json!({
-            "queries": [{ "type": "lastMergeCommit", "items": [commit] }],
+            "queries": [{ "type": "lastMergeCommit", "items": commits }],
         });
         let data = self.http.json(
             "Pull request query",
@@ -280,23 +292,45 @@ impl Forge for Azure {
                 snippet(&data.to_string())
             );
         };
-        let source = Self::source_ref();
-        let found = results
+        let mut found = Vec::new();
+        for (sha, list) in results
             .iter()
             .filter_map(|by_commit| by_commit.as_object())
             .flat_map(|m| m.iter())
-            .filter(|(sha, _)| sha.eq_ignore_ascii_case(commit))
-            .filter_map(|(_, list)| list.as_array())
-            .flatten()
-            .find(|pr| {
-                pr["sourceRefName"] == source.as_str()
-                    && pr["status"] == "completed"
-                    && pr["lastMergeCommit"]["commitId"]
-                        .as_str()
-                        .is_some_and(|c| c.eq_ignore_ascii_case(commit))
-            });
+        {
+            let Some(commit) = commits.iter().find(|c| c.eq_ignore_ascii_case(sha)) else {
+                continue;
+            };
+            for pr in list.as_array().into_iter().flatten() {
+                let merged_as = pr["lastMergeCommit"]["commitId"]
+                    .as_str()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(commit));
+                if pr["status"] == "completed" && merged_as {
+                    found.push((commit.to_lowercase(), pr.clone()));
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// Commits per pull request query. Azure DevOps documents no limit; this
+/// keeps each request body small.
+const QUERY_BATCH: usize = 100;
+
+impl Forge for Azure {
+    // Looks the commit up by merge commit instead of listing completed
+    // version PRs: the newest completed one stays "merged" forever, so every
+    // later push would look like a version PR merge.
+    fn merged_version_pr(&self, commit: &str) -> anyhow::Result<Option<MergedPr>> {
+        let source = Self::source_ref();
+        let found = self
+            .completed_merged_as(&[commit])?
+            .into_iter()
+            .map(|(_, pr)| pr)
+            .find(|pr| pr["sourceRefName"] == source.as_str());
         let Some(pr) = found else { return Ok(None) };
-        let Some(id) = id_of(pr, "pullRequestId") else {
+        let Some(id) = id_of(&pr, "pullRequestId") else {
             return Ok(None);
         };
         let target_commit = pr["lastMergeTargetCommit"]["commitId"]
@@ -359,6 +393,22 @@ impl Forge for Azure {
         Ok(())
     }
 
+    fn prs_merged_as(&self, commits: &[String]) -> anyhow::Result<HashMap<String, u64>> {
+        let mut prs = HashMap::new();
+        for batch in commits.chunks(QUERY_BATCH) {
+            let batch: Vec<&str> = batch.iter().map(String::as_str).collect();
+            for (commit, pr) in self.completed_merged_as(&batch)? {
+                if let Some(id) = id_of(&pr, "pullRequestId") {
+                    // Two PRs completed as the same commit is rare; the
+                    // lowest id keeps the answer the same from run to run.
+                    prs.entry(commit)
+                        .and_modify(|n: &mut u64| *n = (*n).min(id))
+                        .or_insert(id);
+                }
+            }
+        }
+        Ok(prs)
+    }
     fn body_limit(&self) -> usize {
         crate::release::pr_body::AZURE_LIMIT
     }
@@ -755,6 +805,47 @@ mod tests {
             s.body,
             serde_json::json!({"queries": [{"type": "lastMergeCommit", "items": ["abc123"]}]})
         );
+    }
+
+    #[test]
+    fn azure_finds_the_pull_request_each_commit_was_merged_as() {
+        let (url, seen) = serve(|_| {
+            (
+                200,
+                serde_json::json!({"results": [{
+                    "AAA111": [
+                        {"pullRequestId": 4, "status": "active", "lastMergeCommit": {"commitId": "aaa111"}},
+                        {"pullRequestId": 4227, "status": "completed", "lastMergeCommit": {"commitId": "AAA111"}},
+                    ],
+                    "bbb222": [
+                        {"pullRequestId": 9, "status": "completed", "lastMergeCommit": {"commitId": "ccc333"}},
+                    ],
+                }]})
+                .to_string(),
+            )
+        });
+        let commits: Vec<String> = ["aaa111", "bbb222"].map(String::from).to_vec();
+        let prs = azure(&url).prs_merged_as(&commits).unwrap();
+        assert_eq!(prs, HashMap::from([("aaa111".to_string(), 4227)]));
+        let s = seen.lock().unwrap()[0].clone();
+        assert_eq!(
+            s.body,
+            serde_json::json!({"queries": [{"type": "lastMergeCommit", "items": ["aaa111", "bbb222"]}]})
+        );
+    }
+
+    #[test]
+    fn azure_asks_for_many_commits_in_batches() {
+        let (url, seen) = serve(|_| (200, r#"{"results":[{}]}"#.into()));
+        let commits: Vec<String> = (0..QUERY_BATCH + 1).map(|i| format!("{i:040x}")).collect();
+        azure(&url).prs_merged_as(&commits).unwrap();
+        let sizes: Vec<usize> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.body["queries"][0]["items"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(sizes, [QUERY_BATCH, 1]);
     }
 
     #[test]

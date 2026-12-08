@@ -249,12 +249,7 @@ pub fn run_with(
         return Ok(outcome);
     }
 
-    let body = push_version_branch(
-        repo_root,
-        &args.remote,
-        args.provider.forge(),
-        forge.body_limit(),
-    )?;
+    let body = push_version_branch(repo_root, &args.remote, args.provider.forge(), forge)?;
     outcome.version_pr = Some(match forge.open_version_pr()? {
         Some(pr) => {
             forge.update_version_pr(&pr, &body)?;
@@ -364,14 +359,15 @@ fn tag_commit(
 fn push_version_branch(
     repo_root: &Path,
     remote: &str,
-    forge: crate::changelog::links::Forge,
-    limit: usize,
+    kind: crate::changelog::links::Forge,
+    forge: &dyn Forge,
 ) -> anyhow::Result<String> {
     let head = tag::resolve_commit(repo_root, "HEAD")?;
     let worktree = tag::TempWorktree::add(repo_root, &head)?;
     let wt = worktree.path.as_path();
-    let bump = Bumped::in_checkout(wt, BumpFor::VersionPr)?;
-    let body = crate::release::pr_body::render(&bump.plan, &bump.body(wt, forge, limit))?;
+    let bump = Bumped::in_checkout(wt, BumpFor::VersionPr(forge))?;
+    let body =
+        crate::release::pr_body::render(&bump.plan, &bump.body(wt, kind, forge.body_limit()))?;
 
     git(wt, &["add", "-A"])?;
     // Hooks off: the throwaway checkout has none of the tooling a husky
@@ -440,20 +436,22 @@ struct Bumped {
     template: Option<BodyTemplate>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BumpFor {
-    VersionPr,
+/// `version-pr` has a forge client, so it can ask for pull requests the
+/// history doesn't name; `--print-context` runs without a token.
+#[derive(Clone, Copy)]
+enum BumpFor<'a> {
+    VersionPr(&'a dyn Forge),
     PrintContext,
 }
 
 impl Bumped {
-    fn in_checkout(wt: &Path, purpose: BumpFor) -> anyhow::Result<Self> {
+    fn in_checkout(wt: &Path, purpose: BumpFor<'_>) -> anyhow::Result<Self> {
         let full = Config::load(wt)?;
         let history = (full.changelog.links && full.changelog.is_grouped())
             || full.changelog.template().is_some();
         let config = full.version_pr;
         let template = match purpose {
-            BumpFor::VersionPr => Some(BodyTemplate::load(wt, &config.template)?),
+            BumpFor::VersionPr(_) => Some(BodyTemplate::load(wt, &config.template)?),
             BumpFor::PrintContext => None,
         };
         let origins = history || template.as_ref().is_none_or(|t| t.needs_origins);
@@ -468,6 +466,10 @@ impl Bumped {
                 snapshot: None,
                 origins,
                 check_tags: false,
+                pr_lookup: match purpose {
+                    BumpFor::VersionPr(forge) => Some(forge),
+                    BumpFor::PrintContext => None,
+                },
             },
         )?;
         Ok(Self {
@@ -578,6 +580,9 @@ mod tests {
         recover: Option<MergedPr>,
         existing_releases: Vec<String>,
         fail_lookup: bool,
+        /// Answers `prs_merged_as` with this number for every commit asked.
+        merged_as: Option<u64>,
+        fail_merged_as: bool,
         calls: RefCell<Vec<String>>,
         published: RefCell<Vec<ReleaseInfo>>,
         bodies: RefCell<Vec<String>>,
@@ -620,6 +625,21 @@ mod tests {
             }
             self.published.borrow_mut().push(release.clone());
             Ok(Some(format!("https://gh/releases/{}", release.tag)))
+        }
+        fn prs_merged_as(
+            &self,
+            commits: &[String],
+        ) -> anyhow::Result<std::collections::HashMap<String, u64>> {
+            self.calls
+                .borrow_mut()
+                .push(format!("prs_merged_as {}", commits.len()));
+            if self.fail_merged_as {
+                anyhow::bail!("Pull request query failed: HTTP 401");
+            }
+            Ok(self
+                .merged_as
+                .map(|n| commits.iter().map(|c| (c.clone(), n)).collect())
+                .unwrap_or_default())
         }
         fn body_limit(&self) -> usize {
             crate::release::pr_body::AZURE_LIMIT
@@ -1140,6 +1160,108 @@ mod tests {
         run_with(&r.work, &args(), &forge).unwrap();
         let body = &forge.bodies.borrow()[0];
         assert_eq!(body, "@d/admin=;@d/ui=7;@d/web=;");
+    }
+
+    /// The template and a changeset for `@d/admin`, committed as "template":
+    /// a squash merge whose message names no pull request.
+    fn commit_prs_template(r: &Repo) {
+        commit_config(
+            r,
+            "[version_pr]\ntemplate_file = \"pr.md.j2\"\n",
+            &[
+                (
+                    "pr.md.j2",
+                    "{% for r in releases %}{{ r.name }}={{ r.prs|map('string')|join(',') }};{% endfor %}",
+                ),
+                (
+                    ".changeset/admin.md",
+                    "---\n\"@d/admin\": patch\n---\n\nFixed the login.\n",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn the_forge_names_the_pull_request_a_commit_message_leaves_out() {
+        let r = repo(true);
+        commit_prs_template(&r);
+        let forge = FakeForge {
+            merged_as: Some(42),
+            ..FakeForge::default()
+        };
+        run_with(&r.work, &args(), &forge).unwrap();
+        assert_eq!(forge.bodies.borrow()[0], "@d/admin=42;@d/ui=7;@d/web=;");
+        let asked: Vec<String> = forge
+            .calls
+            .borrow()
+            .iter()
+            .filter(|c| c.starts_with("prs_merged_as"))
+            .cloned()
+            .collect();
+        assert_eq!(asked, ["prs_merged_as 1"]);
+    }
+
+    #[test]
+    fn a_failed_pull_request_lookup_still_opens_the_version_pr() {
+        let r = repo(true);
+        commit_prs_template(&r);
+        let forge = FakeForge {
+            fail_merged_as: true,
+            ..FakeForge::default()
+        };
+        run_with(&r.work, &args(), &forge).unwrap();
+        assert_eq!(forge.bodies.borrow()[0], "@d/admin=;@d/ui=7;@d/web=;");
+    }
+
+    #[test]
+    fn the_changelog_links_name_the_pull_request_the_forge_found() {
+        let r = repo(true);
+        commit_config(
+            &r,
+            "[changelog]\nlinks = true\ngroup = true\n",
+            &[(
+                ".changeset/admin.md",
+                "---\n\"@d/admin\": patch\n---\n\nFixed the login.\n",
+            )],
+        );
+        let forge = FakeForge {
+            merged_as: Some(42),
+            ..FakeForge::default()
+        };
+        run_with(&r.work, &args(), &forge).unwrap();
+        sh(&r.work, &["fetch", "-q", "origin", VERSION_BRANCH]);
+        let changelog = sh(&r.work, &["show", "FETCH_HEAD:CHANGELOG.md"]);
+        assert!(
+            changelog.contains("- Fixed the login. (#42, "),
+            "{changelog}"
+        );
+    }
+
+    #[test]
+    fn the_sections_preset_without_links_asks_the_forge_nothing() {
+        let r = repo(true);
+        commit_config(
+            &r,
+            "",
+            &[(
+                ".changeset/admin.md",
+                "---\n\"@d/admin\": patch\n---\n\nFixed the login.\n",
+            )],
+        );
+        let forge = FakeForge {
+            merged_as: Some(42),
+            ..FakeForge::default()
+        };
+        run_with(&r.work, &args(), &forge).unwrap();
+        assert!(
+            !forge
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| c.starts_with("prs_merged_as")),
+            "{:?}",
+            forge.calls.borrow()
+        );
     }
 
     #[test]

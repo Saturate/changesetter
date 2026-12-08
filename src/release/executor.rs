@@ -18,7 +18,7 @@ use crate::package::python::PythonAdapter;
 use crate::package::types::Version;
 use crate::release::plan::{self, ReleasePlan};
 
-pub struct ExecuteOptions {
+pub struct ExecuteOptions<'a> {
     pub dry_run: bool,
     pub no_commit: bool,
     pub snapshot: Option<String>,
@@ -29,6 +29,9 @@ pub struct ExecuteOptions {
     /// or two releases format to the same tag. `release` tags after it
     /// commits, and with `--no-commit` the caller tags from the JSON.
     pub check_tags: bool,
+    /// Asked for the pull request behind each commit whose message names
+    /// none, when history is read. `version-pr` passes its forge client.
+    pub pr_lookup: Option<&'a dyn crate::forge::Forge>,
 }
 
 pub struct ExecuteResult {
@@ -391,8 +394,46 @@ fn read_changesets(
             config.changeset_dir_relative(),
             &mut changesets,
         )?;
+        if let Some(forge) = opts.pr_lookup {
+            fill_prs_from_forge(forge, &mut changesets);
+        }
     }
     Ok(changesets)
+}
+
+/// Fills in the pull request for changesets whose commit message named
+/// none. A failed lookup only warns: the release is right without the
+/// numbers, and a forge hiccup shouldn't hold it up.
+fn fill_prs_from_forge(
+    forge: &dyn crate::forge::Forge,
+    changesets: &mut [crate::changeset::types::Changeset],
+) {
+    let mut commits: Vec<String> = changesets
+        .iter()
+        .filter_map(|c| c.origin.as_ref())
+        .filter(|o| o.pr.is_none())
+        .map(|o| o.commit.to_lowercase())
+        .collect();
+    commits.sort();
+    commits.dedup();
+    if commits.is_empty() {
+        return;
+    }
+    let prs = match forge.prs_merged_as(&commits) {
+        Ok(prs) => prs,
+        Err(e) => {
+            eprintln!(
+                "warning: couldn't look up the pull requests of {} commit(s), so they're listed without one: {e:#}",
+                commits.len()
+            );
+            return;
+        }
+    };
+    for origin in changesets.iter_mut().filter_map(|c| c.origin.as_mut()) {
+        if origin.pr.is_none() {
+            origin.pr = prs.get(&origin.commit.to_lowercase()).copied();
+        }
+    }
 }
 
 fn run_post_bump_hooks(repo_root: &Path, config: &Config) -> anyhow::Result<()> {
@@ -753,6 +794,7 @@ mod tests {
             snapshot: None,
             origins: false,
             check_tags: false,
+            pr_lookup: None,
         };
         let result = execute_version(dir.path(), &opts).unwrap();
         assert!(result.plan.releases.is_empty());
@@ -773,6 +815,7 @@ mod tests {
             snapshot: None,
             origins: false,
             check_tags: false,
+            pr_lookup: None,
         };
         let result = execute_version(dir.path(), &opts).unwrap();
         assert_eq!(result.plan.releases.len(), 1);
@@ -797,6 +840,7 @@ mod tests {
             snapshot: None,
             origins: false,
             check_tags: false,
+            pr_lookup: None,
         };
         let result = execute_version(dir.path(), &opts).unwrap();
         assert_eq!(result.plan.releases.len(), 1);
@@ -842,6 +886,7 @@ mod tests {
             snapshot: None,
             origins: false,
             check_tags: false,
+            pr_lookup: None,
         };
         execute_version(dir.path(), &opts).unwrap();
 
@@ -870,6 +915,7 @@ mod tests {
             snapshot: Some("canary".to_string()),
             origins: false,
             check_tags: false,
+            pr_lookup: None,
         };
         execute_version(dir.path(), &opts).unwrap();
 
@@ -883,13 +929,14 @@ mod tests {
         assert!(dir.path().join(".changeset/test.md").exists());
     }
 
-    fn write_opts() -> ExecuteOptions {
+    fn write_opts() -> ExecuteOptions<'static> {
         ExecuteOptions {
             dry_run: false,
             no_commit: true,
             snapshot: None,
             origins: false,
             check_tags: false,
+            pr_lookup: None,
         }
     }
 
