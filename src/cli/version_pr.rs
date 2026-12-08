@@ -1213,6 +1213,78 @@ mod tests {
         assert_eq!(forge.bodies.borrow()[0], "@d/admin=;@d/ui=7;@d/web=;");
     }
 
+    /// One changeset naming `@d/ui` and `@d/web`, which depends on it, with
+    /// `extra` added to the config.
+    fn shared_changeset(extra: &str) -> (Repo, FakeForge) {
+        let r = repo(false);
+        commit_config(
+            &r,
+            extra,
+            &[(
+                ".changeset/shared.md",
+                "---\n\"@d/ui\": patch\n\"@d/web\": patch\n---\n\nEvery app reports its version.\n",
+            )],
+        );
+        let forge = FakeForge::default();
+        run_with(&r.work, &args(), &forge).unwrap();
+        (r, forge)
+    }
+
+    #[test]
+    fn the_version_pr_leaves_out_the_dependency_list_the_changelog_keeps() {
+        let (r, forge) = shared_changeset("");
+        let body = forge.bodies.borrow()[0].clone();
+        assert!(
+            body.contains(
+                "## @d/ui 0.1.1 → 0.1.2, @d/web 1.0.1 → 1.0.2\n\nEvery app reports its version."
+            ),
+            "{body}"
+        );
+        assert!(!body.contains("Updated dependencies"), "{body}");
+        sh(&r.work, &["fetch", "-q", "origin", VERSION_BRANCH]);
+        let changelog = sh(&r.work, &["show", "FETCH_HEAD:CHANGELOG.md"]);
+        assert!(
+            changelog.contains(
+                "Every app reports its version.\n\n#### Updated dependencies\n\n- @d/ui@0.1.2"
+            ),
+            "{changelog}"
+        );
+    }
+
+    #[test]
+    fn a_changelog_template_also_writes_the_version_pr_text_without_the_list() {
+        let (r, forge) = shared_changeset(
+            "[changelog]\ntemplate = \"{% for e in entries %}- {{ e.summary }}\\n{% endfor %}\"\n",
+        );
+        let body = forge.bodies.borrow()[0].clone();
+        assert!(
+            body.contains(
+                "## @d/ui 0.1.1 → 0.1.2, @d/web 1.0.1 → 1.0.2\n\n- Every app reports its version."
+            ),
+            "{body}"
+        );
+        assert!(!body.contains("Updated dependencies"), "{body}");
+        sh(&r.work, &["fetch", "-q", "origin", VERSION_BRANCH]);
+        let changelog = sh(&r.work, &["show", "FETCH_HEAD:CHANGELOG.md"]);
+        assert!(changelog.contains("Updated dependencies"), "{changelog}");
+    }
+
+    #[test]
+    fn a_template_that_needs_an_entry_still_handles_dependents_bumped_by_cascade() {
+        // `@d/web` and `@d/admin` move only because `@d/ui` does, so their
+        // text without the dependency list has no entries to index.
+        let r = repo(true);
+        commit_config(
+            &r,
+            "[changelog]\ntemplate = \"- {{ (entries|first).summary }}\"\n",
+            &[],
+        );
+        let forge = FakeForge::default();
+        run_with(&r.work, &args(), &forge).unwrap();
+        let body = forge.bodies.borrow()[0].clone();
+        assert!(body.contains("- @d/web 1.0.1 → 1.0.2"), "{body}");
+    }
+
     #[test]
     fn the_changelog_links_name_the_pull_request_the_forge_found() {
         let r = repo(true);

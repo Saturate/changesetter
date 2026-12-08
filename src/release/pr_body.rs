@@ -75,8 +75,9 @@ pub struct Context {
     pub forge: &'static str,
     pub limit: usize,
     pub releases: Vec<ReleaseContext>,
-    /// Details sections in plan order, one per distinct changelog text, so
-    /// packages with the same text share one. Cut sections are left out.
+    /// Details sections in plan order, one per distinct text without the
+    /// dependency list, so packages with the same text share one. Cut
+    /// sections are left out.
     pub details: Vec<DetailContext>,
     pub notes: Vec<NoteContext>,
     /// Names of packages whose details were cut to fit the limit.
@@ -146,11 +147,11 @@ fn label(release: &PlannedRelease) -> String {
 }
 
 fn details_text(release: &PlannedRelease) -> String {
-    let changelog = release.changelog.trim();
-    if changelog.is_empty() {
+    let text = release.pr_text.trim();
+    if text.is_empty() {
         NO_ENTRY.to_string()
     } else {
-        changelog.to_string()
+        text.to_string()
     }
 }
 
@@ -416,6 +417,7 @@ mod tests {
             previous_version: Version::parse(from).unwrap(),
             bump: BumpLevel::Patch,
             changelog: changelog.to_string(),
+            pr_text: changelog.to_string(),
             changesets: ids.iter().map(|s| s.to_string()).collect(),
             entries: ids
                 .iter()

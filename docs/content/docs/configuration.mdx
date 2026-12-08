@@ -170,7 +170,7 @@ Added a search page
 
 The package name stays in front of each copied entry under the heading too, so a heading for several packages still says which one changed. `from` combines with `types` and `match`, and `skip = true` leaves matching copied entries out. When any group has no `from`, or `group = true`, the changelog is grouped by type as described below (with `group = true` and only `from` groups, the default type groups follow them): copied entries are list items with the package as their scope (`- **@acme/ui:** Fixed the focus ring`), in the first group that takes them, `from` group or not.
 
-The version PR description shows the same layout, and packages whose changelog text is identical share one section there, so a fix many apps inherit is listed once.
+The version PR description shows the same layout without the "Updated dependencies" lists, and packages whose text is then identical share one section there, so a fix many apps inherit is listed once.
 
 `include_dependencies` is meant for per-package changelogs (`per_package = true`). In one shared monorepo changelog the copied entries repeat what the dependency's own section in the same file already says; under a `from` heading there, entry headings move one level down so they stay below it. In an ungrouped changelog a copied entry without a heading of its own can read as part of a heading entry above it, as any plain entry does; a `from` group or `group = true` keeps them apart. Notes written by hand under `## Unreleased` move to the end of the next version's section, after any `from` or type group, as they do in any grouped changelog.
 
@@ -346,7 +346,7 @@ template_file = ".changeset/changelog.md.j2"
 
 Set at most one of `template` and `template_file`. The file is read relative to the repo root: from the working tree for `version` and `release`, and from the committed HEAD for `version-pr`, like the changesets. Without either, changelogs are written exactly as before.
 
-The template writes one release's text. changesetter still writes the `## 1.2.0 - 2026-12-08` heading above it (and `### <name>` in a shared monorepo changelog), and still adds the none-bump section and any [Unreleased notes](#none-bump-entries-without-a-release) after it, since release notes and the next run find a version's notes by those headings. The same text goes to the changelog, the annotated tag message, the GitHub release and the version PR's `changelog` field. Existing sections are never rewritten, so a template change shows from the next version on.
+The template writes one release's text. changesetter still writes the `## 1.2.0 - 2026-12-08` heading above it (and `### <name>` in a shared monorepo changelog), and still adds the none-bump section and any [Unreleased notes](#none-bump-entries-without-a-release) after it, since release notes and the next run find a version's notes by those headings. The same text goes to the changelog, the annotated tag message, the GitHub release and the version PR's `changelog` field. For a release with an "Updated dependencies" entry, the template is rendered a second time without it, for the version PR description's details; if that render fails, the description uses the full text. Existing sections are never rewritten, so a template change shows from the next version on.
 
 A template sees these variables:
 
@@ -476,7 +476,7 @@ Set at most one of `preset`, `template` and `template_file`. The `table` preset 
 
 ### Length limit
 
-Azure DevOps rejects a description over 4000 characters, and GitHub one over 65536. When the rendered description is too long, changesetter drops one details section, renders the template again, and repeats until it fits. A section shared by several packages (identical changelog text) is dropped as one. Sections go in this order:
+Azure DevOps rejects a description over 4000 characters, and GitHub one over 65536. When the rendered description is too long, changesetter drops one details section, renders the template again, and repeats until it fits. A section shared by several packages (identical text) is dropped as one. Sections go in this order:
 
 1. Packages that match no `priority` glob, last package first.
 2. Then the groups in `priority`, from the last glob to the first, last package first within each.
@@ -491,7 +491,7 @@ A template sees these variables:
 |---|---|
 | `releases` | Every release, cut or not. Each has `name`, `display_name` (the name, or the path for a release without one, like a Cargo workspace root), `path` (relative to the repo root), `label` (`name 1.0.0 → 1.1.0`, only the versions for a release without a name), `previous_version`, `version`, `bump`, `changelog`, `carried_along` (bumped only by a dependency cascade or fixed group), `concise`, `details_cut`, `prs` (pull request numbers, each once) and `entries` |
 | `releases[].entries` | Each has `summary`, `kind`, `scope`, `pr`, `commit` and `generated` (written by changesetter for a cascade or fixed group) |
-| `details` | Details sections still shown, in plan order. Each has `names`, `labels` and `body`; packages with identical changelog text share one |
+| `details` | Details sections still shown, in plan order. Each has `names`, `labels` and `body`. `body` is the changelog text without its "Updated dependencies" list, since the new versions are already in the description; packages whose `body` is identical share one section. `releases[].changelog` keeps the list |
 | `omitted` | Display names of packages whose details were dropped |
 | `notes` | None-bump changesets with a title: `title`, `summary`, `pr` |
 | `forge` | `github` or `azure_devops` |

@@ -22,6 +22,10 @@ pub struct PlannedRelease {
     pub previous_version: Version,
     pub bump: BumpLevel,
     pub changelog: String,
+    /// `changelog` without the "Updated dependencies" list, for the version
+    /// PR: its table or headings already show every new version, and the
+    /// list would keep packages from one changeset apart there.
+    pub pr_text: String,
     pub changesets: Vec<String>,
     /// The entries behind `changelog`: the package's own in changeset
     /// order, then any copied from dependencies, nearest dependency first.
@@ -130,7 +134,30 @@ fn new_entry(
     }
 }
 
+/// The made-up changeset id of a dependent's "Updated dependencies" entry.
+const DEPENDENCY_LIST: &str = "dependency-cascade";
+
+/// `entries` without the "Updated dependencies" entry, or `None` when there
+/// is none to leave out, so callers can reuse the text they already have.
+pub fn without_dependency_list(entries: &[ReleaseEntry]) -> Option<Vec<ReleaseEntry>> {
+    if !entries.iter().any(ReleaseEntry::is_dependency_list) {
+        return None;
+    }
+    Some(
+        entries
+            .iter()
+            .filter(|e| !e.is_dependency_list())
+            .cloned()
+            .collect(),
+    )
+}
+
 impl ReleaseEntry {
+    /// The "Updated dependencies" list changesetter writes for a dependent.
+    pub fn is_dependency_list(&self) -> bool {
+        self.generated && self.changeset == DEPENDENCY_LIST
+    }
+
     /// The body with its headings demoted, as the flat changelog has it.
     pub fn body(&self) -> &str {
         &self.body
@@ -412,6 +439,10 @@ pub fn assemble(
         let new_version = new_version(pkg_name, *bump, packages, pre_state);
 
         let changelog = release_changelog(entries, config, nested);
+        let pr_text = match without_dependency_list(entries) {
+            Some(own) => release_changelog(&own, config, nested),
+            None => changelog.clone(),
+        };
 
         releases.push(PlannedRelease {
             name: pkg_name.clone(),
@@ -420,6 +451,7 @@ pub fn assemble(
             previous_version,
             bump: *bump,
             changelog,
+            pr_text,
             changesets: changesets_names,
             entries: entries.clone(),
         });
@@ -617,7 +649,7 @@ fn add_dependency_entries(
         };
         // Cascading only ever gives a patch, whatever else bumps the package.
         entries.push(generated_entry(
-            "dependency-cascade",
+            DEPENDENCY_LIST,
             BumpLevel::Patch,
             &format!("#### Updated dependencies\n\n{}", lines.join("\n")),
             config,

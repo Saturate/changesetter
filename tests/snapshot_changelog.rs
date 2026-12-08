@@ -20,6 +20,7 @@ fn make_release(
         previous_version: Version::parse(prev).unwrap(),
         bump,
         changelog: changelog.to_string(),
+        pr_text: changelog.to_string(),
         changesets: vec!["cs1".to_string()],
         entries: vec![],
     }
