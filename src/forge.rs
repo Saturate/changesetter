@@ -733,14 +733,14 @@ mod tests {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
+                let mut line = String::default();
                 reader.read_line(&mut line).unwrap();
                 let mut parts = line.split_whitespace();
                 let method = parts.next().unwrap_or_default().to_string();
                 let path = parts.next().unwrap_or_default().to_string();
-                let (mut len, mut auth) = (0, String::new());
+                let (mut len, mut auth) = (0, String::default());
                 loop {
-                    let mut h = String::new();
+                    let mut h = String::default();
                     reader.read_line(&mut h).unwrap();
                     if h.trim().is_empty() {
                         break;

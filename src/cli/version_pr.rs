@@ -979,9 +979,9 @@ mod tests {
         );
         let json = out.to_json();
         assert_eq!(json["commit"], head.as_str());
-        assert_eq!(json["recovered"], false);
+        assert_eq!(json["recovered"].as_bool(), Some(false));
         assert_eq!(json["released"][0]["changelog"], "- Web fix");
-        assert_eq!(json["github_releases"][0]["created"], true);
+        assert_eq!(json["github_releases"][0]["created"].as_bool(), Some(true));
 
         // A re-run creates nothing and reports nothing released.
         let again = FakeForge {
@@ -1010,7 +1010,7 @@ mod tests {
         assert_eq!(out.merged_pr, Some(7));
         // The released tags are on the old merge, not on what's checked out.
         assert_eq!(out.to_json()["commit"], r.head.as_str());
-        assert_eq!(out.to_json()["recovered"], true);
+        assert_eq!(out.to_json()["recovered"].as_bool(), Some(true));
         let tagged = sh(
             &r.work,
             &[
