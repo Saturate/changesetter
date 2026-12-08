@@ -136,6 +136,17 @@ pub struct ChangelogConfig {
     /// changesets behind the cascade, instead of a list of bumped versions.
     /// For repos where the dependent's changelog is the one people read.
     pub include_dependencies: bool,
+    /// A minijinja template for the text under each new version heading.
+    pub template: Option<String>,
+    /// The same, read from this path relative to the repo root.
+    pub template_file: Option<String>,
+}
+
+/// Where a changelog template comes from, when there is one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangelogTemplate<'a> {
+    Inline(&'a str),
+    File(&'a str),
 }
 
 /// One `[[changelog.issue_links]]` entry: `prefix` followed by digits links
@@ -188,6 +199,18 @@ impl ChangelogConfig {
     }
 }
 
+impl ChangelogConfig {
+    /// The configured template; `Config::load` has checked that at most one
+    /// source is set and that it isn't empty.
+    pub fn template(&self) -> Option<ChangelogTemplate<'_>> {
+        match (&self.template, &self.template_file) {
+            (Some(inline), _) => Some(ChangelogTemplate::Inline(inline)),
+            (None, Some(file)) => Some(ChangelogTemplate::File(file)),
+            (None, None) => None,
+        }
+    }
+}
+
 impl Default for ChangelogConfig {
     fn default() -> Self {
         Self {
@@ -202,6 +225,8 @@ impl Default for ChangelogConfig {
             repo_url: None,
             issue_links: Vec::new(),
             include_dependencies: false,
+            template: None,
+            template_file: None,
         }
     }
 }
@@ -298,6 +323,7 @@ impl Config {
             .transpose()?;
         validate_changelog_groups(&config.changelog)?;
         validate_issue_links(&config.changelog)?;
+        validate_changelog_template(&config.changelog)?;
         if config.changelog.links && config.changelog.repo_url.is_none() {
             config.changelog.repo_url =
                 crate::git::run_git(repo_root, &["remote", "get-url", "origin"])
@@ -400,6 +426,19 @@ fn validate_changelog_groups(changelog: &ChangelogConfig) -> anyhow::Result<()> 
         }
     }
     Ok(())
+}
+
+fn validate_changelog_template(changelog: &ChangelogConfig) -> anyhow::Result<()> {
+    match (&changelog.template, &changelog.template_file) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("[changelog]: set only one of template and template_file")
+        }
+        (Some(t), None) if t.trim().is_empty() => anyhow::bail!("[changelog]: template is empty"),
+        (None, Some(f)) if f.trim().is_empty() => {
+            anyhow::bail!("[changelog]: template_file is empty")
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validate_issue_links(changelog: &ChangelogConfig) -> anyhow::Result<()> {
@@ -890,6 +929,34 @@ none_bump_heading = \"Other changes\"
         );
         std::fs::write(dir.path().join("changesetter.toml"), "").unwrap();
         assert_eq!(Config::load(dir.path()).unwrap().changelog.repo_url, None);
+    }
+
+    #[test]
+    fn a_changelog_template_has_one_non_empty_source() {
+        assert_eq!(load_str("").unwrap().changelog.template(), None);
+        let inline = load_str("[changelog]\ntemplate = \"{{ entries }}\"\n").unwrap();
+        assert_eq!(
+            inline.changelog.template(),
+            Some(ChangelogTemplate::Inline("{{ entries }}"))
+        );
+        let file = load_str("[changelog]\ntemplate_file = \"c.md.j2\"\n").unwrap();
+        assert_eq!(
+            file.changelog.template(),
+            Some(ChangelogTemplate::File("c.md.j2"))
+        );
+        for (toml, message) in [
+            (
+                "template = \"x\"\ntemplate_file = \"c.md.j2\"",
+                "only one of template and template_file",
+            ),
+            ("template = \" \"", "template is empty"),
+            ("template_file = \"\"", "template_file is empty"),
+        ] {
+            let err = load_str(&format!("[changelog]\n{toml}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(message), "{toml}: {err}");
+        }
     }
 
     #[test]
