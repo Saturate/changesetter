@@ -430,7 +430,7 @@ fn shallow_warning(repo_root: &Path, needs_origins: bool) -> anyhow::Result<Opti
 /// needs from that checkout's config.
 struct Bumped {
     plan: crate::release::plan::ReleasePlan,
-    config: crate::config::VersionPrConfig,
+    config: Config,
     /// `None` for `--print-context`, which shows the template's input and
     /// works before the template file exists.
     template: Option<BodyTemplate>,
@@ -446,12 +446,11 @@ enum BumpFor<'a> {
 
 impl Bumped {
     fn in_checkout(wt: &Path, purpose: BumpFor<'_>) -> anyhow::Result<Self> {
-        let full = Config::load(wt)?;
-        let history = (full.changelog.links && full.changelog.is_grouped())
-            || full.changelog.template().is_some();
-        let config = full.version_pr;
+        let config = Config::load(wt)?;
+        let history = (config.changelog.links && config.changelog.is_grouped())
+            || config.changelog.template().is_some();
         let template = match purpose {
-            BumpFor::VersionPr(_) => Some(BodyTemplate::load(wt, &config.template)?),
+            BumpFor::VersionPr(_) => Some(BodyTemplate::load(wt, &config.version_pr.template)?),
             BumpFor::PrintContext => None,
         };
         let origins = history || template.as_ref().is_none_or(|t| t.needs_origins);
@@ -495,8 +494,9 @@ impl Bumped {
             forge,
             limit,
             root: wt,
-            priority: &self.config.priority,
-            concise: &self.config.concise,
+            priority: &self.config.version_pr.priority,
+            concise: &self.config.version_pr.concise,
+            config: &self.config,
         }
     }
 }
@@ -1267,6 +1267,46 @@ mod tests {
         sh(&r.work, &["fetch", "-q", "origin", VERSION_BRANCH]);
         let changelog = sh(&r.work, &["show", "FETCH_HEAD:CHANGELOG.md"]);
         assert!(changelog.contains("Updated dependencies"), "{changelog}");
+    }
+
+    #[test]
+    fn a_template_lays_out_releases_from_their_entries() {
+        let (_r, forge) = shared_changeset(
+            "[version_pr]\ntemplate = '''{% for r in releases if not r.carried_along %}{{ r.name }}:{% for e in r.entries if not e.dependency_list %}{{ e.text }} ({{ e.author }}, {{ e.bump }}){% endfor %};{% endfor %}'''\n",
+        );
+        assert_eq!(
+            forge.bodies.borrow()[0],
+            "@d/ui:Every app reports its version. (T, patch);@d/web:Every app reports its version. (T, patch);"
+        );
+    }
+
+    #[test]
+    fn the_docs_entry_layout_example_renders_each_section_once() {
+        let docs = include_str!("../../docs/content/docs/configuration.mdx").replace("\r\n", "\n");
+        let start = docs
+            .find("```jinja\n{% for d in details %}")
+            .expect("the docs example")
+            + "```jinja\n".len();
+        let example = &docs[start..start + docs[start..].find("```").unwrap()];
+        let (_r, forge) = shared_changeset(&format!("[version_pr]\ntemplate = '''{example}'''\n"));
+        assert_eq!(
+            forge.bodies.borrow()[0].trim_start(),
+            "## @d/ui 0.1.1 → 0.1.2, @d/web 1.0.1 → 1.0.2\n\n- Every app reports its version."
+        );
+    }
+
+    #[test]
+    fn a_template_that_fails_without_the_dependency_list_keeps_the_full_text() {
+        // `@d/web` has its own entry plus the list; rendering it without the
+        // list makes `entries[1]` undefined, which must not fail the run.
+        let (_r, forge) = shared_changeset(
+            "[changelog]\ntemplate = '''{% if release.name == \"@d/web\" %}{{ entries[1].summary }}{% else %}{{ entries[0].summary }}{% endif %}'''\n",
+        );
+        let body = forge.bodies.borrow()[0].clone();
+        assert!(
+            body.contains("## @d/web 1.0.1 → 1.0.2\n\nUpdated dependencies"),
+            "{body}"
+        );
     }
 
     #[test]

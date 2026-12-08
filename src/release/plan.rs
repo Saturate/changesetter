@@ -189,7 +189,7 @@ impl ReleaseEntry {
             raw: String::new(),
             origin: None,
             inherited_from: None,
-            generated: changeset == "dependency-cascade" || changeset == "fixed-group",
+            generated: changeset == DEPENDENCY_LIST || changeset == "fixed-group",
         }
     }
 
