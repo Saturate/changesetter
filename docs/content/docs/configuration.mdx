@@ -196,6 +196,8 @@ none_bump_heading = "Internal"
 | `repo_url` | the `origin` remote | The repository's web URL for links |
 | `issue_links` | `[]` | More issue references to link (`[[changelog.issue_links]]`) |
 | `include_dependencies` | `false` | A dependency cascade copies in the entries that caused it instead of listing bumped versions. See [Including what the dependencies changed](#including-what-the-dependencies-changed) |
+| `template` | | A template for the text under each new version heading, inline. See [Changelog template](#changelog-template) |
+| `template_file` | | The same, from a file relative to the repo root |
 
 Single-package repos always use a single root CHANGELOG.md regardless of `per_package`.
 
@@ -298,7 +300,7 @@ Where an entry came from is read from local git, with no network calls:
 
 Issue references are a prefix followed by digits, standing alone: not inside a word or after a `\`. Code (fenced, indented or in backticks), existing links, link reference definitions, URLs written out in the text and HTML tags and anchors are left alone. `#123` links to the repo's issues on GitHub and GitLab. `[[changelog.issue_links]]` adds other prefixes, and the digits replace `{id}` in `url`. A `#` entry there replaces the default.
 
-The pull request and commit are added only in grouped changelogs, where every entry is one list item. In a flat changelog, `links = true` links issue references only. `status --output json` and `release --output json` have `commit`, `author` and `pr` for every entry either way. Without `--output json`, `links`, `version-pr --print-context` or a [version PR template](#version-pr-description) other than the `sections` preset, the history isn't read at all.
+The pull request and commit are added only in grouped changelogs, where every entry is one list item. In a flat changelog, `links = true` links issue references only. `status --output json` and `release --output json` have `commit`, `author` and `pr` for every entry either way. Without `--output json`, `links`, a [changelog template](#changelog-template), `version-pr --print-context` or a [version PR template](#version-pr-description) other than the `sections` preset, the history isn't read at all.
 
 `repo_url` defaults to the `origin` remote. A remote with no web pages (a local path or `file://`) gives no links, and an SSH host alias from `~/.ssh/config` can't be turned into the real host, so set `repo_url` in those cases.
 
@@ -330,6 +332,85 @@ With `per_package = true`, each package named in the changeset gets the entry in
 A changeset that bumps one package and is `none` for another (`a: minor`, `b: none`) is listed only in `a`'s release, in per-package mode too: `b`'s changelog doesn't get it.
 
 With `none_bump = "omit"`, no Unreleased section is written.
+
+### Changelog template
+
+A [minijinja](https://docs.rs/minijinja) template can write the text under each new version heading, in place of the layout `group`, `groups` and `links` give:
+
+```toml
+[changelog]
+template_file = ".changeset/changelog.md.j2"
+# template = """..."""   # or inline
+```
+
+Set at most one of `template` and `template_file`; the file is read relative to the repo root, from the commit being released. Without either, changelogs are written exactly as before.
+
+The template writes one release's text. changesetter still writes the `## 1.2.0 - 2026-12-08` heading above it (and `### <name>` in a shared monorepo changelog), and still adds the none-bump section and any [Unreleased notes](#none-bump-entries-without-a-release) after it, since release notes and the next run find a version's notes by those headings. The same text goes to the changelog, the annotated tag message, the GitHub release and the version PR's `changelog` field. Existing sections are never rewritten, so a template change shows from the next version on.
+
+A template sees these variables:
+
+| Variable | Contents |
+|---|---|
+| `release` | `name`, `path` (relative to the repo root), `previous_version`, `version`, `bump`, `tag` (none when [`[tag] skip`](#packages-without-tags) covers the package) and `previous_tag` (the tag of `previous_version`, none when that tag isn't in the repo, as on a first release) |
+| `entries` | The entries the default layout lists, in changeset order: entries of a `skip` group are left out, and so are empty ones in a grouped changelog |
+| `entries[]` | `text` (the entry as the default layout writes it), `summary` (its first line), `body` (all of it, headings moved below the version's), `kind`, `scope`, `bump`, `group`, `pr`, `pr_url`, `commit`, `commit_url`, `author` (the git author name of the commit that added the changeset), `inherited_from` (the dependency an [`include_dependencies`](#including-what-the-dependencies-changed) entry was copied from) and `generated` (written by changesetter for a cascade or fixed group) |
+| `groups` | The entries per heading in the default layout's order: in a grouped changelog each group in configured order, then `Other changes`; otherwise first the entries no `from` group takes, with no `title`, then each `from` group. Each has `title` and `entries` |
+| `heading_level` | The level for a heading inside the release: 3, or 4 in a shared monorepo changelog, where the release sits under `### <name>` |
+| `nested` | Whether the release sits under `### <name>` |
+| `date` | The date in the version heading |
+| `forge`, `repo_url` | `github`, `gitlab` or `azure_devops`, and the repository URL, when `links = true` gives one |
+
+`pr`, `pr_url`, `commit`, `commit_url` and `author` come from the git history (see the shallow clone note under [Links](#links)); `pr_url`, `commit_url`, `forge` and `repo_url` also need `links = true`. A missing value is `none`, so test it with `{% if e.pr %}`. `commit` is the full hash; `{{ e.commit[:7] }}` shortens it.
+
+Filters and functions besides minijinja's own:
+
+- `pr_ref` writes a pull request the way the forge auto-links it: `#12` on GitHub, `!12` on GitLab and Azure DevOps, `#12` without links. `{{ pr_ref(12) }}` or `{{ e.pr | pr_ref }}`.
+- `linkify` turns issue references in a text into links, as `links = true` does in the default layout, including [`issue_links`](#links) prefixes. Without `links` it returns the text unchanged.
+- `upper_first` uppercases the first character and leaves the rest alone; minijinja's `capitalize` lowercases the rest, so `Add OAuth login` would become `Add oauth login`.
+
+Blank lines at the start and end of the result are trimmed. A line holding only a `{% ... %}` tag leaves no blank line behind. Text is never HTML-escaped.
+
+A template that fails fails the run before any file is written, as do a variable that doesn't exist, and a line in the result that would end the version's section when it's read back: a `## 1.2.0` version heading, `## Unreleased`, or a `[1.0.0]: ` link reference, outside a code block. `version --dry-run` and `version-pr --print-context` render the template too, so they show such errors without writing anything, and `--print-context` shows each release's `changelog` as the template writes it.
+
+A list with the pull request and author first, grouped as configured, and a link to GitHub's compare view:
+
+```jinja
+{% for g in groups %}
+{% if g.title %}
+{{ "#" * heading_level }} {{ g.title }}
+
+{% endif %}
+{% for e in g.entries %}
+- {% if e.pr %}{{ e.pr | pr_ref }} {% endif %}{{ e.summary | upper_first | linkify }} ({{ e.author }})
+{% endfor %}
+{% if not loop.last %}
+
+{% endif %}
+{% endfor %}
+{% if release.previous_tag and repo_url %}
+
+[Full diff]({{ repo_url }}/compare/{{ release.previous_tag }}...{{ release.tag }})
+{% endif %}
+```
+
+In a shared monorepo changelog with `group = true`, that writes:
+
+```markdown
+#### Features
+
+- #4 Add a button (Ada)
+- #9 Add a menu (Ada)
+
+#### Fixes
+
+- Fix the focus ring (Ada)
+
+[Full diff](https://github.com/o/r/compare/@d/ui@v1.0.0...@d/ui@v1.1.0)
+```
+
+`{{ e.text }}` keeps an entry's default formatting, for a template that only reorders or regroups.
+
+git-cliff templates use Tera, whose filters take named arguments, so they need small changes here: `split(pat="\n")` is `split("\n")`, `filter(attribute="breaking", value=true)` is `selectattr("breaking")`, and `upper_first` works as in git-cliff.
 
 ## Tag format
 
@@ -483,6 +564,7 @@ file = "CHANGELOG.md"
 per_package = true
 none_bump = "section"
 none_bump_heading = "Internal"
+template_file = ".changeset/changelog.md.j2"
 
 [tag]
 format = "{name}@v{version}"

@@ -509,4 +509,37 @@ mod tests {
         .unwrap();
         assert_eq!(plan.releases[0].changelog, "@d/tokens");
     }
+
+    /// The example in the configuration docs, so the docs show what it
+    /// really writes.
+    fn docs_example() -> String {
+        let docs = include_str!("../../docs/content/docs/configuration.mdx");
+        let section = &docs[docs.find("### Changelog template").unwrap()..];
+        let start = section.find("```jinja\n").unwrap() + "```jinja\n".len();
+        section[start..start + section[start..].find("```").unwrap()].to_string()
+    }
+
+    #[test]
+    fn the_docs_example_in_a_shared_monorepo_changelog() {
+        let mut config = Config::default();
+        config.changelog.group = true;
+        config.changelog.links = true;
+        config.changelog.repo_url = Some("https://github.com/o/r".to_string());
+        let out = render(&config, &docs_example(), true).unwrap();
+        insta::assert_snapshot!(out);
+    }
+
+    #[test]
+    fn the_tera_forms_the_docs_name_work() {
+        let out = template::environment(None)
+            .render_str(
+                "{{ 'a\nb' | split('\n') | first }} {{ items | selectattr('breaking') | length }}",
+                minijinja::context! { items => vec![
+                    minijinja::context! { breaking => true },
+                    minijinja::context! { breaking => false },
+                ] },
+            )
+            .unwrap();
+        assert_eq!(out, "a 1");
+    }
 }
