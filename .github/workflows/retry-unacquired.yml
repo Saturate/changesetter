@@ -1,0 +1,36 @@
+name: Retry unacquired runners
+
+# GitHub's hosted macOS pool runs out of machines often enough that a job
+# waits, never gets a runner, and is cancelled with "The job was not acquired
+# by Runner". Nothing ran, so the failure says nothing about the code; rerun
+# the failed jobs once. A job that started (a real test or build failure) has
+# steps and a runner, so it never triggers a retry on its own.
+on:
+  workflow_run:
+    workflows: [CI, Release, Build Binaries]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    # Once only: a pool that is still full after a second 15 minute wait is
+    # an outage, and a human should decide when to try again.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    steps:
+      - name: Rerun failed jobs if one never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          unacquired=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100" --jq \
+            '[.jobs[] | select(.conclusion == "cancelled" and (.steps | length) == 0 and (.runner_name // "") == "") | .name] | join(", ")')
+          if [ -z "$unacquired" ]; then
+            echo "Every failed job ran; nothing to retry."
+            exit 0
+          fi
+          echo "Never got a runner: $unacquired"
+          gh run rerun "$RUN_ID" --repo "$REPO" --failed
