@@ -449,7 +449,8 @@ enum BumpFor {
 impl Bumped {
     fn in_checkout(wt: &Path, purpose: BumpFor) -> anyhow::Result<Self> {
         let full = Config::load(wt)?;
-        let history = full.changelog.links || full.changelog.template().is_some();
+        let history = (full.changelog.links && full.changelog.is_grouped())
+            || full.changelog.template().is_some();
         let config = full.version_pr;
         let template = match purpose {
             BumpFor::VersionPr => Some(BodyTemplate::load(wt, &config.template)?),

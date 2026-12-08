@@ -351,9 +351,9 @@ A template sees these variables:
 
 | Variable | Contents |
 |---|---|
-| `release` | `name`, `path` (relative to the repo root), `previous_version`, `version`, `bump`, `tag` (none when [`[tag] skip`](#packages-without-tags) covers the package) and `previous_tag` (the tag of `previous_version`, none when that tag isn't in the local repo, as on a first release or in a checkout without tags; leaving pre-release mode, it's the last pre-release's tag) |
+| `release` | `name`, `path` (relative to the repo root), `previous_version`, `version`, `bump`, `tag` (none when [`[tag] skip`](#packages-without-tags) covers the package) and `previous_tag` (the tag of `previous_version`, none when that tag isn't in the local repo, as on a first release or in a checkout without tags, or when it would be the same as `tag`; leaving pre-release mode, it's the last pre-release's tag) |
 | `entries` | The entries the default layout lists, in changeset order: entries of a `skip` group are left out, and so are empty ones in a grouped changelog |
-| `entries[]` | `text` (the entry as the default layout writes it), `summary` (its first line, without heading or list markers or a `feat(ui):` style prefix), `body` (all of it, headings moved below the version's), `kind`, `scope`, `bump`, `group`, `pr`, `pr_url`, `commit`, `commit_url`, `author` (the git author name of the commit that added the changeset), `inherited_from` (the dependency an [`include_dependencies`](#including-what-the-dependencies-changed) entry was copied from) and `generated` (written by changesetter for a cascade or fixed group) |
+| `entries[]` | `text` (the entry as the default layout writes it; in a shared monorepo changelog, only the copy in `groups` moves headings below a `from` group's heading), `summary` (its first paragraph on one line, without heading, list or quote markers or a `feat(ui):` style prefix; empty when the body starts with code or a table), `body` (all of it, headings moved below the version's), `kind`, `scope`, `bump`, `group`, `pr`, `pr_url`, `commit`, `commit_url`, `author` (the git author name of the commit that added the changeset), `inherited_from` (the dependency an [`include_dependencies`](#including-what-the-dependencies-changed) entry was copied from) and `generated` (written by changesetter for a cascade or fixed group) |
 | `groups` | The entries per heading in the default layout's order: in a grouped changelog each group in configured order, then `Other changes`; otherwise first the entries no `from` group takes, with no `title`, then each `from` group. Each has `title` and `entries` |
 | `heading_level` | The level for a heading inside the release: 3, or 4 in a shared monorepo changelog, where the release sits under `### <name>` |
 | `nested` | Whether the release sits under `### <name>` |
@@ -372,7 +372,7 @@ Blank lines at the start of the result and whitespace at its end are trimmed; th
 
 A template that fails fails the run before any file is written, as does a variable that doesn't exist. So does a line in the result that would end the version's notes when they're read back: a `## 1.2.0` version heading, `## Unreleased`, a `[1.0.0]: ` link reference, and in a shared monorepo changelog any `### ` line, which would end the package's notes (use `heading_level` for headings inside a release). The readers don't know about code blocks, so such a line is refused there too; indent it to keep it. `version --dry-run` and `version-pr --print-context` render the template too, so they show such errors without writing anything, and `--print-context` shows each release's `changelog` as the template writes it.
 
-A list with the pull request and author first, grouped as configured, and a link to GitHub's compare view:
+A list with the pull request first and the author after, grouped as configured, and a link to GitHub's compare view:
 
 ```jinja
 {% for g in groups %}
@@ -410,7 +410,7 @@ In a shared monorepo changelog with `group = true`, that writes:
 
 `{{ e.text }}` keeps an entry's default formatting, for a template that only reorders or regroups.
 
-git-cliff templates use Tera, whose filters take named arguments, so they need small changes here: `split(pat="\n")` is `split("\n")`, `filter(attribute="scope", value="ui")` is `selectattr("scope", "eq", "ui")`, and breaking entries are `selectattr("kind", "eq", "breaking")`, and `upper_first` works as in git-cliff.
+git-cliff templates use Tera, whose filters take named arguments, so they need small changes here: `split(pat="\n")` is `split("\n")`, `filter(attribute="scope", value="ui")` is `selectattr("scope", "eq", "ui")`, breaking entries are `selectattr("kind", "eq", "breaking")`, and `upper_first` works as in git-cliff.
 
 ## Tag format
 
@@ -471,7 +471,7 @@ concise = ["tools/*"]
 | `priority` | `[]` | Globs over a package's name or path, in the order its details are kept when the description is too long |
 | `concise` | `[]` | Globs over a package's name or path for packages listed without a details section |
 
-Set at most one of `preset`, `template` and `template_file`. The `table` preset and custom templates get each release's pull requests from the git history, [as links do](#links), so check out with full history (`fetch-depth: 0`, or `fetchDepth: 0` on Azure Pipelines). In a shallow clone they're empty, and `version-pr` warns.
+Set at most one of `preset`, `template` and `template_file`. The `table` preset and custom templates get each release's pull requests from the git history, [as links do](#links), so check out with full history (`fetch-depth: 0`, or `fetchDepth: 0` on Azure Pipelines). In a shallow clone they're empty, and `version-pr` warns, as it does when a [changelog template](#changelog-template) or a grouped changelog with `links` needs the history.
 
 ### Length limit
 
@@ -496,7 +496,7 @@ A template sees these variables:
 | `forge` | `github` or `azure_devops` |
 | `limit` | The forge's description limit |
 
-`pr_ref` writes a pull request the way the forge auto-links it, `#12` on GitHub and `!12` on Azure DevOps, so a reference costs no URL. `upper_first` uppercases a text's first character and leaves the rest alone. It works as a function, `{{ pr_ref(12) }}`, and as a filter, `{{ r.prs|map("pr_ref")|join(" ") }}`.
+`pr_ref` writes a pull request the way the forge auto-links it, `#12` on GitHub and `!12` on Azure DevOps, so a reference costs no URL. It works as a function, `{{ pr_ref(12) }}`, and as a filter, `{{ r.prs|map("pr_ref")|join(" ") }}`. The `upper_first` filter uppercases a text's first character and leaves the rest alone.
 
 A template should get shorter as details are dropped, as the presets do, since that's what the limit relies on. `details` and `omitted` can be empty: whenever the description is over the limit, changesetter also renders it with every section dropped, and a release can have no details at all. Test them with `{% if details %}` rather than reading `details[0]`, which fails on those releases. A line holding only a `{% ... %}` tag leaves no blank line behind (`trim_blocks` and `lstrip_blocks` are on), and trailing whitespace is trimmed from the result. A variable that doesn't exist is an error, as is a syntax error. Both fail `version-pr` before the version branch is pushed or the version PR is touched; tags for a version PR that just merged are still pushed first. The error's first line names the template and line, such as `(in .changeset/version-pr.md.j2:4)`, and the lines around it and the variables it uses follow. Text is never HTML-escaped, whatever the template file is called.
 
@@ -564,7 +564,7 @@ file = "CHANGELOG.md"
 per_package = true
 none_bump = "section"
 none_bump_heading = "Internal"
-template_file = ".changeset/changelog.md.j2"
+# template_file = ".changeset/changelog.md.j2"   # the file must exist
 
 [tag]
 format = "{name}@v{version}"

@@ -343,7 +343,8 @@ fn read_changesets(
     opts: &ExecuteOptions,
 ) -> anyhow::Result<Vec<crate::changeset::types::Changeset>> {
     let mut changesets = reader::read_changesets(&config.changeset_dir(repo_root))?;
-    if opts.origins || config.changelog.links || config.changelog.template().is_some() {
+    let template = config.changelog.template().is_some() && opts.snapshot.is_none();
+    if opts.origins || config.changelog.links || template {
         crate::release::origin::annotate(
             repo_root,
             config.changeset_dir_relative(),

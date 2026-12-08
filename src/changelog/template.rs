@@ -299,32 +299,44 @@ fn label(release: &PlannedRelease) -> String {
 
 /// Release notes and the next run find a version's notes by its heading
 /// and stop at the next version heading, Unreleased heading or version link
-/// reference; tag notes in a shared changelog also stop at the next
-/// `### ` package heading. None of them know about code blocks, so a line
-/// like that anywhere in the text would cut the notes short.
+/// reference; tag notes in a shared changelog also stop at the next line
+/// starting `### `. All of them trim trailing whitespace first, and none
+/// knows about code blocks, so a line like that anywhere in the text would
+/// cut the notes short.
 fn check_read_back(text: &str, inputs: &Inputs, release: &PlannedRelease) -> anyhow::Result<()> {
-    for (n, line) in text.lines().enumerate() {
-        let line = line.trim_end_matches([' ', '\t', '\r']);
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.trim_end_matches([' ', '\t', '\r']);
         let package_heading = inputs.nested && line.starts_with("### ");
-        if is_section_end(line) || package_heading {
-            anyhow::bail!(
-                "{}: line {} of the text for {} is {line:?}, which would end {} when the \
-                 release notes are read back, even inside a code block; change or indent it{}",
-                inputs.name,
-                n + 1,
-                label(release),
-                if package_heading {
-                    "the package's notes"
-                } else {
-                    "the version's section"
-                },
-                if package_heading {
-                    " (use heading_level for headings inside a release)"
-                } else {
-                    ""
-                },
-            );
+        if !is_section_end(line) && !package_heading {
+            continue;
         }
+        let ends = if package_heading {
+            "the package's notes"
+        } else {
+            "the version's section"
+        };
+        let source = release
+            .entries
+            .iter()
+            .find(|e| e.raw().lines().chain(e.body().lines()).any(|l| l == raw))
+            .filter(|e| !e.generated);
+        let advice = match source {
+            Some(e) => format!(
+                "it comes from changeset {}.md; change or indent it there",
+                e.changeset
+            ),
+            None if package_heading => {
+                "change or indent it (use heading_level for headings inside a release)".to_string()
+            }
+            None => "change or indent it".to_string(),
+        };
+        anyhow::bail!(
+            "{}: line {} of the text for {} is {line:?}, which would end {ends} when the \
+             release notes are read back, even inside a code block; {advice}",
+            inputs.name,
+            n + 1,
+            label(release),
+        );
     }
     Ok(())
 }
@@ -547,9 +559,38 @@ mod tests {
         assert!(err.contains("the package's notes"), "{err}");
         assert!(err.contains("heading_level"), "{err}");
         assert_eq!(
+            render(&Config::default(), "- a\n### {{ '' }}\n- b", true).unwrap(),
+            "- a\n### \n- b"
+        );
+        assert_eq!(
             render(&Config::default(), "### Features\n\n- x", false).unwrap(),
             "### Features\n\n- x"
         );
+    }
+
+    #[test]
+    fn a_refused_line_from_a_changeset_names_it() {
+        let config = Config::default();
+        let mut plan = sample(&config);
+        plan.releases[0].entries.push(
+            ReleaseEntry::for_test("setup").with_body("Run:\n\n```sh\n### Install deps\n```"),
+        );
+        let err = apply(
+            &mut plan,
+            &Inputs {
+                config: &config,
+                repo_root: Path::new("/repo"),
+                source: "{% for e in entries %}{{ e.text }}\n\n{% endfor %}",
+                name: "changelog template",
+                date: "d",
+                nested: true,
+                tags: &BTreeMap::new(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("changeset setup.md"), "{err}");
+        assert!(!err.contains("heading_level"), "{err}");
     }
 
     #[test]

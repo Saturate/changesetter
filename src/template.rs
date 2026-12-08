@@ -31,9 +31,13 @@ pub fn environment<'source>(forge: Option<Forge>) -> Environment<'source> {
 }
 
 /// A template saved with CRLF line ends, as a Windows checkout gives,
-/// renders with LF like the text around it.
+/// renders with LF like the text around it, and a byte order mark some
+/// editors write would otherwise land in the output.
 pub fn normalize(source: &str) -> String {
-    source.replace("\r\n", "\n")
+    source
+        .strip_prefix('\u{feff}')
+        .unwrap_or(source)
+        .replace("\r\n", "\n")
 }
 
 /// The error with minijinja's template name and line.
@@ -79,6 +83,11 @@ mod tests {
     #[test]
     fn an_unknown_variable_is_an_error() {
         assert!(environment(None).render_str("{{ nope }}", ()).is_err());
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_dropped() {
+        assert_eq!(render("\u{feff}### x", None), "### x");
     }
 
     #[test]

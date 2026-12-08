@@ -162,7 +162,7 @@ The action runs [`changesetter version-pr --provider github`](/cli#changesetter-
 Requirements:
 - changesetter 0.9.0 or newer (`changesetter version-pr`). The default `version: latest` covers this.
 - `pull-requests: write` to create PRs.
-- Any fetch depth for releasing. A shallow checkout fetches the merge and its parent when it needs them, and existing tags are checked on origin. A [`[version_pr]`](/configuration#version-pr-description) `table` preset or custom template lists pull request numbers, which are read from the history: use `fetch-depth: 0`, or they're left out.
+- Any fetch depth for releasing. A shallow checkout fetches the merge and its parent when it needs them, and existing tags are checked on origin. A [`[version_pr]`](/configuration#version-pr-description) `table` preset or custom template, a [changelog template](/configuration#changelog-template) and a grouped changelog with `links` use pull request numbers and commits, which are read from the history, and a changelog template's `previous_tag` needs the tags: use `fetch-depth: 0`, or they're left out.
 
 The `concurrency` group prevents races when multiple pushes arrive in quick succession. `cancel-in-progress: false` keeps the release run for a merge from being cancelled by the next push; if one is cancelled anyway, the next push picks it up.
 
