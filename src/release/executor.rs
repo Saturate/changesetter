@@ -71,25 +71,7 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
     }
 
     if release_plan.releases.is_empty() && release_plan.none_entries.is_empty() {
-        // Only empty changesets: nothing to bump or write, but they are
-        // consumed like any other, or they'd sit there forever.
-        let empty = changesets.iter().filter(|c| c.packages.is_empty()).count();
-        if empty > 0 && opts.snapshot.is_none() {
-            if opts.dry_run {
-                eprintln!("Would remove {empty} empty changeset(s); nothing to release.");
-            } else {
-                if !opts.no_commit && !crate::git::is_working_tree_clean(repo_root)? {
-                    anyhow::bail!(ChangesetterError::DirtyWorkingTree);
-                }
-                remove_changesets(&changeset_dir, &changesets)?;
-                if !opts.no_commit {
-                    commit_version_changes(repo_root, &release_plan, &config, &[])?;
-                }
-                eprintln!("Removed {empty} empty changeset(s); nothing to release.");
-            }
-        } else {
-            eprintln!("No pending changesets, nothing to release.");
-        }
+        consume_empty_changesets(repo_root, &changesets, &release_plan, &config, opts)?;
         return Ok(ExecuteResult {
             plan: release_plan,
             date: String::default(),
@@ -170,6 +152,35 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         is_monorepo,
         config,
     })
+}
+
+/// Only empty changesets: nothing to bump or write, but they are consumed
+/// like any other, or they'd sit there forever.
+fn consume_empty_changesets(
+    repo_root: &Path,
+    changesets: &[crate::changeset::types::Changeset],
+    release_plan: &ReleasePlan,
+    config: &Config,
+    opts: &ExecuteOptions,
+) -> anyhow::Result<()> {
+    let empty = changesets.iter().filter(|c| c.packages.is_empty()).count();
+    if empty == 0 || opts.snapshot.is_some() {
+        eprintln!("No pending changesets, nothing to release.");
+        return Ok(());
+    }
+    if opts.dry_run {
+        eprintln!("Would remove {empty} empty changeset(s); nothing to release.");
+        return Ok(());
+    }
+    if !opts.no_commit && !crate::git::is_working_tree_clean(repo_root)? {
+        anyhow::bail!(ChangesetterError::DirtyWorkingTree);
+    }
+    remove_changesets(&config.changeset_dir(repo_root), changesets)?;
+    if !opts.no_commit {
+        commit_version_changes(repo_root, release_plan, config, &[])?;
+    }
+    eprintln!("Removed {empty} empty changeset(s); nothing to release.");
+    Ok(())
 }
 
 /// Renders each release's changelog text from `[changelog] template` or
