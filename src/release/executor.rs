@@ -1,8 +1,12 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
+use anyhow::Context;
+
 use crate::changelog::generator;
+use crate::changelog::template::{self, Inputs, Tags};
 use crate::changeset::reader;
-use crate::config::Config;
+use crate::config::{ChangelogTemplate, Config};
 use crate::errors::ChangesetterError;
 use crate::package::adapter::Adapter;
 use crate::package::cargo::CargoAdapter;
@@ -99,6 +103,7 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
     }
 
     let date = today();
+    apply_changelog_template(repo_root, &config, &mut release_plan, &date, is_monorepo)?;
 
     if opts.dry_run {
         print_dry_run(&release_plan, &date);
@@ -163,6 +168,59 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         is_monorepo,
         config,
     })
+}
+
+/// Renders each release's changelog text from `[changelog] template` or
+/// `template_file`, when one is set, before anything is written: a broken
+/// template stops the run with every file as it was.
+fn apply_changelog_template(
+    repo_root: &Path,
+    config: &Config,
+    release_plan: &mut ReleasePlan,
+    date: &str,
+    is_monorepo: bool,
+) -> anyhow::Result<()> {
+    let Some(template) = config.changelog.template() else {
+        return Ok(());
+    };
+    let (name, source) = match template {
+        ChangelogTemplate::Inline(text) => ("changelog template".to_string(), text.to_string()),
+        ChangelogTemplate::File(file) => {
+            let source = std::fs::read_to_string(repo_root.join(file))
+                .with_context(|| format!("[changelog] template_file {file}"))?;
+            if source.trim().is_empty() {
+                anyhow::bail!("[changelog] template_file {file} is empty");
+            }
+            (file.to_string(), source)
+        }
+    };
+    let mut tags = BTreeMap::new();
+    for release in &release_plan.releases {
+        let tag = release_tag(repo_root, config, is_monorepo, release);
+        let previous = match &tag {
+            Some(_) => {
+                let previous = config.tag.format_tag(
+                    &release.name,
+                    &release.previous_version.to_string(),
+                    is_monorepo,
+                );
+                crate::git::tag_exists(repo_root, &previous)?.then_some(previous)
+            }
+            None => None,
+        };
+        tags.insert(release.name.clone(), Tags { tag, previous });
+    }
+    template::apply(
+        release_plan,
+        &Inputs {
+            config,
+            source: &source,
+            name: &name,
+            date,
+            nested: is_monorepo && !config.changelog.per_package,
+            tags: &tags,
+        },
+    )
 }
 
 /// The tag `release` creates for a planned release, or `None` when
@@ -271,14 +329,14 @@ fn check_planned_tags(
 }
 
 /// The pending changesets, with where each came from in git when the JSON
-/// output or `[changelog] links` will use it.
+/// output, `[changelog] links` or a changelog template will use it.
 fn read_changesets(
     repo_root: &Path,
     config: &Config,
     opts: &ExecuteOptions,
 ) -> anyhow::Result<Vec<crate::changeset::types::Changeset>> {
     let mut changesets = reader::read_changesets(&config.changeset_dir(repo_root))?;
-    if opts.origins || config.changelog.links {
+    if opts.origins || config.changelog.links || config.changelog.template().is_some() {
         crate::release::origin::annotate(
             repo_root,
             config.changeset_dir_relative(),
@@ -774,6 +832,131 @@ mod tests {
 
         // Changeset should NOT be consumed
         assert!(dir.path().join(".changeset/test.md").exists());
+    }
+
+    fn write_opts() -> ExecuteOptions {
+        ExecuteOptions {
+            dry_run: false,
+            no_commit: true,
+            snapshot: None,
+            origins: false,
+            check_tags: false,
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn config(dir: &Path, toml: &str) {
+        std::fs::write(dir.join("changesetter.toml"), toml).unwrap();
+    }
+
+    const TEMPLATE: &str = "\
+{% for e in entries %}
+- {{ e.summary | upper_first }} ({{ release.previous_tag or 'first' }} → {{ release.tag }})
+{% endfor %}";
+
+    #[test]
+    fn a_changelog_template_writes_the_version_section() {
+        let dir = setup_repo();
+        config(
+            dir.path(),
+            "[changelog]\ntemplate_file = \".changeset/changelog.md.j2\"\n",
+        );
+        add_changeset(dir.path(), "a", "---\ntestpkg: minor\n---\n\nadd a thing\n");
+        add_changeset(
+            dir.path(),
+            "b",
+            "---\ntestpkg: none\n---\n\n#### CI tweak\n",
+        );
+        std::fs::write(
+            dir.path().join(".changeset/changelog.md.j2"),
+            TEMPLATE.replace('\n', "\r\n"),
+        )
+        .unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "changesets"]);
+        git(
+            dir.path(),
+            &["-c", "tag.gpgsign=false", "tag", "-m", "v1.0.0", "v1.0.0"],
+        );
+
+        let result = execute_version(dir.path(), &write_opts()).unwrap();
+
+        let changelog = std::fs::read_to_string(dir.path().join("CHANGELOG.md")).unwrap();
+        let notes = crate::changelog::generator::version_notes(&changelog, "1.1.0").unwrap();
+        assert_eq!(
+            notes,
+            "- Add a thing (v1.0.0 → v1.1.0)\n\n### Internal\n\n#### CI tweak"
+        );
+        assert_eq!(result.plan.releases[0].changelog, notes);
+    }
+
+    #[test]
+    fn previous_tag_is_none_before_the_first_tag() {
+        let dir = setup_repo();
+        config(
+            dir.path(),
+            &format!("[changelog]\ntemplate = '''{TEMPLATE}'''\n"),
+        );
+        add_changeset(dir.path(), "a", "---\ntestpkg: patch\n---\n\nfix it\n");
+        let result = execute_version(dir.path(), &write_opts()).unwrap();
+        assert_eq!(
+            result.plan.releases[0].changelog,
+            "- Fix it (first → v1.0.1)"
+        );
+    }
+
+    #[test]
+    fn a_broken_changelog_template_changes_nothing() {
+        for (template, message) in [
+            ("{% for %}", "changelog template:1"),
+            ("{{ entries[0].sumary }}", "undefined"),
+            ("## 2.0.0", "would end the version's section"),
+        ] {
+            for dry_run in [false, true] {
+                let dir = setup_repo();
+                config(
+                    dir.path(),
+                    &format!("[changelog]\ntemplate = '''{template}'''\n"),
+                );
+                add_changeset(dir.path(), "a", "---\ntestpkg: patch\n---\n\nfix it\n");
+                let opts = ExecuteOptions {
+                    dry_run,
+                    ..write_opts()
+                };
+                let err = execute_version(dir.path(), &opts).err().unwrap();
+                assert!(format!("{err:#}").contains(message), "{template}: {err:#}");
+                assert_eq!(
+                    CargoAdapter.read_version(dir.path()).unwrap(),
+                    Version::new(1, 0, 0)
+                );
+                assert!(!dir.path().join("CHANGELOG.md").exists());
+                assert!(dir.path().join(".changeset/a.md").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_template_file_is_named() {
+        let dir = setup_repo();
+        config(dir.path(), "[changelog]\ntemplate_file = \"nope.j2\"\n");
+        add_changeset(dir.path(), "a", "---\ntestpkg: patch\n---\n\nfix it\n");
+        let err = execute_version(dir.path(), &write_opts()).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("template_file nope.j2"),
+            "{err:#}"
+        );
     }
 
     #[test]

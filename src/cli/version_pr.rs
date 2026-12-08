@@ -1187,6 +1187,50 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_changelog_template_fails_before_anything_is_pushed() {
+        let r = repo(true);
+        commit_config(&r, "[changelog]\ntemplate = \"{% for %}\"\n", &[]);
+        let forge = FakeForge::default();
+        let err = run_with(&r.work, &args(), &forge).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changelog template:1"),
+            "{err:#}"
+        );
+        assert!(!remote_refs(&r).contains(VERSION_BRANCH));
+        assert!(
+            !forge
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| c == "open" || c.starts_with("create")),
+            "{:?}",
+            forge.calls.borrow()
+        );
+    }
+
+    #[test]
+    fn print_context_shows_the_templated_changelog() {
+        let r = repo(true);
+        commit_config(
+            &r,
+            "[changelog]\ntemplate_file = \"changelog.md.j2\"\n",
+            &[(
+                "changelog.md.j2",
+                "{{ release.name }} {{ release.tag or 'untagged' }}: {{ entries | map(attribute='pr') | select | join(',') }}",
+            )],
+        );
+        let ctx = context_json(&r.work, Provider::Azure).unwrap();
+        let ui = ctx["releases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "@d/ui")
+            .unwrap();
+        assert_eq!(ui["changelog"], "@d/ui untagged: 7");
+        assert!(!remote_refs(&r).contains(VERSION_BRANCH));
+    }
+
+    #[test]
     fn a_changeset_only_in_the_working_tree_opens_no_version_pr() {
         let r = repo(false);
         std::fs::write(
