@@ -11,16 +11,12 @@ Nothing is released; merging only removes changesets that bump nothing.
 | {{ r.display_name }} | {{ r.previous_version }} → {{ r.version }} | {% if r.carried_along %}dependencies only{% else %}{{ r.prs|map("pr_ref")|join(" ") }}{% endif %} |
 {% endfor %}
 {% endif %}
-{% if details %}
-
-## Details
 {% for d in details %}
 
-### {{ d.labels|join(", ") }}
+## {{ d.labels|join(", ") }}
 
 {{ d.body }}
 {% endfor %}
-{% endif %}
 {% if omitted %}
 
 _Details cut to fit the description limit: {{ omitted|join(", ") }}. The changelog files in this PR have every entry._

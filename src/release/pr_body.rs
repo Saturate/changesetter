@@ -612,7 +612,7 @@ mod tests {
             body.contains("| @d/app-0 | 1.4.0 → 1.5.0 | #4000 #4010 |"),
             "{body}"
         );
-        assert!(body.contains("### @d/lib-6 1.4.0 → 1.5.0"), "{body}");
+        assert!(body.contains("\n## @d/lib-6 1.4.0 → 1.5.0\n"), "{body}");
         assert!(!body.contains("_Details cut"), "{body}");
     }
 

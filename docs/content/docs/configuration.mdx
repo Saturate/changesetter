@@ -465,7 +465,7 @@ concise = ["tools/*"]
 
 | Field | Default | Description |
 |---|---|---|
-| `preset` | `"sections"` | `sections`: a section per package with its changelog entries, packages bumped only by a dependency cascade on one line each. `table`: a table of every package with its version and pull requests, then the changelog entries under `## Details` |
+| `preset` | `"sections"` | `sections`: a section per package with its changelog entries, packages bumped only by a dependency cascade on one line each. `table`: a table of every package with its version and pull requests, then each package's changelog entries under its own `##` heading |
 | `template` | | A template written inline |
 | `template_file` | | Path to a template file, relative to the repo root. It's read from the commit being released, like the changesets |
 | `priority` | `[]` | Globs over a package's name or path, in the order its details are kept when the description is too long |
@@ -502,7 +502,7 @@ A template should get shorter as details are dropped, as the presets do, since t
 
 Run [`changesetter version-pr --provider azure --print-context`](/cli#changesetter-version-pr) to see the variables for your repo's pending changesets. It needs no token and pushes nothing. Like `version-pr`, it reads the config, template and changesets from the committed HEAD, not your working tree, and runs `post_bump` hooks in a temporary worktree, so commit a template change before checking it.
 
-A template with a short intro and a table:
+A template with a short intro and a table. Changelog text uses `###` for its groups, so a package's own heading above it is `##`:
 
 ```jinja
 Merging this releases {{ releases|length }} packages.
@@ -514,7 +514,7 @@ Merging this releases {{ releases|length }} packages.
 {% endfor %}
 {% for d in details %}
 
-### {{ d.labels|join(", ") }}
+## {{ d.labels|join(", ") }}
 
 {{ d.body }}
 {% endfor %}
