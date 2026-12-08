@@ -79,6 +79,10 @@ fn env(name: &str) -> anyhow::Result<String> {
     }
 }
 
+fn optional_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 fn agent() -> ureq::Agent {
     // The OS trust store, so agents behind a TLS-inspecting proxy with a
     // company CA work like every other tool on them.
@@ -218,7 +222,7 @@ impl Azure {
             &env("SYSTEM_COLLECTIONURI")?,
             &env("SYSTEM_TEAMPROJECT")?,
             &env("BUILD_REPOSITORY_ID")?,
-            std::env::var("BUILD_REPOSITORY_NAME").ok().as_deref(),
+            optional_env("BUILD_REPOSITORY_NAME").as_deref(),
             &token,
             target_branch,
         )
@@ -414,7 +418,7 @@ impl Forge for Azure {
     }
 
     fn ci_commit(&self) -> Option<String> {
-        std::env::var("BUILD_SOURCEVERSION").ok()
+        optional_env("BUILD_SOURCEVERSION")
     }
 }
 
@@ -699,7 +703,7 @@ impl Forge for GitHub {
     }
 
     fn ci_commit(&self) -> Option<String> {
-        std::env::var("GITHUB_SHA").ok()
+        optional_env("GITHUB_SHA")
     }
 }
 
@@ -837,7 +841,7 @@ mod tests {
     #[test]
     fn azure_asks_for_many_commits_in_batches() {
         let (url, seen) = serve(|_| (200, r#"{"results":[{}]}"#.into()));
-        let commits: Vec<String> = (0..QUERY_BATCH + 1).map(|i| format!("{i:040x}")).collect();
+        let commits: Vec<String> = (0..=QUERY_BATCH).map(|i| format!("{i:040x}")).collect();
         azure(&url).prs_merged_as(&commits).unwrap();
         let sizes: Vec<usize> = seen
             .lock()
