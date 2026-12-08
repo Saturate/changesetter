@@ -6,15 +6,14 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use anyhow::anyhow;
-use minijinja::syntax::SyntaxConfig;
+use minijinja::Value;
 use minijinja::value::Serde;
-use minijinja::{AutoEscape, Environment, UndefinedBehavior, Value};
 use serde::Serialize;
 
-use crate::changelog::links::{Forge, pr_ref};
+use crate::changelog::links::Forge;
 use crate::config::glob_match;
 use crate::release::plan::{PlannedRelease, ReleasePlan};
+use crate::template;
 
 /// Azure DevOps rejects a pull request description over 4000 characters.
 pub const AZURE_LIMIT: usize = 4000;
@@ -144,14 +143,6 @@ fn label(release: &PlannedRelease) -> String {
         format!("{} ", release.name)
     };
     format!("{name}{} → {}", release.previous_version, release.version)
-}
-
-fn forge_name(forge: Forge) -> &'static str {
-    match forge {
-        Forge::GitHub => "github",
-        Forge::GitLab => "gitlab",
-        Forge::AzureDevOps => "azure_devops",
-    }
 }
 
 fn details_text(release: &PlannedRelease) -> String {
@@ -292,7 +283,7 @@ pub fn context(plan: &ReleasePlan, body: &Body, cut: &BTreeSet<usize>) -> Contex
         })
         .collect();
     Context {
-        forge: forge_name(body.forge),
+        forge: body.forge.name(),
         limit: body.limit,
         releases,
         details,
@@ -301,39 +292,21 @@ pub fn context(plan: &ReleasePlan, body: &Body, cut: &BTreeSet<usize>) -> Contex
     }
 }
 
-fn environment(forge: Forge) -> Environment<'static> {
-    let mut env = Environment::new();
-    env.set_undefined_behavior(UndefinedBehavior::Strict);
-    env.set_auto_escape_callback(|_| AutoEscape::None);
-    env.set_syntax(
-        SyntaxConfig::builder()
-            .trim_blocks(true)
-            .lstrip_blocks(true)
-            .build()
-            .expect("default delimiters are valid"),
-    );
-    env.add_function("pr_ref", move |n: u64| pr_ref(forge, n));
-    env.add_filter("pr_ref", move |n: u64| pr_ref(forge, n));
-    env
-}
-
 /// Renders the description within `body.limit` UTF-16 code units. When it
 /// doesn't fit, details sections are cut from the end, a section shared by
 /// several packages as one, and rendered again; the template names what was
-/// cut through `omitted`. Text still over the limit is truncated. A
-/// template saved with CRLF line ends, as a Windows checkout gives, renders
-/// with LF like the rest of the body.
+/// cut through `omitted`. Text still over the limit is truncated.
 pub fn render(plan: &ReleasePlan, body: &Body) -> anyhow::Result<String> {
-    let env = environment(body.forge);
-    let source = body.template.replace("\r\n", "\n");
-    let template = env
+    let env = template::environment(Some(body.forge));
+    let source = template::normalize(body.template);
+    let compiled = env
         .template_from_named_str(body.name, &source)
-        .map_err(|e| anyhow!("{e:#}"))?;
+        .map_err(|e| template::error(&e))?;
     let render_with = |cut: &BTreeSet<usize>| -> anyhow::Result<String> {
         let ctx = context(plan, body, cut);
-        Ok(template
+        Ok(compiled
             .render(Value::from(Serde(&ctx)))
-            .map_err(|e| anyhow!("{e:#}"))?
+            .map_err(|e| template::error(&e))?
             .trim_end()
             .to_string())
     };
@@ -639,7 +612,7 @@ mod tests {
             body.contains("| @d/app-0 | 1.4.0 → 1.5.0 | #4000 #4010 |"),
             "{body}"
         );
-        assert!(body.contains("### @d/lib-6 1.4.0 → 1.5.0"), "{body}");
+        assert!(body.contains("\n## @d/lib-6 1.4.0 → 1.5.0\n"), "{body}");
         assert!(!body.contains("_Details cut"), "{body}");
     }
 

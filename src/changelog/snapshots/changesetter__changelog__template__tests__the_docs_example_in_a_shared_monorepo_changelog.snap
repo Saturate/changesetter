@@ -1,0 +1,14 @@
+---
+source: src/changelog/template.rs
+expression: out
+---
+#### Features
+
+- #4 Add a button (Ada)
+- #9 Add a menu (Ada)
+
+#### Fixes
+
+- Fix the focus ring (Ada)
+
+[Full diff](https://github.com/o/r/compare/@d/ui@v1.0.0...@d/ui@v1.1.0)
