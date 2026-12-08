@@ -667,7 +667,7 @@ mod tests {
     /// The example in the configuration docs, so the docs show what it
     /// really writes.
     fn docs_example() -> String {
-        let docs = include_str!("../../docs/content/docs/configuration.mdx");
+        let docs = include_str!("../../docs/content/docs/configuration.mdx").replace("\r\n", "\n");
         let section = &docs[docs.find("### Changelog template").unwrap()..];
         let start = section.find("```jinja\n").unwrap() + "```jinja\n".len();
         section[start..start + section[start..].find("```").unwrap()].to_string()
