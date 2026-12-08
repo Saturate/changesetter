@@ -131,6 +131,16 @@ fn new_entry(
 }
 
 impl ReleaseEntry {
+    /// The body with its headings demoted, as the flat changelog has it.
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
+    /// The body as the changeset has it.
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(changeset: &str) -> Self {
         Self {
@@ -152,7 +162,7 @@ impl ReleaseEntry {
     /// The entry as the changelog has it: its body (with issue links when
     /// `links` is on), or in a grouped changelog a list item, which also
     /// gets its pull request and commit.
-    fn text(&self, config: &Config, linker: Option<&Linker>) -> String {
+    pub(crate) fn text(&self, config: &Config, linker: Option<&Linker>) -> String {
         if !config.changelog.is_grouped() {
             return linker.map_or_else(|| self.body.clone(), |l| l.linkify(&self.body));
         }

@@ -145,14 +145,6 @@ fn label(release: &PlannedRelease) -> String {
     format!("{name}{} → {}", release.previous_version, release.version)
 }
 
-fn forge_name(forge: Forge) -> &'static str {
-    match forge {
-        Forge::GitHub => "github",
-        Forge::GitLab => "gitlab",
-        Forge::AzureDevOps => "azure_devops",
-    }
-}
-
 fn details_text(release: &PlannedRelease) -> String {
     let changelog = release.changelog.trim();
     if changelog.is_empty() {
@@ -291,7 +283,7 @@ pub fn context(plan: &ReleasePlan, body: &Body, cut: &BTreeSet<usize>) -> Contex
         })
         .collect();
     Context {
-        forge: forge_name(body.forge),
+        forge: body.forge.name(),
         limit: body.limit,
         releases,
         details,

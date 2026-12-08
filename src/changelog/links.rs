@@ -18,6 +18,17 @@ pub enum Forge {
     AzureDevOps,
 }
 
+impl Forge {
+    /// The name templates see in `forge`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::GitHub => "github",
+            Self::GitLab => "gitlab",
+            Self::AzureDevOps => "azure_devops",
+        }
+    }
+}
+
 /// A pull request as the forge refers to it in text it auto-links: `#7` on
 /// GitHub, `!7` on GitLab and Azure DevOps, where `#7` is an issue or work
 /// item.
@@ -149,6 +160,11 @@ impl Linker {
         }
         rules.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
         Some(Self { repo, rules })
+    }
+
+    /// The repository links point to, when one is known.
+    pub fn repo(&self) -> Option<&Repo> {
+        self.repo.as_ref()
     }
 
     /// " ([#24](…/pull/24), [a1b2c3d](…/commit/…))" for an entry's origin,
