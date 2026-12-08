@@ -31,6 +31,7 @@ pub fn run_in(repo_root: &Path, args: &ReleaseArgs) -> anyhow::Result<()> {
         snapshot: None,
         origins: args.output.as_deref() == Some("json"),
         check_tags: true,
+        pr_lookup: None,
     };
 
     let result = executor::execute_version(repo_root, &opts)?;

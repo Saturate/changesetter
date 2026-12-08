@@ -512,6 +512,7 @@ mod tests {
                 snapshot: None,
                 origins: false,
                 check_tags: false,
+                pr_lookup: None,
             },
         )
         .unwrap();
