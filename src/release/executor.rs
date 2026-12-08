@@ -103,7 +103,9 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
     }
 
     let date = today();
-    apply_changelog_template(repo_root, &config, &mut release_plan, &date, is_monorepo)?;
+    if opts.snapshot.is_none() {
+        apply_changelog_template(repo_root, &config, &mut release_plan, &date, is_monorepo)?;
+    }
 
     if opts.dry_run {
         print_dry_run(&release_plan, &date);
@@ -183,6 +185,9 @@ fn apply_changelog_template(
     let Some(template) = config.changelog.template() else {
         return Ok(());
     };
+    if release_plan.releases.is_empty() {
+        return Ok(());
+    }
     let (name, source) = match template {
         ChangelogTemplate::Inline(text) => ("changelog template".to_string(), text.to_string()),
         ChangelogTemplate::File(file) => {
@@ -204,7 +209,8 @@ fn apply_changelog_template(
                     &release.previous_version.to_string(),
                     is_monorepo,
                 );
-                crate::git::tag_exists(repo_root, &previous)?.then_some(previous)
+                let distinct = tag.as_deref() != Some(previous.as_str());
+                (distinct && crate::git::tag_exists(repo_root, &previous)?).then_some(previous)
             }
             None => None,
         };
@@ -214,6 +220,7 @@ fn apply_changelog_template(
         release_plan,
         &Inputs {
             config,
+            repo_root,
             source: &source,
             name: &name,
             date,
@@ -945,6 +952,39 @@ mod tests {
                 assert!(dir.path().join(".changeset/a.md").exists());
             }
         }
+    }
+
+    #[test]
+    fn a_snapshot_never_reads_the_changelog_template() {
+        let dir = setup_repo();
+        config(dir.path(), "[changelog]\ntemplate_file = \"nope.j2\"\n");
+        add_changeset(dir.path(), "a", "---\ntestpkg: patch\n---\n\nfix it\n");
+        let opts = ExecuteOptions {
+            snapshot: Some("canary".to_string()),
+            ..write_opts()
+        };
+        execute_version(dir.path(), &opts).unwrap();
+    }
+
+    #[test]
+    fn previous_tag_is_none_when_the_tag_has_no_version() {
+        let dir = setup_repo();
+        config(
+            dir.path(),
+            &format!("[tag]\nformat = \"latest\"\n[changelog]\ntemplate = '''{TEMPLATE}'''\n"),
+        );
+        add_changeset(dir.path(), "a", "---\ntestpkg: patch\n---\n\nfix it\n");
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "changesets"]);
+        git(
+            dir.path(),
+            &["-c", "tag.gpgsign=false", "tag", "-m", "latest", "latest"],
+        );
+        let result = execute_version(dir.path(), &write_opts()).unwrap();
+        assert_eq!(
+            result.plan.releases[0].changelog,
+            "- Fix it (first → latest)"
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! changelog back by them.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use minijinja::Value;
 use minijinja::value::Serde;
@@ -12,14 +13,15 @@ use serde::Serialize;
 use crate::changelog::generator::is_section_end;
 use crate::changelog::groups::{self, FALLBACK_TITLE};
 use crate::changelog::links::Linker;
-use crate::changelog::markdown::fenced_lines;
 use crate::config::Config;
-use crate::release::plan::{PlannedRelease, ReleaseEntry, ReleasePlan};
+use crate::release::plan::{PlannedRelease, ReleaseEntry, ReleasePlan, demote_entry_headings};
 use crate::template;
 
 /// What a template needs besides the plan.
 pub struct Inputs<'a> {
     pub config: &'a Config,
+    /// For package paths relative to the repo root.
+    pub repo_root: &'a Path,
     /// The template text.
     pub source: &'a str,
     /// The name errors give: the template file's path, or "changelog template".
@@ -112,8 +114,15 @@ pub fn apply(plan: &mut ReleasePlan, inputs: &Inputs) -> anyhow::Result<()> {
         let text = compiled
             .render(Value::from(Serde(&ctx)))
             .map_err(|e| template::error(&e))?;
-        let text = text.trim_matches(['\n', '\r', ' ', '\t']).to_string();
-        check_read_back(&text, inputs.name, release)?;
+        let text = trim(&text);
+        check_read_back(&text, inputs, release)?;
+        if text.is_empty() && !ctx.entries.is_empty() {
+            eprintln!(
+                "warning: {}: the text for {} is empty, so its version heading has no notes",
+                inputs.name,
+                label(release)
+            );
+        }
         rendered.push(text);
     }
     for (release, text) in plan.releases.iter_mut().zip(rendered) {
@@ -130,11 +139,26 @@ fn context<'a>(
 ) -> Context<'a> {
     let config = inputs.config;
     let entry = |e: &'a ReleaseEntry| entry_context(e, config, linker);
+    // Under a `from` heading in a shared changelog, the default layout moves
+    // entry headings a level down so they stay below it.
+    let demote = inputs.nested && !config.changelog.is_grouped();
     let groups = shown_groups(&release.entries, config)
         .into_iter()
-        .map(|(title, list)| GroupContext {
-            title,
-            entries: list.into_iter().map(entry).collect(),
+        .map(|(title, list)| {
+            let below_heading = demote && title.is_some();
+            GroupContext {
+                entries: list
+                    .into_iter()
+                    .map(|e| {
+                        let mut ctx = entry(e);
+                        if below_heading {
+                            ctx.text = demote_entry_headings(&ctx.text);
+                        }
+                        ctx
+                    })
+                    .collect(),
+                title,
+            }
         })
         .collect();
     let entries = release
@@ -149,7 +173,7 @@ fn context<'a>(
         heading_level: if inputs.nested { 4 } else { 3 },
         release: ReleaseContext {
             name: &release.name,
-            path: release.path.to_string_lossy().replace('\\', "/"),
+            path: crate::cli::status::repo_relative(inputs.repo_root, &release.path),
             previous_version: release.previous_version.to_string(),
             version: release.version.to_string(),
             bump: release.bump.to_string(),
@@ -252,24 +276,53 @@ fn shown_groups<'a>(
         .collect()
 }
 
+/// Blank lines at the start and whitespace at the end go; the first line's
+/// indent stays, since an indented code block starts with it.
+fn trim(text: &str) -> String {
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        if !line.trim().is_empty() {
+            break;
+        }
+        start += line.len();
+    }
+    text[start..].trim_end().to_string()
+}
+
+fn label(release: &PlannedRelease) -> String {
+    if release.name.is_empty() {
+        release.version.to_string()
+    } else {
+        format!("{} {}", release.name, release.version)
+    }
+}
+
 /// Release notes and the next run find a version's notes by its heading
 /// and stop at the next version heading, Unreleased heading or version link
-/// reference, so the output can't have one outside code.
-fn check_read_back(text: &str, name: &str, release: &PlannedRelease) -> anyhow::Result<()> {
-    for ((n, line), fenced) in text.lines().enumerate().zip(fenced_lines(text)) {
+/// reference; tag notes in a shared changelog also stop at the next
+/// `### ` package heading. None of them know about code blocks, so a line
+/// like that anywhere in the text would cut the notes short.
+fn check_read_back(text: &str, inputs: &Inputs, release: &PlannedRelease) -> anyhow::Result<()> {
+    for (n, line) in text.lines().enumerate() {
         let line = line.trim_end_matches([' ', '\t', '\r']);
-        if !fenced && is_section_end(line) {
+        let package_heading = inputs.nested && line.starts_with("### ");
+        if is_section_end(line) || package_heading {
             anyhow::bail!(
-                "{name}: line {} of the text for {} {} is {line:?}, which would end the \
-                 version's section when the release notes are read back; change it or put \
-                 it in a code block",
+                "{}: line {} of the text for {} is {line:?}, which would end {} when the \
+                 release notes are read back, even inside a code block; change or indent it{}",
+                inputs.name,
                 n + 1,
-                if release.name.is_empty() {
-                    "version"
+                label(release),
+                if package_heading {
+                    "the package's notes"
                 } else {
-                    &release.name
+                    "the version's section"
                 },
-                release.version,
+                if package_heading {
+                    " (use heading_level for headings inside a release)"
+                } else {
+                    ""
+                },
             );
         }
     }
@@ -334,7 +387,7 @@ mod tests {
                     Some(9),
                 ),
             ],
-            &[pkg("@d/ui", "packages/ui")],
+            &[pkg("@d/ui", "/repo/packages/ui")],
             config,
             None,
         )
@@ -354,6 +407,7 @@ mod tests {
             &mut plan,
             &Inputs {
                 config,
+                repo_root: Path::new("/repo"),
                 source,
                 name: "changelog template",
                 date: "2026-12-08",
@@ -403,7 +457,7 @@ mod tests {
         config.changelog.repo_url = Some("https://dev.azure.com/o/p/_git/r".to_string());
         let out = render(
             &config,
-            "{{ forge }} {{ release.tag }} {{ release.previous_tag }} {{ date }} {{ heading_level }}\n\
+            "{{ forge }} {{ release.path }} {{ release.tag }} {{ release.previous_tag }} {{ date }} {{ heading_level }}\n\
              {% for e in entries %}{{ e.summary | upper_first }} {{ e.pr | pr_ref if e.pr else '-' }} {{ e.author }}\n{% endfor %}\
              {{ repo_url }}/compare/{{ release.previous_tag }}...{{ release.tag }}",
             true,
@@ -411,7 +465,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            "azure_devops @d/ui@v1.1.0 @d/ui@v1.0.0 2026-12-08 4\n\
+            "azure_devops packages/ui @d/ui@v1.1.0 @d/ui@v1.0.0 2026-12-08 4\n\
              Add a button !4 Ada\n\
              Fix the focus ring - Ada\n\
              Add a menu !9 Ada\n\
@@ -458,23 +512,44 @@ mod tests {
     }
 
     #[test]
-    fn the_output_is_trimmed() {
+    fn blank_lines_around_the_output_go_and_the_first_indent_stays() {
         assert_eq!(
-            render(&Config::default(), "\n\n  x  \n\n", false).unwrap(),
-            "x"
+            render(&Config::default(), "\n \n    code  \n\n", false).unwrap(),
+            "    code"
         );
     }
 
     #[test]
-    fn a_line_that_ends_the_section_is_refused_outside_code() {
-        for line in ["## 1.2.0", "## Unreleased", "[1.0.0]: https://x"] {
-            let err = render(&Config::default(), &format!("ok\n{line}\n"), false)
+    fn a_line_that_ends_the_section_is_refused_even_in_code() {
+        for text in [
+            "ok\n## 1.2.0",
+            "ok\n## Unreleased",
+            "ok\n[1.0.0]: https://x",
+            "```\n## 1.2.0\n```",
+        ] {
+            let err = render(&Config::default(), text, false)
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("line 2 of the text for @d/ui 1.1.0"), "{err}");
+            assert!(err.contains("of the text for @d/ui 1.1.0"), "{err}");
+            assert!(err.contains("the version's section"), "{err}");
         }
-        let fenced = render(&Config::default(), "```\n## 1.2.0\n```", false).unwrap();
-        assert_eq!(fenced, "```\n## 1.2.0\n```");
+        assert_eq!(
+            render(&Config::default(), "ok\n    ## 1.2.0", false).unwrap(),
+            "ok\n    ## 1.2.0"
+        );
+    }
+
+    #[test]
+    fn a_package_heading_is_refused_only_in_a_shared_changelog() {
+        let err = render(&Config::default(), "### Features\n\n- x", true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("the package's notes"), "{err}");
+        assert!(err.contains("heading_level"), "{err}");
+        assert_eq!(
+            render(&Config::default(), "### Features\n\n- x", false).unwrap(),
+            "### Features\n\n- x"
+        );
     }
 
     #[test]
@@ -489,6 +564,43 @@ mod tests {
     }
 
     #[test]
+    fn entry_headings_under_a_from_group_move_down_in_a_shared_changelog() {
+        let mut config = Config::default();
+        config.changelog.groups = vec![ChangelogGroup {
+            title: "From tokens".to_string(),
+            types: Vec::new(),
+            pattern: None,
+            skip: false,
+            from: Some("@d/tokens".to_string()),
+        }];
+        let mut plan = sample(&config);
+        let mut copied = ReleaseEntry::for_test("copied").with_body("#### New colours");
+        copied.inherited_from = Some("@d/tokens".to_string());
+        copied.group = Some("From tokens".to_string());
+        plan.releases[0].entries.push(copied);
+        let expected = crate::release::plan::release_changelog_for_test(
+            &plan.releases[0].entries,
+            &config,
+            true,
+        );
+        apply(
+            &mut plan,
+            &Inputs {
+                config: &config,
+                repo_root: Path::new("/repo"),
+                source: DEFAULT_UNGROUPED,
+                name: "changelog template",
+                date: "d",
+                nested: true,
+                tags: &BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.releases[0].changelog, expected);
+        assert!(expected.contains("##### New colours"), "{expected}");
+    }
+
+    #[test]
     fn copied_entries_name_their_package() {
         let config = Config::default();
         let mut plan = sample(&config);
@@ -499,6 +611,7 @@ mod tests {
             &mut plan,
             &Inputs {
                 config: &config,
+                repo_root: Path::new("/repo"),
                 source: "{{ entries | map(attribute='inherited_from') | select | join(',') }}",
                 name: "changelog template",
                 date: "d",
@@ -533,10 +646,10 @@ mod tests {
     fn the_tera_forms_the_docs_name_work() {
         let out = template::environment(None)
             .render_str(
-                "{{ 'a\nb' | split('\n') | first }} {{ items | selectattr('breaking') | length }}",
+                "{{ 'a\nb' | split('\n') | first }} {{ items | selectattr('kind', 'eq', 'breaking') | list | length }}",
                 minijinja::context! { items => vec![
-                    minijinja::context! { breaking => true },
-                    minijinja::context! { breaking => false },
+                    minijinja::context! { kind => "breaking" },
+                    minijinja::context! { kind => "fix" },
                 ] },
             )
             .unwrap();

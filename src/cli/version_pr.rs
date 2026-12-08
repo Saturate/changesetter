@@ -417,15 +417,16 @@ fn context_json(repo_root: &Path, provider: Provider) -> anyhow::Result<serde_js
     Ok(serde_json::to_value(ctx)?)
 }
 
-/// A warning when the template lists pull requests, which are read from
-/// the history, and the checkout is shallow, so it has none to read.
+/// A warning when the description or changelog lists pull requests,
+/// commits or tags, which are read from the history, and the checkout is
+/// shallow, so it has none to read.
 fn shallow_warning(repo_root: &Path, needs_origins: bool) -> anyhow::Result<Option<&'static str>> {
     if !needs_origins {
         return Ok(None);
     }
     let shallow = git(repo_root, &["rev-parse", "--is-shallow-repository"])?;
     Ok((shallow.trim() == "true").then_some(
-        "warning: shallow clone: the version PR template's pull request numbers come from the history; check out with full history (fetch-depth: 0) to list them",
+        "warning: shallow clone: pull requests, commits and tags in the version PR description and changelog come from the history; check out with full history (fetch-depth: 0) to list them",
     ))
 }
 
@@ -447,12 +448,14 @@ enum BumpFor {
 
 impl Bumped {
     fn in_checkout(wt: &Path, purpose: BumpFor) -> anyhow::Result<Self> {
-        let config = Config::load(wt)?.version_pr;
+        let full = Config::load(wt)?;
+        let history = full.changelog.links || full.changelog.template().is_some();
+        let config = full.version_pr;
         let template = match purpose {
             BumpFor::VersionPr => Some(BodyTemplate::load(wt, &config.template)?),
             BumpFor::PrintContext => None,
         };
-        let origins = template.as_ref().is_none_or(|t| t.needs_origins);
+        let origins = history || template.as_ref().is_none_or(|t| t.needs_origins);
         if let Some(warning) = shallow_warning(wt, origins)? {
             eprintln!("{warning}");
         }

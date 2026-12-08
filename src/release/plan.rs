@@ -142,6 +142,13 @@ impl ReleaseEntry {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_body(mut self, body: &str) -> Self {
+        self.raw = body.to_string();
+        self.body = crate::changelog::markdown::demote_headings(body);
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_test(changeset: &str) -> Self {
         Self {
             changeset: changeset.to_string(),
@@ -268,8 +275,17 @@ fn release_changelog(entries: &[ReleaseEntry], config: &Config, nested: bool) ->
     groups::render_sections(&groups, &items, level)
 }
 
+#[cfg(test)]
+pub(crate) fn release_changelog_for_test(
+    entries: &[ReleaseEntry],
+    config: &Config,
+    nested: bool,
+) -> String {
+    release_changelog(entries, config, nested)
+}
+
 /// `#### ` entry headings as `##### `, outside fenced code.
-fn demote_entry_headings(text: &str) -> String {
+pub(crate) fn demote_entry_headings(text: &str) -> String {
     let fenced = crate::changelog::markdown::fenced_lines(text);
     text.lines()
         .enumerate()
