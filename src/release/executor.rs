@@ -113,30 +113,66 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         });
     }
 
+    let inputs = WriteInputs {
+        packages: &packages,
+        changesets: &changesets,
+        pre_state: pre_state.as_ref(),
+        date: &date,
+        is_monorepo,
+    };
+    write_release(repo_root, &mut release_plan, &config, &inputs, opts)?;
+
+    Ok(ExecuteResult {
+        plan: release_plan,
+        date,
+        is_monorepo,
+        config,
+    })
+}
+
+/// What writing a release needs besides the plan and config.
+struct WriteInputs<'a> {
+    packages: &'a [crate::package::types::Package],
+    changesets: &'a [crate::changeset::types::Changeset],
+    pre_state: Option<&'a crate::release::pre::PreState>,
+    date: &'a str,
+    is_monorepo: bool,
+}
+
+/// Bumps the manifests, runs the hooks, writes the changelogs, consumes
+/// the changesets and commits, in that order.
+fn write_release(
+    repo_root: &Path,
+    release_plan: &mut ReleasePlan,
+    config: &Config,
+    inputs: &WriteInputs,
+    opts: &ExecuteOptions,
+) -> anyhow::Result<()> {
     for release in &release_plan.releases {
-        apply_version_bump(repo_root, &release.name, &release.version, &packages)?;
+        apply_version_bump(repo_root, &release.name, &release.version, inputs.packages)?;
     }
-    run_post_bump_hooks(repo_root, &config)?;
+    run_post_bump_hooks(repo_root, config)?;
 
     let writes = write_changelogs(
         repo_root,
-        &release_plan,
-        &packages,
-        &config,
-        &date,
-        is_monorepo,
+        release_plan,
+        inputs.packages,
+        config,
+        inputs.date,
+        inputs.is_monorepo,
     )?;
     // Tag messages and the JSON output read `changelog`, so it has to carry
     // what landed in the version section, absorbed Unreleased notes included.
-    writes.apply_to(&mut release_plan);
+    writes.apply_to(release_plan);
 
-    remove_changesets(&changeset_dir, &changesets)?;
-    if let Some(state) = &pre_state {
-        update_pre_state(&changeset_dir, state, &release_plan)?;
+    let changeset_dir = config.changeset_dir(repo_root);
+    remove_changesets(&changeset_dir, inputs.changesets)?;
+    if let Some(state) = inputs.pre_state {
+        update_pre_state(&changeset_dir, state, release_plan)?;
     }
 
     if !opts.no_commit {
-        commit_version_changes(repo_root, &release_plan, &config, &writes.paths)?;
+        commit_version_changes(repo_root, release_plan, config, &writes.paths)?;
     }
 
     for release in &release_plan.releases {
@@ -145,13 +181,7 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
             release.name, release.previous_version, release.version
         );
     }
-
-    Ok(ExecuteResult {
-        plan: release_plan,
-        date,
-        is_monorepo,
-        config,
-    })
+    Ok(())
 }
 
 /// Only empty changesets: nothing to bump or write, but they are consumed
