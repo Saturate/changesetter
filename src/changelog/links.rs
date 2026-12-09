@@ -358,7 +358,7 @@ pub const WORK_ITEM_PREFIX: &str = "AB#";
 pub fn mentions(text: &str, prefixes: &[&str]) -> BTreeSet<u64> {
     let mut rules: Vec<(String, String)> = prefixes
         .iter()
-        .map(|p| (p.to_string(), String::new()))
+        .map(|p| (p.to_string(), String::default()))
         .collect();
     rules.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
     let scanner = Linker { repo: None, rules };
@@ -601,7 +601,7 @@ mod tests {
             commit: "a1b2c3d4e5f6".into(),
             author: "Ada".into(),
             pr: Some(24),
-            work_items: Default::default(),
+            work_items: std::collections::BTreeSet::default(),
         };
         assert_eq!(
             linker(Some("https://github.com/o/r"), &[]).origin_suffix(Some(&origin), ""),
@@ -625,7 +625,7 @@ mod tests {
             commit: "a1b2c3d".into(),
             author: "Ada".into(),
             pr: Some(42),
-            work_items: Default::default(),
+            work_items: std::collections::BTreeSet::default(),
         };
         assert_eq!(
             linker(Some("https://dev.azure.com/o/p/_git/r"), &[]).origin_suffix(Some(&origin), ""),

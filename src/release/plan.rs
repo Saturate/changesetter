@@ -182,11 +182,11 @@ impl ReleaseEntry {
             bump: BumpLevel::Patch,
             kind: "fix".to_string(),
             scope: None,
-            summary: String::new(),
+            summary: String::default(),
             group: None,
             skip: false,
-            body: String::new(),
-            raw: String::new(),
+            body: String::default(),
+            raw: String::default(),
             origin: None,
             inherited_from: None,
             generated: changeset == DEPENDENCY_LIST || changeset == "fixed-group",
@@ -222,7 +222,7 @@ impl ReleaseEntry {
                 .lines()
                 .map(|l| {
                     if l.trim().is_empty() {
-                        String::new()
+                        String::default()
                     } else {
                         format!("  {l}")
                     }
@@ -1661,7 +1661,7 @@ mod tests {
             commit: "a1b2c3d4e5f60718".into(),
             author: "Ada".into(),
             pr,
-            work_items: Default::default(),
+            work_items: std::collections::BTreeSet::default(),
         });
         cs
     }
@@ -2245,7 +2245,7 @@ mod tests {
         let pre = crate::release::pre::PreState {
             mode: "pre".to_string(),
             tag: "beta".to_string(),
-            packages_released: Default::default(),
+            packages_released: std::collections::BTreeMap::default(),
         };
         let changesets = vec![make_cs(&[("@d/ui", BumpLevel::Patch)], "Ui fix", "fix")];
         let plan = assemble(

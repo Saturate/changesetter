@@ -194,7 +194,7 @@ fn is_carried_along(release: &PlannedRelease) -> bool {
 
 fn label(release: &PlannedRelease) -> String {
     let name = if release.name.is_empty() {
-        String::new()
+        String::default()
     } else {
         format!("{} ", release.name)
     };
@@ -654,7 +654,7 @@ mod tests {
                 commit: "abc".into(),
                 author: "Ada".into(),
                 pr,
-                work_items: Default::default(),
+                work_items: std::collections::BTreeSet::default(),
             });
         }
         let body = custom(
@@ -675,7 +675,7 @@ mod tests {
                 commit: format!("{n:07}"),
                 author: "Ada".into(),
                 pr: Some(*n),
-                work_items: Default::default(),
+                work_items: std::collections::BTreeSet::default(),
             });
         }
         r

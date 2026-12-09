@@ -416,7 +416,7 @@ mod tests {
                 commit: format!("{name:0<40}"),
                 author: "Ada".to_string(),
                 pr,
-                work_items: Default::default(),
+                work_items: std::collections::BTreeSet::default(),
             }),
         }
     }
