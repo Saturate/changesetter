@@ -199,13 +199,15 @@ fn label(release: &PlannedRelease) -> String {
     format!("{name}{} → {}", release.previous_version, release.version)
 }
 
+/// The release's text without the dependency list, or with it when that's
+/// all there is to read.
 fn details_text(release: &PlannedRelease) -> String {
-    let text = release.pr_text.trim();
-    if text.is_empty() {
-        NO_ENTRY.to_string()
-    } else {
-        text.to_string()
-    }
+    [&release.pr_text, &release.changelog]
+        .into_iter()
+        .map(|t| t.trim())
+        .find(|t| !t.is_empty())
+        .unwrap_or(NO_ENTRY)
+        .to_string()
 }
 
 /// A release's path relative to `root`, with `/` separators, `.` for the
@@ -469,7 +471,7 @@ fn len(text: &str) -> usize {
 mod tests {
     use super::*;
 
-    const INTRO: &str = "This PR was opened by [changesetter](https://github.com/Saturate/changesetter). Merging it releases the packages below; each section is what goes into that package's changelog.";
+    const INTRO: &str = "This PR was opened by [changesetter](https://github.com/Saturate/changesetter). Merging it releases the packages below.";
 
     fn render(p: &ReleasePlan, limit: usize) -> String {
         super::render(p, &Body::sections(Forge::AzureDevOps, limit)).unwrap()
@@ -517,6 +519,22 @@ mod tests {
                 ..Body::sections(forge, GITHUB_LIMIT)
             },
         )
+    }
+
+    #[test]
+    fn a_package_whose_own_entries_are_empty_shows_its_dependency_list() {
+        let list = "#### Updated dependencies\n\n- @d/ui@1.0.1";
+        let mut own_empty = release("@d/web", "1.0.0", "1.0.1", list, &["web"]);
+        own_empty.pr_text = String::new();
+        let body = super::render(
+            &plan(vec![own_empty], &[]),
+            &Body::sections(Forge::GitHub, GITHUB_LIMIT),
+        )
+        .unwrap();
+        assert!(
+            body.contains("## @d/web 1.0.0 → 1.0.1\n\n#### Updated dependencies"),
+            "{body}"
+        );
     }
 
     #[test]

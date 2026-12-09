@@ -140,9 +140,18 @@ pub fn apply(plan: &mut ReleasePlan, inputs: &Inputs) -> anyhow::Result<()> {
                 // The changelog text rendered fine; a template that can't
                 // render with fewer entries only costs the version PR its
                 // shorter text, never the release.
-                compiled
-                    .render(Value::from(Serde(&ctx)))
-                    .map_or_else(|_| text.clone(), |t| trim(&t))
+                compiled.render(Value::from(Serde(&ctx))).map_or_else(
+                    |e| {
+                        eprintln!(
+                            "warning: {} failed without the \"Updated dependencies\" entry for {}, so the version PR shows the full text: {}",
+                            inputs.name,
+                            label(release),
+                            template::error(&e)
+                        );
+                        text.clone()
+                    },
+                    |t| trim(&t),
+                )
             }
         };
         rendered.push((text, pr_text));
