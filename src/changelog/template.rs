@@ -14,7 +14,9 @@ use crate::changelog::generator::is_section_end;
 use crate::changelog::groups::{self, FALLBACK_TITLE};
 use crate::changelog::links::Linker;
 use crate::config::Config;
-use crate::release::plan::{PlannedRelease, ReleaseEntry, ReleasePlan, demote_entry_headings};
+use crate::release::plan::{
+    PlannedRelease, ReleaseEntry, ReleasePlan, demote_entry_headings, without_dependency_list,
+};
 use crate::template;
 
 /// What a template needs besides the plan.
@@ -90,9 +92,10 @@ struct GroupContext<'a> {
     entries: Vec<EntryContext<'a>>,
 }
 
-/// Replaces each release's `changelog` with the template's output. Fails on
-/// the first release the template can't render, or whose output would
-/// split its version section when the changelog is read back.
+/// Replaces each release's `changelog` with the template's output, and its
+/// `pr_text` with a second render that leaves out the "Updated dependencies"
+/// entry. Fails on the first release the template can't render, or whose
+/// output would split its version section when the changelog is read back.
 pub fn apply(plan: &mut ReleasePlan, inputs: &Inputs) -> anyhow::Result<()> {
     let linker = Linker::new(&inputs.config.changelog);
     let forge = linker.as_ref().and_then(Linker::repo).map(|r| r.forge);
@@ -123,10 +126,39 @@ pub fn apply(plan: &mut ReleasePlan, inputs: &Inputs) -> anyhow::Result<()> {
                 label(release)
             );
         }
-        rendered.push(text);
+        let pr_text = match without_dependency_list(&release.entries) {
+            None => text.clone(),
+            // Only the list: the version PR gives this release no details
+            // section, so there's nothing to render.
+            Some(own) if own.is_empty() => String::default(),
+            Some(own) => {
+                let own = PlannedRelease {
+                    entries: own,
+                    ..release.clone()
+                };
+                let ctx = context(&own, inputs, linker.as_ref(), tags);
+                // The changelog text rendered fine; a template that can't
+                // render with fewer entries only costs the version PR its
+                // shorter text, never the release.
+                compiled.render(Value::from(Serde(&ctx))).map_or_else(
+                    |e| {
+                        eprintln!(
+                            "warning: {} failed without the \"Updated dependencies\" entry for {}, so the version PR shows the full text: {}",
+                            inputs.name,
+                            label(release),
+                            template::error(&e)
+                        );
+                        text.clone()
+                    },
+                    |t| trim(&t),
+                )
+            }
+        };
+        rendered.push((text, pr_text));
     }
-    for (release, text) in plan.releases.iter_mut().zip(rendered) {
+    for (release, (text, pr_text)) in plan.releases.iter_mut().zip(rendered) {
         release.changelog = text;
+        release.pr_text = pr_text;
     }
     Ok(())
 }

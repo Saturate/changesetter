@@ -2,7 +2,7 @@
 source: src/release/pr_body.rs
 expression: body
 ---
-This PR was opened by [changesetter](https://github.com/Saturate/changesetter). Merging it releases the packages below; the details are what goes into each package's changelog.
+This PR was opened by [changesetter](https://github.com/Saturate/changesetter). Merging it releases the packages below.
 
 | Package | Version | PRs |
 | --- | --- | --- |

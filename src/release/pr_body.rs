@@ -5,14 +5,15 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use minijinja::Value;
 use minijinja::value::Serde;
 use serde::Serialize;
 
-use crate::changelog::links::Forge;
-use crate::config::glob_match;
-use crate::release::plan::{PlannedRelease, ReleasePlan};
+use crate::changelog::links::{Forge, Linker};
+use crate::config::{Config, glob_match};
+use crate::release::plan::{PlannedRelease, ReleaseEntry, ReleasePlan};
 use crate::template;
 
 /// Azure DevOps rejects a pull request description over 4000 characters.
@@ -41,7 +42,12 @@ pub struct Body<'a> {
     pub priority: &'a [String],
     /// `[version_pr] concise`: globs for releases listed without details.
     pub concise: &'a [String],
+    /// For each entry's `text` and links, as the changelog writes them.
+    pub config: &'a Config,
 }
+
+/// The config `Body::sections` and `Body::table` start from.
+static DEFAULT_CONFIG: LazyLock<Config> = LazyLock::new(Config::default);
 
 impl Body<'static> {
     pub fn sections(forge: Forge, limit: usize) -> Self {
@@ -53,6 +59,7 @@ impl Body<'static> {
             root: Path::new(""),
             priority: &[],
             concise: &[],
+            config: &DEFAULT_CONFIG,
         }
     }
 
@@ -65,6 +72,7 @@ impl Body<'static> {
             root: Path::new(""),
             priority: &[],
             concise: &[],
+            config: &DEFAULT_CONFIG,
         }
     }
 }
@@ -75,8 +83,9 @@ pub struct Context {
     pub forge: &'static str,
     pub limit: usize,
     pub releases: Vec<ReleaseContext>,
-    /// Details sections in plan order, one per distinct changelog text, so
-    /// packages with the same text share one. Cut sections are left out.
+    /// Details sections in plan order, one per distinct text without the
+    /// dependency list, so packages with the same text share one. Cut
+    /// sections are left out.
     pub details: Vec<DetailContext>,
     pub notes: Vec<NoteContext>,
     /// Names of packages whose details were cut to fit the limit.
@@ -101,14 +110,53 @@ pub struct ReleaseContext {
     pub entries: Vec<EntryContext>,
 }
 
+/// The same fields a changelog template's entries have, plus
+/// `dependency_list` and `skip`, so a version PR template can lay out each
+/// release from its entries instead of the finished text.
 #[derive(Debug, Clone, Serialize)]
 pub struct EntryContext {
+    pub text: String,
     pub summary: String,
+    pub body: String,
     pub kind: String,
     pub scope: Option<String>,
+    pub bump: String,
+    pub group: Option<String>,
     pub pr: Option<u64>,
+    pub pr_url: Option<String>,
     pub commit: Option<String>,
+    pub commit_url: Option<String>,
+    pub author: Option<String>,
+    pub inherited_from: Option<String>,
     pub generated: bool,
+    /// The "Updated dependencies" list changesetter writes for a dependent.
+    pub dependency_list: bool,
+    /// Left out of the changelog by a `skip` group.
+    pub skip: bool,
+}
+
+fn entry_context(e: &ReleaseEntry, config: &Config, linker: Option<&Linker>) -> EntryContext {
+    let repo = linker.and_then(Linker::repo);
+    let origin = e.origin.as_ref();
+    let pr = origin.and_then(|o| o.pr);
+    EntryContext {
+        text: e.text(config, linker),
+        summary: e.summary.clone(),
+        body: e.body().to_string(),
+        kind: e.kind.clone(),
+        scope: e.scope.clone(),
+        bump: e.bump.to_string(),
+        group: e.group.clone(),
+        pr,
+        pr_url: repo.zip(pr).map(|(r, n)| r.pr_url(n)),
+        commit: origin.map(|o| o.commit.clone()),
+        commit_url: repo.zip(origin).map(|(r, o)| r.commit_url(&o.commit)),
+        author: origin.map(|o| o.author.clone()),
+        inherited_from: e.inherited_from.clone(),
+        generated: e.generated,
+        dependency_list: e.is_dependency_list(),
+        skip: e.skip,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -116,6 +164,12 @@ pub struct DetailContext {
     pub names: Vec<String>,
     pub labels: Vec<String>,
     pub body: String,
+    /// Every member's entries, each changeset once, without the dependency
+    /// lists `body` leaves out. Members share `body`, which has no PRs or
+    /// authors unless the changelog is grouped with links, so those can
+    /// differ per member and only this list has them all. A member's own
+    /// bump and dependency list are in its release.
+    pub entries: Vec<EntryContext>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,13 +199,15 @@ fn label(release: &PlannedRelease) -> String {
     format!("{name}{} → {}", release.previous_version, release.version)
 }
 
+/// The release's text without the dependency list, or with it when that's
+/// all there is to read.
 fn details_text(release: &PlannedRelease) -> String {
-    let changelog = release.changelog.trim();
-    if changelog.is_empty() {
-        NO_ENTRY.to_string()
-    } else {
-        changelog.to_string()
-    }
+    [&release.pr_text, &release.changelog]
+        .into_iter()
+        .map(|t| t.trim())
+        .find(|t| !t.is_empty())
+        .unwrap_or(NO_ENTRY)
+        .to_string()
 }
 
 /// A release's path relative to `root`, with `/` separators, `.` for the
@@ -216,6 +272,8 @@ fn cut_order(plan: &ReleasePlan, body: &Body) -> Vec<Vec<usize>> {
 
 /// The template context with the releases in `cut` left out of the details.
 pub fn context(plan: &ReleasePlan, body: &Body, cut: &BTreeSet<usize>) -> Context {
+    let config = body.config;
+    let linker = Linker::new(&config.changelog);
     let releases = plan
         .releases
         .iter()
@@ -243,14 +301,7 @@ pub fn context(plan: &ReleasePlan, body: &Body, cut: &BTreeSet<usize>) -> Contex
                 entries: r
                     .entries
                     .iter()
-                    .map(|e| EntryContext {
-                        summary: e.summary.clone(),
-                        kind: e.kind.clone(),
-                        scope: e.scope.clone(),
-                        pr: e.origin.as_ref().and_then(|o| o.pr),
-                        commit: e.origin.as_ref().map(|o| o.commit.clone()),
-                        generated: e.generated,
-                    })
+                    .map(|e| entry_context(e, config, linker.as_ref()))
                     .collect(),
             }
         })
@@ -266,10 +317,24 @@ pub fn context(plan: &ReleasePlan, body: &Body, cut: &BTreeSet<usize>) -> Contex
             omitted.extend(names);
             continue;
         }
+        let mut seen: Vec<(&str, Option<&str>)> = Vec::new();
+        let mut entries = Vec::new();
+        for e in members
+            .iter()
+            .flat_map(|&i| &plan.releases[i].entries)
+            .filter(|e| !e.is_dependency_list())
+        {
+            let key = (e.changeset.as_str(), e.inherited_from.as_deref());
+            if !seen.contains(&key) {
+                seen.push(key);
+                entries.push(entry_context(e, config, linker.as_ref()));
+            }
+        }
         details.push(DetailContext {
             names,
             labels: members.iter().map(|&i| label(&plan.releases[i])).collect(),
             body: details_text(&plan.releases[members[0]]),
+            entries,
         });
     }
     let notes = plan
@@ -297,7 +362,14 @@ pub fn context(plan: &ReleasePlan, body: &Body, cut: &BTreeSet<usize>) -> Contex
 /// several packages as one, and rendered again; the template names what was
 /// cut through `omitted`. Text still over the limit is truncated.
 pub fn render(plan: &ReleasePlan, body: &Body) -> anyhow::Result<String> {
-    let env = template::environment(Some(body.forge));
+    let mut env = template::environment(Some(body.forge));
+    // The changelog template has it, and its lines get copied here.
+    let linker = Linker::new(&body.config.changelog);
+    env.add_filter("linkify", move |text: &str| {
+        linker
+            .as_ref()
+            .map_or_else(|| text.to_string(), |l| l.linkify(text))
+    });
     let source = template::normalize(body.template);
     let compiled = env
         .template_from_named_str(body.name, &source)
@@ -399,7 +471,7 @@ fn len(text: &str) -> usize {
 mod tests {
     use super::*;
 
-    const INTRO: &str = "This PR was opened by [changesetter](https://github.com/Saturate/changesetter). Merging it releases the packages below; each section is what goes into that package's changelog.";
+    const INTRO: &str = "This PR was opened by [changesetter](https://github.com/Saturate/changesetter). Merging it releases the packages below.";
 
     fn render(p: &ReleasePlan, limit: usize) -> String {
         super::render(p, &Body::sections(Forge::AzureDevOps, limit)).unwrap()
@@ -416,6 +488,7 @@ mod tests {
             previous_version: Version::parse(from).unwrap(),
             bump: BumpLevel::Patch,
             changelog: changelog.to_string(),
+            pr_text: changelog.to_string(),
             changesets: ids.iter().map(|s| s.to_string()).collect(),
             entries: ids
                 .iter()
@@ -449,6 +522,22 @@ mod tests {
     }
 
     #[test]
+    fn a_package_whose_own_entries_are_empty_shows_its_dependency_list() {
+        let list = "#### Updated dependencies\n\n- @d/ui@1.0.1";
+        let mut own_empty = release("@d/web", "1.0.0", "1.0.1", list, &["web"]);
+        own_empty.pr_text = String::default();
+        let body = super::render(
+            &plan(vec![own_empty], &[]),
+            &Body::sections(Forge::GitHub, GITHUB_LIMIT),
+        )
+        .unwrap();
+        assert!(
+            body.contains("## @d/web 1.0.0 → 1.0.1\n\n#### Updated dependencies"),
+            "{body}"
+        );
+    }
+
+    #[test]
     fn a_template_named_like_html_is_not_escaped() {
         let p = plan(
             vec![release(
@@ -479,6 +568,46 @@ mod tests {
             format!("{err:#}").contains("version PR template:2"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn a_shared_section_lists_every_members_entries_once() {
+        // Same text from different PRs shares a section; the same changeset
+        // in two packages is one entry.
+        let p = plan(
+            vec![
+                release_with_prs("@d/a", "Updated translations.", &[1]),
+                release_with_prs("@d/b", "Updated translations.", &[2]),
+                release_with_prs("@d/c", "Updated translations.", &[1]),
+            ],
+            &[],
+        );
+        let body = custom(
+            &p,
+            "{% for d in details %}{{ d.names|join(',') }}:{% for e in d.entries %}{{ e.pr }} {% endfor %}{% endfor %}",
+            Forge::GitHub,
+        )
+        .unwrap();
+        assert_eq!(body, "@d/a,@d/b,@d/c:1 2");
+    }
+
+    #[test]
+    fn a_version_pr_template_links_issues_as_the_changelog_does() {
+        let p = plan(vec![release("@d/a", "1.0.0", "1.0.1", "Fix", &["a"])], &[]);
+        let mut config = Config::default();
+        config.changelog.links = true;
+        config.changelog.repo_url = Some("https://github.com/o/r".to_string());
+        let body = super::render(
+            &p,
+            &Body {
+                name: "version PR template",
+                template: "{{ 'see #4' | linkify }}",
+                config: &config,
+                ..Body::sections(Forge::GitHub, GITHUB_LIMIT)
+            },
+        )
+        .unwrap();
+        assert_eq!(body, "see [#4](https://github.com/o/r/issues/4)");
     }
 
     #[test]

@@ -47,7 +47,7 @@ pub struct ChangelogWrites {
 }
 
 impl ChangelogWrites {
-    /// Appends each release's extra notes to its `changelog`.
+    /// Appends each release's extra notes to its `changelog` and `pr_text`.
     pub fn apply_to(&self, plan: &mut ReleasePlan) {
         for release in &mut plan.releases {
             let Some(extra) = self.extra_notes.get(&release.name) else {
@@ -56,12 +56,17 @@ impl ChangelogWrites {
             if extra.is_empty() {
                 continue;
             }
-            release.changelog = if release.changelog.trim_matches(WS).is_empty() {
-                extra.clone()
-            } else {
-                format!("{}\n\n{extra}", release.changelog.trim_end_matches(WS))
-            };
+            release.changelog = with_extra(&release.changelog, extra);
+            release.pr_text = with_extra(&release.pr_text, extra);
         }
+    }
+}
+
+fn with_extra(text: &str, extra: &str) -> String {
+    if text.trim_matches(WS).is_empty() {
+        extra.to_string()
+    } else {
+        format!("{}\n\n{extra}", text.trim_end_matches(WS))
     }
 }
 
@@ -633,6 +638,7 @@ mod tests {
             previous_version: Version::parse(prev).unwrap(),
             bump,
             changelog: changelog.to_string(),
+            pr_text: changelog.to_string(),
             changesets: vec!["cs1".to_string()],
             entries: vec![],
         }
