@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.0 - 2026-12-09
+
+### changesetter
+
+Version PR templates get the same entry fields as changelog templates: `text`, `body`, `bump`, `group`, `pr_url`, `commit_url`, `author` and `inherited_from`, next to `summary`, `kind`, `scope`, `pr`, `commit` and `generated`. Two more say what changesetter would leave out: `dependency_list` for the "Updated dependencies" entry, and `skip` for an entry a `skip` group hides. Each details section also gets `entries`: every package's entries in it, each changeset once and without the dependency lists, so a template can write the section from them instead of the finished `body` without losing a pull request that only one of the packages has. Each package's own bump and dependency list stay in `releases[].entries`. The `linkify` filter works in version PR templates too. changesetter still decides which packages share a section and which sections are dropped to fit the limit.
+
+The version PR description leaves out each package's "Updated dependencies" list; the changelogs keep it. The description already shows every new version, and the list kept apart packages whose own entries are the same, so one changeset naming a package and its dependent showed its text twice. Those packages now share one section. In a version PR template, `details[].body` is the text without the list, and `releases[].changelog` still has it.
+
 ## 0.13.0 - 2026-12-08
 
 ### changesetter
