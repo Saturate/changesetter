@@ -6,7 +6,28 @@ use anyhow::anyhow;
 use minijinja::syntax::SyntaxConfig;
 use minijinja::{AutoEscape, Environment, UndefinedBehavior};
 
-use crate::changelog::links::{Forge, pr_ref};
+use crate::changelog::links::{Forge, Linker, pr_ref};
+use crate::changeset::types::Origin;
+
+/// A work item as templates see it in an entry's `work_items`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WorkItem {
+    pub id: u64,
+    /// Without `links`, or without a URL for `AB#`, there is none.
+    pub url: Option<String>,
+}
+
+/// The work items of an entry's origin, with their pages.
+pub fn work_items(origin: Option<&Origin>, linker: Option<&Linker>) -> Vec<WorkItem> {
+    origin
+        .into_iter()
+        .flat_map(|o| &o.work_items)
+        .map(|&id| WorkItem {
+            id,
+            url: linker.and_then(|l| l.work_item_url(id)),
+        })
+        .collect()
+}
 
 /// An environment where an unknown variable is an error rather than blank
 /// text, nothing is HTML-escaped (the output is markdown), and a block tag

@@ -182,11 +182,11 @@ impl ReleaseEntry {
             bump: BumpLevel::Patch,
             kind: "fix".to_string(),
             scope: None,
-            summary: String::new(),
+            summary: String::default(),
             group: None,
             skip: false,
-            body: String::new(),
-            raw: String::new(),
+            body: String::default(),
+            raw: String::default(),
             origin: None,
             inherited_from: None,
             generated: changeset == DEPENDENCY_LIST || changeset == "fixed-group",
@@ -215,14 +215,14 @@ impl ReleaseEntry {
             // `body` is the raw text with its headings demoted, as everywhere
             // else; it isn't prefixed in a grouped changelog.
             let raw = linker.map_or_else(|| self.body.clone(), |l| l.linkify(&self.body));
-            let suffix = linker.map(|l| l.origin_suffix(self.origin.as_ref()));
+            let suffix = linker.map(|l| l.origin_suffix(self.origin.as_ref(), &self.body));
             let head = groups::render_item("", "", scope.as_deref());
             let nested: Vec<String> = raw
                 .trim()
                 .lines()
                 .map(|l| {
                     if l.trim().is_empty() {
-                        String::new()
+                        String::default()
                     } else {
                         format!("  {l}")
                     }
@@ -238,8 +238,8 @@ impl ReleaseEntry {
         let Some(linker) = linker else {
             return item;
         };
+        let suffix = linker.origin_suffix(self.origin.as_ref(), &item);
         let item = linker.linkify(&item);
-        let suffix = linker.origin_suffix(self.origin.as_ref());
         match item.split_once('\n') {
             Some((first, rest)) => format!("{first}{suffix}\n{rest}"),
             None => format!("{item}{suffix}"),
@@ -823,6 +823,7 @@ impl ReleaseEntry {
             "commit": self.origin.as_ref().map(|o| &o.commit),
             "author": self.origin.as_ref().map(|o| &o.author),
             "pr": self.origin.as_ref().and_then(|o| o.pr),
+            "work_items": self.origin.as_ref().map(|o| &o.work_items),
             "from": self.inherited_from,
         })
     }
@@ -842,6 +843,7 @@ impl NoneEntry {
             "commit": self.origin.as_ref().map(|o| &o.commit),
             "author": self.origin.as_ref().map(|o| &o.author),
             "pr": self.origin.as_ref().and_then(|o| o.pr),
+            "work_items": self.origin.as_ref().map(|o| &o.work_items),
             "title": self.title,
             "body": self.body,
         })
@@ -1659,6 +1661,7 @@ mod tests {
             commit: "a1b2c3d4e5f60718".into(),
             author: "Ada".into(),
             pr,
+            work_items: std::collections::BTreeSet::default(),
         });
         cs
     }
@@ -1688,6 +1691,7 @@ mod tests {
         );
         let json = plan.releases[0].entries[0].to_json();
         assert_eq!(json["pr"], 24);
+        assert_eq!(json["work_items"], serde_json::json!([]));
         assert_eq!(json["commit"], "a1b2c3d4e5f60718");
         assert_eq!(json["author"], "Ada");
         assert_eq!(
@@ -2241,7 +2245,7 @@ mod tests {
         let pre = crate::release::pre::PreState {
             mode: "pre".to_string(),
             tag: "beta".to_string(),
-            packages_released: Default::default(),
+            packages_released: std::collections::BTreeMap::default(),
         };
         let changesets = vec![make_cs(&[("@d/ui", BumpLevel::Patch)], "Ui fix", "fix")];
         let plan = assemble(

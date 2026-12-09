@@ -79,6 +79,7 @@ struct EntryContext<'a> {
     group: Option<&'a str>,
     pr: Option<u64>,
     pr_url: Option<String>,
+    work_items: Vec<crate::template::WorkItem>,
     commit: Option<&'a str>,
     commit_url: Option<String>,
     author: Option<&'a str>,
@@ -237,6 +238,7 @@ fn entry_context<'a>(
         group: e.group.as_deref(),
         pr,
         pr_url: repo.zip(pr).map(|(r, n)| r.pr_url(n)),
+        work_items: crate::template::work_items(origin, linker),
         commit: origin.map(|o| o.commit.as_str()),
         commit_url: repo.zip(origin).map(|(r, o)| r.commit_url(&o.commit)),
         author: origin.map(|o| o.author.as_str()),
@@ -414,6 +416,7 @@ mod tests {
                 commit: format!("{name:0<40}"),
                 author: "Ada".to_string(),
                 pr,
+                work_items: std::collections::BTreeSet::default(),
             }),
         }
     }

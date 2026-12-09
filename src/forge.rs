@@ -2,7 +2,7 @@
 //! commit merged, creating or updating the open one, and finding the pull
 //! request behind a squash merge whose message doesn't name it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::Context;
 
@@ -52,6 +52,12 @@ pub trait Forge {
     /// this empty.
     fn prs_merged_as(&self, _commits: &[String]) -> anyhow::Result<HashMap<String, u64>> {
         Ok(HashMap::new())
+    }
+    /// The work items each of `prs` is linked to or names in its
+    /// description. A pull request the forge doesn't have is left out.
+    /// `None` from forges without work items.
+    fn work_items_of(&self, _prs: &[u64]) -> anyhow::Result<Option<HashMap<u64, BTreeSet<u64>>>> {
+        Ok(None)
     }
     /// The longest description the forge accepts, in characters.
     fn body_limit(&self) -> usize;
@@ -413,6 +419,43 @@ impl Forge for Azure {
         }
         Ok(prs)
     }
+
+    fn work_items_of(&self, prs: &[u64]) -> anyhow::Result<Option<HashMap<u64, BTreeSet<u64>>>> {
+        use crate::changelog::links::{WORK_ITEM_PREFIX, mentions};
+        eprintln!("Looking up the work items of {} pull request(s)", prs.len());
+        let mut found = HashMap::new();
+        for &id in prs {
+            let what = "Pull request lookup";
+            let url = format!(
+                "{}pullrequests/{id}?includeWorkItemRefs=true&api-version=7.1",
+                self.api
+            );
+            // A number read from a merge message can belong to another
+            // repository's history, such as one migrated from GitHub.
+            let pr = match self.http.send(what, "GET", &url, None)? {
+                (404, _, _) => continue,
+                (status, Some(v), _) if (200..300).contains(&status) && v.is_object() => v,
+                (status, _, text) => return Err(http_error(what, status, &text)),
+            };
+            let description = pr["description"].as_str().unwrap_or_default();
+            // Only `AB#`: a bare `#1` in prose ("#1 priority", "#333333")
+            // is rarely a work item, and linked ones are in workItemRefs.
+            let mut ids = mentions(description, &[WORK_ITEM_PREFIX]);
+            ids.extend(
+                pr["workItemRefs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| match &r["id"] {
+                        serde_json::Value::String(s) => s.parse().ok(),
+                        v => v.as_u64(),
+                    }),
+            );
+            found.insert(id, ids);
+        }
+        Ok(Some(found))
+    }
+
     fn body_limit(&self) -> usize {
         crate::release::pr_body::AZURE_LIMIT
     }
@@ -836,6 +879,55 @@ mod tests {
             s.body,
             serde_json::json!({"queries": [{"type": "lastMergeCommit", "items": ["aaa111", "bbb222"]}]})
         );
+    }
+
+    #[test]
+    fn azure_reads_the_work_items_each_pull_request_links_or_names() {
+        let (url, seen) = serve(|s| {
+            let body = if s.path.contains("/pullrequests/3?") {
+                serde_json::json!({
+                    "pullRequestId": 3,
+                    "description": "Fixes #5 and AB#6, not !7 or `#8`.",
+                    "workItemRefs": [{"id": "9", "url": "https://x/9"}, {"id": 6}],
+                })
+            } else {
+                serde_json::json!({"pullRequestId": 4})
+            };
+            (200, body.to_string())
+        });
+        let found = azure(&url).work_items_of(&[3, 4]).unwrap().unwrap();
+        assert_eq!(
+            found,
+            HashMap::from([(3, BTreeSet::from([6, 9])), (4, BTreeSet::new())])
+        );
+        let s = seen.lock().unwrap()[0].clone();
+        assert_eq!(s.method, "GET");
+        assert_eq!(
+            s.path,
+            "/My%20Project/_apis/git/repositories/repo-id/pullrequests/3?includeWorkItemRefs=true&api-version=7.1"
+        );
+    }
+
+    #[test]
+    fn azure_skips_a_pull_request_it_does_not_have() {
+        let (url, _) = serve(|s| {
+            if s.path.contains("/pullrequests/31?") {
+                (404, r#"{"message":"TF401180: not found"}"#.into())
+            } else {
+                (200, r#"{"workItemRefs":[{"id":"9"}]}"#.into())
+            }
+        });
+        let found = azure(&url).work_items_of(&[3, 31]).unwrap().unwrap();
+        assert_eq!(found, HashMap::from([(3, BTreeSet::from([9]))]));
+
+        let (url, _) = serve(|_| (401, "".into()));
+        assert!(azure(&url).work_items_of(&[3]).is_err());
+    }
+
+    #[test]
+    fn github_has_no_work_items_to_look_up() {
+        let gh = GitHub::new("http://127.0.0.1:9/", "o/r", "tok", "main").unwrap();
+        assert!(gh.work_items_of(&[1]).unwrap().is_none());
     }
 
     #[test]

@@ -437,7 +437,7 @@ mod tests {
                     // Not committed yet, so git can't say where it came from.
                     "commit": null,
                     "author": null,
-                    "pr": null, "from": null,
+                    "pr": null, "work_items": null, "from": null,
                 }],
             }])
         );

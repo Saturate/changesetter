@@ -282,26 +282,35 @@ prefix = "GAME-"
 url = "https://jira.example.com/browse/GAME-{id}"
 ```
 
-With `links = true`, each entry in a grouped changelog ends with the pull request and commit it came from, and issue references in entries become links:
+With `links = true`, each entry in a grouped changelog ends with the pull request, work items and commit it came from, and issue references in entries become links:
 
 ```markdown
 ### Features
 
-- **world:** New biomes, closes [#12](https://github.com/acme/game/issues/12) and [GAME-7](https://jira.example.com/browse/GAME-7) ([#31](https://github.com/acme/game/pull/31), [63c42f2](https://github.com/acme/game/commit/63c42f2…))
+- **world:** New biomes, closes [#12](https://github.com/acme/game/issues/12) and [GAME-7](https://jira.example.com/browse/GAME-7) ([#31](https://github.com/acme/game/pull/31), [AB#1234](https://dev.azure.com/acme/_workitems/edit/1234), [63c42f2](https://github.com/acme/game/commit/63c42f2…))
 ```
+
+The `AB#1234` link needs an `AB#` entry in `[[changelog.issue_links]]` on GitHub and GitLab; on Azure DevOps it links through the organization by default.
 
 The links point at `repo_url`, which defaults to the `origin` remote turned into a web URL (credentials and `.git` dropped). GitHub, GitLab (any host with `gitlab` in its name) and Azure DevOps URLs are understood; other hosts get GitHub-style paths. On GitLab and Azure DevOps the pull request link reads `[!31](…)`, as those forges write merge and pull requests; there `#31` is an issue or a work item. Without a usable URL, the pull request and commit are written as plain text: `(#31, 63c42f2)`.
 
-Where an entry came from is read from local git, with no network calls:
+Where an entry came from is read from local git, plus the Azure DevOps lookups below in `version-pr`:
 
 - The commit is the latest one that added the changeset file, so a name reused after an earlier release deleted it gets its new commit. Its author goes into `--output json` as `author`.
 - The pull request number comes from that commit's message when it was squash-merged (`Title (#31)`). Otherwise it comes from the merge commit that brought it into the current branch: `Merge pull request #31 from ...`, GitLab's `See merge request group/project!31` or Azure DevOps' `Merged PR 31: ...`. When a feature branch was merged into another branch (say `develop`) that was then merged in, the feature's pull request wins over the later one. A changeset committed straight to the branch, or brought in by a rebase or fast-forward merge, has no pull request.
 - On Azure DevOps, [`version-pr`](/azure-devops) asks the API for the pull request a commit whose message names none was merged as. That covers squash merges with a custom message, and a rebase merge whose last commit added the changeset. A changeset brought in by a merge commit with a custom message still has none, since the API is asked about the commit that added it.
+- Work items come from the same commit messages: `AB#1234` anywhere in the commit that added the changeset or the merge that names its pull request, and the `#1234`s on the `Related work items: #1234, #5678` line Azure DevOps adds to merge messages. On Azure DevOps, `version-pr` also asks the API for the work items linked to each pull request and the `AB#1234`s its description names. They're listed after the pull request as `AB#1234`, except the ones the entry's own text already references.
 - This needs the history, so check out with `fetch-depth: 0` in CI. A changeset that isn't committed yet, or whose commit is beyond a shallow clone's history, gets no pull request or commit.
 
-Issue references are a prefix followed by digits, standing alone: not inside a word or after a `\`. Code (fenced, indented or in backticks), existing links, link reference definitions, URLs written out in the text and HTML tags and anchors are left alone. `#123` links to the repo's issues on GitHub and GitLab. `[[changelog.issue_links]]` adds other prefixes, and the digits replace `{id}` in `url`. A `#` entry there replaces the default.
+Issue references are a prefix followed by digits, standing alone: not inside a word or after a `\`. Code (fenced, indented or in backticks), existing links, link reference definitions, URLs written out in the text and HTML tags and anchors are left alone. `#123` links to the repo's issues on GitHub and GitLab. On Azure DevOps, `#123` and `AB#123` link to `https://dev.azure.com/{org}/_workitems/edit/123` (or `https://{org}.visualstudio.com/_workitems/edit/123`), which opens the work item in whichever project it lives in. `[[changelog.issue_links]]` adds other prefixes, and the digits replace `{id}` in `url`. A `#` or `AB#` entry there replaces the default. An `AB#` entry also gives the work items after an entry their links, which a GitHub repo using Azure Boards needs:
 
-The pull request and commit are added only in grouped changelogs, where every entry is one list item. In a flat changelog, `links = true` links issue references only. `status --output json` and `release --output json` have `commit`, `author` and `pr` for every entry either way. Without `--output json`, `links`, a [changelog template](#changelog-template), `version-pr --print-context` or a [version PR template](#version-pr-description) other than the `sections` preset, the history isn't read at all.
+```toml
+[[changelog.issue_links]]
+prefix = "AB#"
+url = "https://dev.azure.com/acme/_workitems/edit/{id}"
+```
+
+The pull request and commit are added only in grouped changelogs, where every entry is one list item. In a flat changelog, `links = true` links issue references only. `status --output json` and `release --output json` have `commit`, `author`, `pr` and `work_items` for every entry either way. Without `--output json`, `links`, a [changelog template](#changelog-template), `version-pr --print-context` or a [version PR template](#version-pr-description) other than the `sections` preset, the history isn't read at all.
 
 `repo_url` defaults to the `origin` remote. A remote with no web pages (a local path or `file://`) gives no links, and an SSH host alias from `~/.ssh/config` can't be turned into the real host, so set `repo_url` in those cases.
 
@@ -354,14 +363,14 @@ A template sees these variables:
 |---|---|
 | `release` | `name`, `path` (relative to the repo root), `previous_version`, `version`, `bump`, `tag` (none when [`[tag] skip`](#packages-without-tags) covers the package) and `previous_tag` (the tag of `previous_version`, none when that tag isn't in the local repo, as on a first release or in a checkout without tags, or when it would be the same as `tag`; leaving pre-release mode, it's the last pre-release's tag) |
 | `entries` | The entries the default layout lists, in changeset order: entries of a `skip` group are left out, and so are empty ones in a grouped changelog |
-| `entries[]` | `text` (the entry as the default layout writes it; in a shared monorepo changelog, only the copy in `groups` moves headings below a `from` group's heading), `summary` (its first paragraph on one line, without heading, list or quote markers or a `feat(ui):` style prefix; empty when the body starts with code or a table), `body` (all of it, headings moved below the version's), `kind`, `scope`, `bump`, `group`, `pr`, `pr_url`, `commit`, `commit_url`, `author` (the git author name of the commit that added the changeset), `inherited_from` (the dependency an [`include_dependencies`](#including-what-the-dependencies-changed) entry was copied from) and `generated` (written by changesetter for a cascade or fixed group) |
+| `entries[]` | `text` (the entry as the default layout writes it; in a shared monorepo changelog, only the copy in `groups` moves headings below a `from` group's heading), `summary` (its first paragraph on one line, without heading, list or quote markers or a `feat(ui):` style prefix; empty when the body starts with code or a table), `body` (all of it, headings moved below the version's), `kind`, `scope`, `bump`, `group`, `pr`, `pr_url`, `work_items` (each with `id` and `url`, see [Links](#links)), `commit`, `commit_url`, `author` (the git author name of the commit that added the changeset), `inherited_from` (the dependency an [`include_dependencies`](#including-what-the-dependencies-changed) entry was copied from) and `generated` (written by changesetter for a cascade or fixed group) |
 | `groups` | The entries per heading in the default layout's order: in a grouped changelog each group in configured order, then `Other changes`; otherwise first the entries no `from` group takes, with no `title`, then each `from` group. Each has `title` and `entries` |
 | `heading_level` | The level for a heading inside the release: 3, or 4 in a shared monorepo changelog, where the release sits under `### <name>` |
 | `nested` | Whether the release sits under `### <name>` |
 | `date` | The date in the version heading |
 | `forge`, `repo_url` | `github`, `gitlab` or `azure_devops`, and the repository URL, when `links = true` gives one |
 
-`pr`, `pr_url`, `commit`, `commit_url` and `author` come from the git history (see the shallow clone note under [Links](#links)); `pr_url`, `commit_url`, `forge` and `repo_url` also need `links = true`. A missing value is `none`, so test it with `{% if e.pr %}`. `commit` is the full hash; `{{ e.commit[:7] }}` shortens it.
+`pr`, `pr_url`, `work_items`, `commit`, `commit_url` and `author` come from the git history (see the shallow clone note under [Links](#links)); `pr_url`, `commit_url`, a work item's `url`, `forge` and `repo_url` also need `links = true`. A missing value is `none`, so test it with `{% if e.pr %}`; `work_items` is an empty list instead. `commit` is the full hash; `{{ e.commit[:7] }}` shortens it.
 
 Filters and functions besides minijinja's own:
 
@@ -490,7 +499,7 @@ A template sees these variables:
 | Variable | Contents |
 |---|---|
 | `releases` | Every release, cut or not. Each has `name`, `display_name` (the name, or the path for a release without one, like a Cargo workspace root), `path` (relative to the repo root), `label` (`name 1.0.0 → 1.1.0`, only the versions for a release without a name), `previous_version`, `version`, `bump`, `changelog`, `carried_along` (bumped only by a dependency cascade or fixed group), `concise`, `details_cut`, `prs` (pull request numbers, each once) and `entries` |
-| `releases[].entries` | The fields a [changelog template](#changelog-template) entry has: `text`, `summary`, `body`, `kind`, `scope`, `bump`, `group`, `pr`, `pr_url`, `commit`, `commit_url`, `author`, `inherited_from` and `generated` (written by changesetter for a cascade or fixed group). Also `dependency_list`, true for the "Updated dependencies" entry, and `skip`, true for an entry a `skip` group leaves out of the changelog |
+| `releases[].entries` | The fields a [changelog template](#changelog-template) entry has: `text`, `summary`, `body`, `kind`, `scope`, `bump`, `group`, `pr`, `pr_url`, `work_items`, `commit`, `commit_url`, `author`, `inherited_from` and `generated` (written by changesetter for a cascade or fixed group). Also `dependency_list`, true for the "Updated dependencies" entry, and `skip`, true for an entry a `skip` group leaves out of the changelog |
 | `details` | Details sections still shown, in plan order. Each has `names`, `labels`, `entries` (every member's entries, each changeset once and without dependency lists, with the fields of `releases[].entries`) and `body`. `body` is the changelog text without its "Updated dependencies" list, since the new versions are already in the description; packages whose `body` is identical share one section. `releases[].changelog` keeps the list |
 | `omitted` | Display names of packages whose details were dropped |
 | `notes` | None-bump changesets with a title: `title`, `summary`, `pr` |
@@ -538,7 +547,7 @@ _Not shown: {{ omitted|join(", ") }}._
 {% endfor %}
 ```
 
-Packages share a section when their text matches, and unless the changelog is grouped with `links = true`, that text leaves out pull requests and authors, so those can differ between them. `d.entries` has every package's entries in the section, each changeset once and without the "Updated dependencies" lists, so no pull request or author is lost. Each package's own bump and dependency list are in its `releases[].entries`. `pr_url`, `commit_url` and `author` need the git history, as in the changelog; `pr_url` and `commit_url` also need `links = true` and a repository URL (`repo_url`, or the `origin` remote).
+Packages share a section when their text matches, and unless the changelog is grouped with `links = true`, that text leaves out pull requests and authors, so those can differ between them. `d.entries` has every package's entries in the section, each changeset once and without the "Updated dependencies" lists, so no pull request or author is lost. Each package's own bump and dependency list are in its `releases[].entries`. `pr_url`, `commit_url` and `author` need the git history, as in the changelog; `pr_url`, `commit_url` and a work item's `url` also need `links = true` and a repository URL (`repo_url`, or the `origin` remote).
 
 The presets are in the repository at `src/release/pr_body/`, to copy from.
 

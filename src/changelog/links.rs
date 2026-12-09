@@ -1,6 +1,8 @@
 //! Links in changelog entries: the pull request and commit an entry came
 //! from, and issue references like `#123` or `PROJ-42` turned into links.
 
+use std::collections::BTreeSet;
+
 use crate::changeset::types::Origin;
 use crate::config::ChangelogConfig;
 
@@ -123,13 +125,32 @@ impl Repo {
         }
     }
 
-    /// The issue URL template for `#123`, where the forge has one.
+    /// The URL template for `#123`, where the forge has one: an issue, or
+    /// on Azure DevOps a work item. Work items often live in another project
+    /// than the repo, and an organization's URL takes you to the item's own.
     fn issue_url(&self) -> Option<String> {
         match self.forge {
             Forge::GitHub => Some(format!("{}/issues/{{id}}", self.url)),
             Forge::GitLab => Some(format!("{}/-/issues/{{id}}", self.url)),
-            Forge::AzureDevOps => None,
+            Forge::AzureDevOps => self
+                .organization_url()
+                .map(|org| format!("{org}/_workitems/edit/{{id}}")),
         }
+    }
+
+    /// `https://dev.azure.com/{org}` or `https://{org}.visualstudio.com`:
+    /// the URL before the project.
+    fn organization_url(&self) -> Option<String> {
+        let (project, _) = self.url.split_once("/_git/")?;
+        let (scheme, rest) = project.split_once("://")?;
+        let mut segments: Vec<&str> = rest.split('/').collect();
+        let host = segments.first()?.to_ascii_lowercase();
+        if host == "dev.azure.com" {
+            segments.truncate(2);
+        } else if segments.len() > 1 {
+            segments.pop();
+        }
+        Some(format!("{scheme}://{}", segments.join("/")))
     }
 }
 
@@ -153,13 +174,44 @@ impl Linker {
             .iter()
             .map(|l| (l.prefix.clone(), l.url.clone()))
             .collect();
-        if !rules.iter().any(|(p, _)| p == "#")
-            && let Some(url) = repo.as_ref().and_then(Repo::issue_url)
-        {
-            rules.push(("#".to_string(), url));
+        if let Some(url) = repo.as_ref().and_then(Repo::issue_url) {
+            let mut defaults = vec!["#"];
+            if repo.as_ref().is_some_and(|r| r.forge == Forge::AzureDevOps) {
+                defaults.push(WORK_ITEM_PREFIX);
+            }
+            for prefix in defaults {
+                if !rules.iter().any(|(p, _)| p == prefix) {
+                    rules.push((prefix.to_string(), url.clone()));
+                }
+            }
         }
         rules.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
         Some(Self { repo, rules })
+    }
+
+    /// The page of work item `id`, from the `AB#` rule.
+    pub fn work_item_url(&self, id: u64) -> Option<String> {
+        self.rules
+            .iter()
+            .find(|(p, _)| p == WORK_ITEM_PREFIX)
+            .map(|(_, url)| url.replace("{id}", &id.to_string()))
+    }
+
+    /// Which of `ids` `text` references: `AB#12`, `#12` where it links to
+    /// the same place, or a link to the work item's page, in any project.
+    fn work_items_in(&self, text: &str, ids: &BTreeSet<u64>) -> BTreeSet<u64> {
+        let url = |prefix: &str| self.rules.iter().find(|(p, _)| p == prefix).map(|(_, u)| u);
+        let mut prefixes = vec![WORK_ITEM_PREFIX];
+        if url("#").is_some() && url("#") == url(WORK_ITEM_PREFIX) {
+            prefixes.push("#");
+        }
+        let mut shown = mentions(text, &prefixes);
+        shown.extend(ids.iter().filter(|&&id| {
+            self.work_item_url(id)
+                .is_some_and(|page| links_to(text, &page))
+                || links_to(text, &format!("/_workitems/edit/{id}"))
+        }));
+        shown
     }
 
     /// The repository links point to, when one is known.
@@ -167,10 +219,11 @@ impl Linker {
         self.repo.as_ref()
     }
 
-    /// " ([#24](…/pull/24), [a1b2c3d](…/commit/…))" for an entry's origin,
-    /// with `!24` on GitLab and Azure DevOps, or the same without links when
-    /// there's no repo URL. Empty without an origin.
-    pub fn origin_suffix(&self, origin: Option<&Origin>) -> String {
+    /// " ([#24](…/pull/24), [AB#7](…), [a1b2c3d](…/commit/…))" for an
+    /// entry's origin, with `!24` on GitLab and Azure DevOps, or the same
+    /// without links where there's no URL. Empty without an origin.
+    /// Work items `text` already references are left out.
+    pub fn origin_suffix(&self, origin: Option<&Origin>, text: &str) -> String {
         let Some(origin) = origin else {
             return String::default();
         };
@@ -182,6 +235,14 @@ impl Linker {
             }
             (None, Some(n)) => parts.push(format!("#{n}")),
             _ => {}
+        }
+        let shown = self.work_items_in(text, &origin.work_items);
+        for &id in origin.work_items.difference(&shown) {
+            let label = format!("{WORK_ITEM_PREFIX}{id}");
+            match self.work_item_url(id) {
+                Some(url) => parts.push(format!("[{label}]({url})")),
+                None => parts.push(label),
+            }
         }
         match &self.repo {
             Some(repo) => parts.push(format!("[{short}]({})", repo.commit_url(&origin.commit))),
@@ -198,6 +259,11 @@ impl Linker {
         if self.rules.is_empty() {
             return text.to_string();
         }
+        self.walk(text, |_| {})
+    }
+
+    /// Links the references in `text`, telling `found` about each one.
+    fn walk(&self, text: &str, mut found: impl FnMut(&Link)) -> String {
         let fenced = crate::changelog::markdown::fenced_lines(text);
         let mut out = String::with_capacity(text.len());
         let mut blocks = Blocks::default();
@@ -206,13 +272,13 @@ impl Linker {
             if skip {
                 out.push_str(line);
             } else {
-                out.push_str(&self.linkify_line(line));
+                out.push_str(&self.linkify_line(line, &mut found));
             }
         }
         out
     }
 
-    fn linkify_line(&self, line: &str) -> String {
+    fn linkify_line(&self, line: &str, found: &mut impl FnMut(&Link)) -> String {
         let bytes = line.as_bytes();
         let mut out = String::with_capacity(line.len());
         let mut state = Inline::default();
@@ -236,6 +302,7 @@ impl Linker {
                 && starts_token(line, i)
                 && let Some(link) = self.link_at(rest)
             {
+                found(&link);
                 out.push_str(&link.markdown);
                 i += link.len;
                 continue;
@@ -255,6 +322,7 @@ impl Linker {
         Some(Link {
             markdown: format!("[{}]({})", &rest[..len], url.replace("{id}", id)),
             len,
+            id: id.to_string(),
         })
     }
 
@@ -275,6 +343,34 @@ impl Linker {
     }
 }
 
+/// Whether `text` has `url` with no more digits after it, so `…/edit/1`
+/// doesn't match `…/edit/12`.
+fn links_to(text: &str, url: &str) -> bool {
+    text.match_indices(url)
+        .any(|(i, _)| !text[i + url.len()..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// How Azure Boards references a work item from any forge's text: `AB#1234`.
+pub const WORK_ITEM_PREFIX: &str = "AB#";
+
+/// The work item ids `text` mentions as one of `prefixes` and digits, by the
+/// rules `linkify` finds references with.
+pub fn mentions(text: &str, prefixes: &[&str]) -> BTreeSet<u64> {
+    let mut rules: Vec<(String, String)> = prefixes
+        .iter()
+        .map(|p| (p.to_string(), String::default()))
+        .collect();
+    rules.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+    let scanner = Linker { repo: None, rules };
+    let mut ids = BTreeSet::new();
+    scanner.walk(text, |link| {
+        if let Ok(id) = link.id.parse() {
+            ids.insert(id);
+        }
+    });
+    ids
+}
+
 /// Whether a reference may start at byte `i`: at the start of the line, or
 /// after a character that can't be part of a word, path, URL or entity, or
 /// escape it (`\#12`).
@@ -292,6 +388,7 @@ fn starts_token(line: &str, i: usize) -> bool {
 struct Link {
     markdown: String,
     len: usize,
+    id: String,
 }
 
 /// Where a scan of one line is: inside code, link text, a link's URL or an
@@ -504,18 +601,22 @@ mod tests {
             commit: "a1b2c3d4e5f6".into(),
             author: "Ada".into(),
             pr: Some(24),
+            work_items: std::collections::BTreeSet::default(),
         };
         assert_eq!(
-            linker(Some("https://github.com/o/r"), &[]).origin_suffix(Some(&origin)),
+            linker(Some("https://github.com/o/r"), &[]).origin_suffix(Some(&origin), ""),
             " ([#24](https://github.com/o/r/pull/24), [a1b2c3d](https://github.com/o/r/commit/a1b2c3d4e5f6))"
         );
         assert_eq!(
-            linker(None, &[]).origin_suffix(Some(&origin)),
+            linker(None, &[]).origin_suffix(Some(&origin), ""),
             " (#24, a1b2c3d)"
         );
         let no_pr = Origin { pr: None, ..origin };
-        assert_eq!(linker(None, &[]).origin_suffix(Some(&no_pr)), " (a1b2c3d)");
-        assert_eq!(linker(None, &[]).origin_suffix(None), "");
+        assert_eq!(
+            linker(None, &[]).origin_suffix(Some(&no_pr), ""),
+            " (a1b2c3d)"
+        );
+        assert_eq!(linker(None, &[]).origin_suffix(None, ""), "");
     }
 
     #[test]
@@ -524,15 +625,136 @@ mod tests {
             commit: "a1b2c3d".into(),
             author: "Ada".into(),
             pr: Some(42),
+            work_items: std::collections::BTreeSet::default(),
         };
         assert_eq!(
-            linker(Some("https://dev.azure.com/o/p/_git/r"), &[]).origin_suffix(Some(&origin)),
+            linker(Some("https://dev.azure.com/o/p/_git/r"), &[]).origin_suffix(Some(&origin), ""),
             " ([!42](https://dev.azure.com/o/p/_git/r/pullrequest/42), [a1b2c3d](https://dev.azure.com/o/p/_git/r/commit/a1b2c3d))"
         );
         assert_eq!(
-            linker(Some("https://gitlab.com/o/r"), &[]).origin_suffix(Some(&origin)),
+            linker(Some("https://gitlab.com/o/r"), &[]).origin_suffix(Some(&origin), ""),
             " ([!42](https://gitlab.com/o/r/-/merge_requests/42), [a1b2c3d](https://gitlab.com/o/r/-/commit/a1b2c3d))"
         );
+    }
+
+    #[test]
+    fn azure_devops_links_hash_and_ab_references_to_work_items() {
+        let l = linker(Some("https://dev.azure.com/o/p/_git/r"), &[]);
+        assert_eq!(
+            l.linkify("Fix #12 and AB#34"),
+            "Fix [#12](https://dev.azure.com/o/_workitems/edit/12) and [AB#34](https://dev.azure.com/o/_workitems/edit/34)"
+        );
+        let own = linker(
+            Some("https://dev.azure.com/o/p/_git/r"),
+            &[("AB#", "https://boards.example/{id}")],
+        );
+        assert_eq!(own.linkify("AB#5"), "[AB#5](https://boards.example/5)");
+        assert_eq!(
+            linker(Some("https://github.com/o/r"), &[]).linkify("AB#5"),
+            "AB#5"
+        );
+    }
+
+    #[test]
+    fn azure_work_items_link_through_the_organization_whatever_their_project() {
+        let page = |repo: &str| linker(Some(repo), &[]).work_item_url(5);
+        assert_eq!(
+            page("https://dev.azure.com/org/Integration%20Platform/_git/Repo"),
+            Some("https://dev.azure.com/org/_workitems/edit/5".into())
+        );
+        assert_eq!(
+            page("git@ssh.dev.azure.com:v3/org/proj/repo"),
+            Some("https://dev.azure.com/org/_workitems/edit/5".into())
+        );
+        assert_eq!(
+            page("https://dev.azure.com/org/_git/repo"),
+            Some("https://dev.azure.com/org/_workitems/edit/5".into())
+        );
+        assert_eq!(
+            page("https://org.visualstudio.com/proj/_git/repo"),
+            Some("https://org.visualstudio.com/_workitems/edit/5".into())
+        );
+    }
+
+    #[test]
+    fn origin_suffix_lists_work_items_after_the_pull_request() {
+        let origin = Origin {
+            commit: "a1b2c3d".into(),
+            author: "Ada".into(),
+            pr: Some(42),
+            work_items: [7, 9].into(),
+        };
+        assert_eq!(
+            linker(Some("https://dev.azure.com/o/p/_git/r"), &[]).origin_suffix(Some(&origin), ""),
+            " ([!42](https://dev.azure.com/o/p/_git/r/pullrequest/42), \
+             [AB#7](https://dev.azure.com/o/_workitems/edit/7), \
+             [AB#9](https://dev.azure.com/o/_workitems/edit/9), \
+             [a1b2c3d](https://dev.azure.com/o/p/_git/r/commit/a1b2c3d))"
+        );
+        assert_eq!(
+            linker(Some("https://github.com/o/r"), &[]).origin_suffix(Some(&origin), ""),
+            " ([#42](https://github.com/o/r/pull/42), AB#7, AB#9, [a1b2c3d](https://github.com/o/r/commit/a1b2c3d))"
+        );
+        assert_eq!(
+            linker(
+                Some("https://github.com/o/r"),
+                &[("AB#", "https://dev.azure.com/o/p/_workitems/edit/{id}")]
+            )
+            .origin_suffix(Some(&origin), ""),
+            " ([#42](https://github.com/o/r/pull/42), \
+             [AB#7](https://dev.azure.com/o/p/_workitems/edit/7), \
+             [AB#9](https://dev.azure.com/o/p/_workitems/edit/9), \
+             [a1b2c3d](https://github.com/o/r/commit/a1b2c3d))"
+        );
+    }
+
+    #[test]
+    fn origin_suffix_leaves_out_work_items_the_entry_already_references() {
+        let origin = Origin {
+            commit: "a1b2c3d".into(),
+            author: "Ada".into(),
+            pr: None,
+            work_items: [12, 13].into(),
+        };
+        let azure = linker(Some("https://dev.azure.com/o/p/_git/r"), &[]);
+        let wi = |n: u32| format!("[AB#{n}](https://dev.azure.com/o/_workitems/edit/{n})");
+        let commit = "[a1b2c3d](https://dev.azure.com/o/p/_git/r/commit/a1b2c3d)";
+        assert_eq!(
+            azure.origin_suffix(Some(&origin), "Fix #12"),
+            format!(" ({}, {commit})", wi(13))
+        );
+        assert_eq!(
+            azure.origin_suffix(Some(&origin), "Fix AB#13 and `AB#12`"),
+            format!(" ({}, {commit})", wi(12))
+        );
+        assert_eq!(
+            azure.origin_suffix(
+                Some(&origin),
+                "Fixes [the crash](https://dev.azure.com/o/Other%20Project/_workitems/edit/12) \
+                 and https://dev.azure.com/o/_workitems/edit/130"
+            ),
+            format!(" ({}, {commit})", wi(13))
+        );
+        assert_eq!(
+            linker(Some("https://github.com/o/r"), &[]).origin_suffix(Some(&origin), "Fix #12"),
+            " (AB#12, AB#13, [a1b2c3d](https://github.com/o/r/commit/a1b2c3d))"
+        );
+    }
+
+    #[test]
+    fn mentions_skip_code_links_and_words() {
+        assert_eq!(
+            mentions(
+                "AB#1, `AB#2`, [AB#3](x), xAB#4, AB#5x, AB#1 and AB#6.",
+                &[WORK_ITEM_PREFIX]
+            ),
+            BTreeSet::from([1, 6])
+        );
+        assert_eq!(
+            mentions("AB#7 and #8, !9", &[WORK_ITEM_PREFIX, "#"]),
+            BTreeSet::from([7, 8])
+        );
+        assert_eq!(mentions("AB#7 and #8", &["#"]), BTreeSet::from([8]));
     }
 
     #[test]

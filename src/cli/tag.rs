@@ -468,14 +468,21 @@ pub(crate) struct TempWorktree {
     pub path: PathBuf,
 }
 
+/// Numbers the worktrees one process makes: two made in the same clock tick
+/// would otherwise share a path.
+static WORKTREES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl TempWorktree {
     pub(crate) fn add(repo_root: &Path, commit: &str) -> anyhow::Result<Self> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
-        let path =
-            std::env::temp_dir().join(format!("changesetter-since-{}-{nanos}", std::process::id()));
+        let n = WORKTREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "changesetter-since-{}-{n}-{nanos}",
+            std::process::id()
+        ));
         let path_str = path.to_string_lossy().into_owned();
         // Hooks off: a post-checkout hook (husky, LFS) has no business in a
         // throwaway checkout, and a failing one would fail the command.

@@ -38,13 +38,14 @@ pub struct Changeset {
     pub origin: Option<Origin>,
 }
 
-/// The commit that added a changeset, and the pull request that brought it
-/// in when the history names one.
+/// The commit that added a changeset, the pull request that brought it in
+/// when the history or the forge names one, and the work items those name.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Origin {
     pub commit: String,
     pub author: String,
     pub pr: Option<u64>,
+    pub work_items: std::collections::BTreeSet<u64>,
 }
 
 #[cfg(test)]
