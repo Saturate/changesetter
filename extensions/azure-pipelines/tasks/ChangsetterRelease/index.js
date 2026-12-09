@@ -1,5 +1,5 @@
 const tl = require("azure-pipelines-task-lib/task");
-const { execSync, execFile, execFileSync, spawnSync } = require("child_process");
+const { execSync, execFile, spawnSync } = require("child_process");
 const path = require("path");
 // prepare.js copies shared/ into each task, since Azure Pipelines ships every
 // task folder on its own.
@@ -7,6 +7,55 @@ const { install } = require("./shared/install");
 
 function exec(cmd) {
   return execSync(cmd, { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
+}
+
+// What git says, before sending anything, when the remote doesn't advertise
+// atomic pushes, as Azure Repos doesn't. LC_ALL=C keeps it in English.
+const NO_ATOMIC_PUSH = "does not support --atomic push";
+
+function git(args) {
+  // No shell: a tag name can hold `$` or backticks, which git allows.
+  return spawnSync("git", args, { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } });
+}
+
+function check(run, what) {
+  if (run.error) throw run.error;
+  if (run.status !== 0) throw new Error(`${what} failed: ${(run.stderr || "").trim()}`);
+  if (run.stdout) process.stdout.write(run.stdout);
+  if (run.stderr) process.stderr.write(run.stderr);
+}
+
+// git stores tags as paths, so origin's `ui` blocks a new `ui/v1.0.1`, and
+// the other way round.
+function blocks(existing, wanted) {
+  return existing === wanted || wanted.startsWith(`${existing}/`) || existing.startsWith(`${wanted}/`);
+}
+
+// One atomic push, so a rejected branch never leaves its tags behind
+// pointing at a commit on no branch. Where the remote has no atomic push:
+// stop if origin already has one of the tags, then the branch, and the tags
+// only once it landed.
+function pushRelease(branchRef, refs) {
+  const atomic = git(["push", "--atomic", "origin", branchRef, ...refs]);
+  if (atomic.status === 0 || !(atomic.stderr || "").includes(NO_ATOMIC_PUSH)) {
+    check(atomic, "git push");
+    return;
+  }
+  console.log("origin doesn't support atomic pushes; pushing the branch, then the tags");
+  if (refs.length > 0) {
+    const listed = git(["ls-remote", "--tags", "--refs", "origin"]);
+    check(listed, "git ls-remote");
+    const names = listed.stdout.split("\n").map((l) => l.split("\t")[1]).filter(Boolean);
+    const taken = names.filter((n) => refs.some((r) => blocks(n, r)));
+    if (taken.length > 0) throw new Error(`Tag already on origin: ${taken.join(", ")}`);
+  }
+  check(git(["push", "origin", branchRef]), "git push");
+  if (refs.length === 0) return;
+  try {
+    check(git(["push", "origin", ...refs]), "git push");
+  } catch (e) {
+    throw new Error(`${e.message}\nThe release commit is on origin without its tags. Once the cause is fixed, run \`changesetter tag --since HEAD^ --push\` on that commit to push them.`);
+  }
 }
 
 async function directRelease(binDir) {
@@ -58,14 +107,11 @@ async function directRelease(binDir) {
     return;
   }
 
-  // --atomic: if the branch moved since checkout, the push is rejected, and
-  // without it the tags still land, pointing at a commit on no branch. The
-  // tags are named because --follow-tags silently skips one the remote
+  // The tags are named because --follow-tags silently skips one the remote
   // already has, and every lightweight tag; named, such a tag rejects the
-  // whole push. The checkout is a detached HEAD, so the branch is named too.
+  // push. The checkout is a detached HEAD, so the branch is named too.
   const refs = releases.filter((r) => r.tag).map((r) => `refs/tags/${r.tag}`);
-  // No shell: a tag name can hold `$` or backticks, which git allows.
-  execFileSync("git", ["push", "--atomic", "origin", `HEAD:${branch}`, ...refs], { stdio: "inherit" });
+  pushRelease(`HEAD:${branch}`, refs);
 
   if (releases.length === 0) {
     tl.setVariable("released", "false");
