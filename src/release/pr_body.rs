@@ -525,7 +525,7 @@ mod tests {
     fn a_package_whose_own_entries_are_empty_shows_its_dependency_list() {
         let list = "#### Updated dependencies\n\n- @d/ui@1.0.1";
         let mut own_empty = release("@d/web", "1.0.0", "1.0.1", list, &["web"]);
-        own_empty.pr_text = String::new();
+        own_empty.pr_text = String::default();
         let body = super::render(
             &plan(vec![own_empty], &[]),
             &Body::sections(Forge::GitHub, GITHUB_LIMIT),

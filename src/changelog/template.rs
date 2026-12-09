@@ -130,7 +130,7 @@ pub fn apply(plan: &mut ReleasePlan, inputs: &Inputs) -> anyhow::Result<()> {
             None => text.clone(),
             // Only the list: the version PR gives this release no details
             // section, so there's nothing to render.
-            Some(own) if own.is_empty() => String::new(),
+            Some(own) if own.is_empty() => String::default(),
             Some(own) => {
                 let own = PlannedRelease {
                     entries: own,
