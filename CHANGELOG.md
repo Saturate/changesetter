@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.15.1, 0.2.1, 0.2.1 - 2026-12-09
+
+### changesetter
+
+`tag --push` and `version-pr` push tags to Azure Repos again: Azure Repos has no atomic push, so the tags now go in a plain push there
+
+### changesetter-azure-pipelines
+
+The release task pushes to Azure Repos again: Azure Repos has no atomic push, so the task checks origin for the tags, then pushes the release commit, then its tags
+
+### changesetter-release-task
+
+The release task pushes to Azure Repos again: Azure Repos has no atomic push, so the task checks origin for the tags, then pushes the release commit, then its tags
+
 ## 0.15.0 - 2026-12-09
 
 ### changesetter
