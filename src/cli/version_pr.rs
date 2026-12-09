@@ -583,6 +583,9 @@ mod tests {
         /// Answers `prs_merged_as` with this number for every commit asked.
         merged_as: Option<u64>,
         fail_merged_as: bool,
+        /// Answers `work_items_of` for the pull requests it has.
+        work_items: std::collections::HashMap<u64, std::collections::BTreeSet<u64>>,
+        fail_work_items: bool,
         calls: RefCell<Vec<String>>,
         published: RefCell<Vec<ReleaseInfo>>,
         bodies: RefCell<Vec<String>>,
@@ -640,6 +643,23 @@ mod tests {
                 .merged_as
                 .map(|n| commits.iter().map(|c| (c.clone(), n)).collect())
                 .unwrap_or_default())
+        }
+        fn work_items_of(
+            &self,
+            prs: &[u64],
+        ) -> anyhow::Result<Option<std::collections::HashMap<u64, std::collections::BTreeSet<u64>>>>
+        {
+            self.calls
+                .borrow_mut()
+                .push(format!("work_items_of {prs:?}"));
+            if self.fail_work_items {
+                anyhow::bail!("Pull request lookup failed: HTTP 401");
+            }
+            Ok(Some(
+                prs.iter()
+                    .filter_map(|n| Some((*n, self.work_items.get(n)?.clone())))
+                    .collect(),
+            ))
         }
         fn body_limit(&self) -> usize {
             crate::release::pr_body::AZURE_LIMIT
@@ -1199,6 +1219,81 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(asked, ["prs_merged_as 1"]);
+    }
+
+    fn commit_work_items_template(r: &Repo) {
+        commit_config(
+            r,
+            "[version_pr]\ntemplate_file = \"pr.md.j2\"\n",
+            &[
+                (
+                    "pr.md.j2",
+                    "{% for r in releases %}{{ r.name }}={% for e in r.entries %}{{ e.work_items|map(attribute='id')|join(',') }}{% endfor %};{% endfor %}",
+                ),
+                (
+                    ".changeset/admin.md",
+                    "---\n\"@d/admin\": patch\n---\n\nFixed the login.\n",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn each_pull_request_adds_the_work_items_the_forge_links_to_it() {
+        let r = repo(true);
+        commit_work_items_template(&r);
+        sh(
+            &r.work,
+            &["commit", "--amend", "-q", "-m", "Fixed the login AB#55"],
+        );
+        let forge = FakeForge {
+            merged_as: Some(42),
+            work_items: [(42, [100, 101].into()), (7, [200].into())].into(),
+            ..FakeForge::default()
+        };
+        run_with(&r.work, &args(), &forge).unwrap();
+        assert_eq!(
+            forge.bodies.borrow()[0],
+            "@d/admin=55,100,101;@d/ui=200;@d/web=;"
+        );
+        let asked: Vec<String> = forge
+            .calls
+            .borrow()
+            .iter()
+            .filter(|c| c.starts_with("work_items_of"))
+            .cloned()
+            .collect();
+        assert_eq!(asked, ["work_items_of [7, 42]"]);
+    }
+
+    #[test]
+    fn a_failed_work_item_lookup_still_opens_the_version_pr() {
+        let r = repo(true);
+        commit_work_items_template(&r);
+        let forge = FakeForge {
+            merged_as: Some(42),
+            fail_work_items: true,
+            ..FakeForge::default()
+        };
+        run_with(&r.work, &args(), &forge).unwrap();
+        assert_eq!(forge.bodies.borrow()[0], "@d/admin=;@d/ui=;@d/web=;");
+    }
+
+    #[test]
+    fn a_failed_work_item_lookup_keeps_those_the_commit_message_names() {
+        let r = repo(true);
+        commit_work_items_template(&r);
+        sh(
+            &r.work,
+            &["commit", "--amend", "-q", "-m", "Fixed the login AB#55"],
+        );
+        let forge = FakeForge {
+            merged_as: Some(42),
+            fail_work_items: true,
+            ..FakeForge::default()
+        };
+        run_with(&r.work, &args(), &forge).unwrap();
+        assert_eq!(forge.bodies.borrow()[0], "@d/admin=55;@d/ui=;@d/web=;");
     }
 
     #[test]

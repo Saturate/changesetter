@@ -3,7 +3,7 @@
 //! from local git, so it needs the history (`fetch-depth: 0` in CI); a
 //! changeset with no commit yet, or a shallow clone, simply has no origin.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use crate::changeset::types::{Changeset, Origin};
@@ -38,6 +38,23 @@ pub fn pr_number(subject: &str, body: &str) -> Option<u64> {
     body.lines()
         .filter_map(|l| l.trim().strip_prefix("See merge request "))
         .find_map(|r| r.rsplit_once('!').and_then(|(_, n)| digits(n)))
+}
+
+/// The line Azure DevOps ends a pull request's merge message with when work
+/// items are linked to it.
+const RELATED_WORK_ITEMS: &str = "Related work items:";
+
+/// The work items a commit message names: `AB#1234` anywhere, and the `#1234`
+/// on Azure DevOps' "Related work items: #1234, #5678" line.
+pub fn work_items_in_message(message: &str) -> BTreeSet<u64> {
+    use crate::changelog::links::{WORK_ITEM_PREFIX, mentions};
+    let mut ids = mentions(message, &[WORK_ITEM_PREFIX]);
+    for line in message.lines() {
+        if let Some(list) = line.trim_start().strip_prefix(RELATED_WORK_ITEMS) {
+            ids.extend(mentions(list, &["#"]));
+        }
+    }
+    ids
 }
 
 struct Added {
@@ -163,7 +180,8 @@ impl History<'_> {
         crate::git::run_git(self.repo_root, args)
     }
 
-    /// The pull request that brought `commit` onto `tip`'s first-parent line.
+    /// The pull request that brought `commit` onto `tip`'s first-parent line,
+    /// with the message of the merge that names it.
     /// That's the oldest commit on the line with `commit` in its history (a
     /// merge), unless `commit` is on the line itself. The merge's own branch
     /// is searched first, so a feature merged into develop and develop into
@@ -174,7 +192,7 @@ impl History<'_> {
         commit: &str,
         descendants: &HashSet<String>,
         depth: usize,
-    ) -> anyhow::Result<Option<u64>> {
+    ) -> anyhow::Result<Option<(u64, String)>> {
         let line = self.first_parent_line(tip)?;
         if line.iter().any(|c| c == commit) {
             return Ok(None);
@@ -201,7 +219,7 @@ impl History<'_> {
             .git(&["log", "-1", "--no-show-signature", &format, &merge])?
             .unwrap_or_default();
         let (subject, body) = message.split_once(FIELD).unwrap_or((&message, ""));
-        Ok(pr_number(subject, body))
+        Ok(pr_number(subject, body).map(|n| (n, format!("{subject}\n\n{body}"))))
     }
 
     /// Every commit between `commit` and HEAD that has `commit` in its history.
@@ -226,7 +244,7 @@ pub fn annotate(repo_root: &Path, dir: &str, changesets: &mut [Changeset]) -> an
         repo_root,
         lines: HashMap::new(),
     };
-    let mut merges: BTreeMap<String, Option<u64>> = BTreeMap::new();
+    let mut merges: BTreeMap<String, Option<(u64, String)>> = BTreeMap::new();
     for cs in changesets.iter_mut() {
         let Some(name) = &cs.filename else {
             continue;
@@ -238,22 +256,26 @@ pub fn annotate(repo_root: &Path, dir: &str, changesets: &mut [Changeset]) -> an
         let Some(a) = added_commit(repo_root, &path, &boundary)? else {
             continue;
         };
+        let mut work_items = work_items_in_message(&format!("{}\n\n{}", a.subject, a.body));
         let pr = match pr_number(&a.subject, &a.body) {
             Some(n) => Some(n),
-            None => match merges.get(&a.commit) {
-                Some(n) => *n,
-                None => {
+            None => {
+                if !merges.contains_key(&a.commit) {
                     let descendants = history.descendants(&a.commit)?;
-                    let n = history.merged_by("HEAD", &a.commit, &descendants, MERGE_DEPTH)?;
-                    merges.insert(a.commit.clone(), n);
-                    n
+                    let merge = history.merged_by("HEAD", &a.commit, &descendants, MERGE_DEPTH)?;
+                    merges.insert(a.commit.clone(), merge);
                 }
-            },
+                merges[&a.commit].as_ref().map(|(n, message)| {
+                    work_items.extend(work_items_in_message(message));
+                    *n
+                })
+            }
         };
         cs.origin = Some(Origin {
             commit: a.commit.clone(),
             author: a.author.clone(),
             pr,
+            work_items,
         });
     }
     Ok(())
@@ -276,6 +298,15 @@ mod tests {
         assert_eq!(pr_number("Fix (see #24 for context)", ""), None);
         assert_eq!(pr_number("Fix the thing", ""), None);
         assert_eq!(pr_number("Fix (#)", ""), None);
+    }
+
+    #[test]
+    fn work_items_from_commit_messages() {
+        assert_eq!(
+            work_items_in_message("Merged PR 12: Fix\n\nDoes AB#5.\n\nRelated work items: #7, #3"),
+            BTreeSet::from([3, 5, 7])
+        );
+        assert_eq!(work_items_in_message("Fix #4 (#12)"), BTreeSet::new());
     }
 
     fn git(dir: &Path, args: &[&str]) {
@@ -314,6 +345,40 @@ mod tests {
         std::fs::write(path, "---\nx: patch\n---\n\nFix\n").unwrap();
         git(dir, &["add", "-A"]);
         git(dir, &["commit", "-qm", message]);
+    }
+
+    #[test]
+    fn work_items_come_from_the_commit_and_the_merge_naming_the_pr() {
+        let dir = repo();
+        let d = dir.path();
+        add(d, "squashed", "Merged PR 7: Fix\n\nRelated work items: #70");
+        git(d, &["checkout", "-qb", "feature"]);
+        add(d, "merged", "add changeset for AB#2");
+        git(d, &["checkout", "-q", "main"]);
+        git(
+            d,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "feature",
+                "-m",
+                "Merged PR 9: Feature\n\nRelated work items: #11, #2",
+            ],
+        );
+        add(d, "direct", "add changeset on main");
+
+        let mut changesets = vec![
+            changeset("squashed"),
+            changeset("merged"),
+            changeset("direct"),
+        ];
+        annotate(d, ".changeset", &mut changesets).unwrap();
+
+        let items = |i: usize| changesets[i].origin.as_ref().unwrap().work_items.clone();
+        assert_eq!(items(0), BTreeSet::from([70]));
+        assert_eq!(items(1), BTreeSet::from([2, 11]));
+        assert_eq!(items(2), BTreeSet::new());
     }
 
     #[test]

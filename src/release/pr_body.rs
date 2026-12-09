@@ -124,6 +124,7 @@ pub struct EntryContext {
     pub group: Option<String>,
     pub pr: Option<u64>,
     pub pr_url: Option<String>,
+    pub work_items: Vec<crate::template::WorkItem>,
     pub commit: Option<String>,
     pub commit_url: Option<String>,
     pub author: Option<String>,
@@ -149,6 +150,7 @@ fn entry_context(e: &ReleaseEntry, config: &Config, linker: Option<&Linker>) -> 
         group: e.group.clone(),
         pr,
         pr_url: repo.zip(pr).map(|(r, n)| r.pr_url(n)),
+        work_items: crate::template::work_items(origin, linker),
         commit: origin.map(|o| o.commit.clone()),
         commit_url: repo.zip(origin).map(|(r, o)| r.commit_url(&o.commit)),
         author: origin.map(|o| o.author.clone()),
@@ -652,6 +654,7 @@ mod tests {
                 commit: "abc".into(),
                 author: "Ada".into(),
                 pr,
+                work_items: Default::default(),
             });
         }
         let body = custom(
@@ -672,6 +675,7 @@ mod tests {
                 commit: format!("{n:07}"),
                 author: "Ada".into(),
                 pr: Some(*n),
+                work_items: Default::default(),
             });
         }
         r

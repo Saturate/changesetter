@@ -396,6 +396,7 @@ fn read_changesets(
         )?;
         if let Some(forge) = opts.pr_lookup {
             fill_prs_from_forge(forge, &mut changesets);
+            fill_work_items_from_forge(forge, &mut changesets);
         }
     }
     Ok(changesets)
@@ -432,6 +433,50 @@ fn fill_prs_from_forge(
     for origin in changesets.iter_mut().filter_map(|c| c.origin.as_mut()) {
         if origin.pr.is_none() {
             origin.pr = prs.get(&origin.commit.to_lowercase()).copied();
+        }
+    }
+}
+
+/// Adds the work items each changeset's pull request is linked to or names.
+/// A failed lookup only warns, keeping those the commit messages name.
+fn fill_work_items_from_forge(
+    forge: &dyn crate::forge::Forge,
+    changesets: &mut [crate::changeset::types::Changeset],
+) {
+    let mut prs: Vec<u64> = changesets
+        .iter()
+        .filter_map(|c| c.origin.as_ref()?.pr)
+        .collect();
+    prs.sort_unstable();
+    prs.dedup();
+    if prs.is_empty() {
+        return;
+    }
+    let found = match forge.work_items_of(&prs) {
+        Ok(Some(found)) => found,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!(
+                "warning: couldn't look up the work items of {} pull request(s), so only those named in commit messages are listed: {e:#}",
+                prs.len()
+            );
+            return;
+        }
+    };
+    let missing: Vec<String> = prs
+        .iter()
+        .filter(|n| !found.contains_key(n))
+        .map(u64::to_string)
+        .collect();
+    if !missing.is_empty() {
+        eprintln!(
+            "warning: the forge has no pull request {}, so its work items come only from commit messages",
+            missing.join(", ")
+        );
+    }
+    for origin in changesets.iter_mut().filter_map(|c| c.origin.as_mut()) {
+        if let Some(ids) = origin.pr.and_then(|n| found.get(&n)) {
+            origin.work_items.extend(ids);
         }
     }
 }

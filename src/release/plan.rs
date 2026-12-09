@@ -215,7 +215,7 @@ impl ReleaseEntry {
             // `body` is the raw text with its headings demoted, as everywhere
             // else; it isn't prefixed in a grouped changelog.
             let raw = linker.map_or_else(|| self.body.clone(), |l| l.linkify(&self.body));
-            let suffix = linker.map(|l| l.origin_suffix(self.origin.as_ref()));
+            let suffix = linker.map(|l| l.origin_suffix(self.origin.as_ref(), &self.body));
             let head = groups::render_item("", "", scope.as_deref());
             let nested: Vec<String> = raw
                 .trim()
@@ -238,8 +238,8 @@ impl ReleaseEntry {
         let Some(linker) = linker else {
             return item;
         };
+        let suffix = linker.origin_suffix(self.origin.as_ref(), &item);
         let item = linker.linkify(&item);
-        let suffix = linker.origin_suffix(self.origin.as_ref());
         match item.split_once('\n') {
             Some((first, rest)) => format!("{first}{suffix}\n{rest}"),
             None => format!("{item}{suffix}"),
@@ -823,6 +823,7 @@ impl ReleaseEntry {
             "commit": self.origin.as_ref().map(|o| &o.commit),
             "author": self.origin.as_ref().map(|o| &o.author),
             "pr": self.origin.as_ref().and_then(|o| o.pr),
+            "work_items": self.origin.as_ref().map(|o| &o.work_items),
             "from": self.inherited_from,
         })
     }
@@ -842,6 +843,7 @@ impl NoneEntry {
             "commit": self.origin.as_ref().map(|o| &o.commit),
             "author": self.origin.as_ref().map(|o| &o.author),
             "pr": self.origin.as_ref().and_then(|o| o.pr),
+            "work_items": self.origin.as_ref().map(|o| &o.work_items),
             "title": self.title,
             "body": self.body,
         })
@@ -1659,6 +1661,7 @@ mod tests {
             commit: "a1b2c3d4e5f60718".into(),
             author: "Ada".into(),
             pr,
+            work_items: Default::default(),
         });
         cs
     }
@@ -1688,6 +1691,7 @@ mod tests {
         );
         let json = plan.releases[0].entries[0].to_json();
         assert_eq!(json["pr"], 24);
+        assert_eq!(json["work_items"], serde_json::json!([]));
         assert_eq!(json["commit"], "a1b2c3d4e5f60718");
         assert_eq!(json["author"], "Ada");
         assert_eq!(
