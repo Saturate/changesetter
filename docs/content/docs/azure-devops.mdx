@@ -157,7 +157,15 @@ steps:
       echo "$OUTPUT" | jq .
       # Name the tags: --follow-tags skips one the remote already has.
       # Tag names can't contain spaces, so word splitting is safe here.
-      git push --atomic origin HEAD:main $(echo "$OUTPUT" | jq -r '.releases[].tag // empty | "refs/tags/" + .')
+      TAGS=$(echo "$OUTPUT" | jq -r '.releases[].tag // empty | "refs/tags/" + .')
+      # Azure Repos has no atomic push, so check the tags first, then push
+      # the branch, and the tags only once it landed.
+      if [ -n "$TAGS" ]; then
+        FOUND=$(git ls-remote origin $TAGS)
+        if [ -n "$FOUND" ]; then echo "Tag already on origin: $FOUND"; exit 1; fi
+      fi
+      git push origin HEAD:main
+      if [ -n "$TAGS" ]; then git push origin $TAGS; fi
     displayName: Release
 ```
 
@@ -208,7 +216,7 @@ steps:
 `changesetter version-pr` does the whole loop, reading `SYSTEM_ACCESSTOKEN`, `SYSTEM_COLLECTIONURI`, `SYSTEM_TEAMPROJECT`, `BUILD_REPOSITORY_ID` and `BUILD_SOURCEVERSION` from the job. Only the token has to be mapped in with `env:`; Azure Pipelines doesn't expose it otherwise.
 
 1. It asks Azure DevOps whether the commit being built is the merge commit of a completed `changesetter/version-packages` PR. It matches by merge commit, because the newest completed version PR stays completed forever and an active PR's merge commit is the test merge its PR validation builds run on. A failed API call fails the step instead of looking like "not a version PR".
-2. If it is, it runs [`tag --since <merge target> --push`](/cli#changesetter-tag): every package whose version the merge changed gets its tag, minus `[tag] skip`, pushed in one atomic push. The merge target comes from the PR, and is fetched when the checkout is shallow.
+2. If it is, it runs [`tag --since <merge target> --push`](/cli#changesetter-tag): every package whose version the merge changed gets its tag, minus `[tag] skip`. Azure Repos has no atomic push, so the tags go in one plain push; if one doesn't make it, rerunning the job pushes the rest. The merge target comes from the PR, and is fetched when the checkout is shallow.
 3. If changesets are pending (also right after a release, since changesets can land while the version PR is open), it runs `version` in a temporary worktree of HEAD, commits the result, force-pushes it as `changesetter/version-packages` and creates or updates the version PR. The build's own checkout isn't touched, so uncommitted changes and downloaded files in it never reach the version PR, and a failed bump leaves it as it was. `post_bump` hooks run in that worktree, which has no `node_modules` or other ignored files, so a hook needs to install what it uses (`pnpm install --lockfile-only` works). They run without `SYSTEM_ACCESSTOKEN`, and their output goes to the log. Git hooks don't run there. Only the version branch is pushed, so `main` stays protected.
 
 The version PR's description is a changelog preview: one section per package with its version change and the entries as they go into its changelog, without the "Updated dependencies" list (packages whose entries are identical share a section), packages bumped only by a dependency cascade on one line each, and none-bump notes listed by title. Azure DevOps caps descriptions at 4000 characters, so sections are dropped from the end when needed and a note names the packages left out.

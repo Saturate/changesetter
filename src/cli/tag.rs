@@ -217,14 +217,11 @@ pub fn run_in(repo_root: &Path, args: &TagArgs) -> anyhow::Result<Vec<TagResult>
     }
 
     if args.push && !created.is_empty() {
-        let mut push_args = vec![
-            "push".to_string(),
-            "--atomic".to_string(),
-            args.remote.clone(),
-        ];
-        push_args.extend(created.iter().map(|r| format!("refs/tags/{}", r.tag)));
-        let push_args: Vec<&str> = push_args.iter().map(String::as_str).collect();
-        run_checked(repo_root, &push_args)?;
+        let refs: Vec<String> = created
+            .iter()
+            .map(|r| format!("refs/tags/{}", r.tag))
+            .collect();
+        push_tags(repo_root, &args.remote, &refs)?;
         eprintln!("Pushed {} tag(s) to {}", created.len(), args.remote);
     }
 
@@ -293,9 +290,45 @@ fn package_subsection(section: &str, name: &str) -> Option<String> {
     (!body.is_empty()).then_some(body)
 }
 
+/// What git says, before sending anything, when the remote doesn't
+/// advertise atomic pushes. Azure Repos is such a remote.
+const NO_ATOMIC_PUSH: &str = "does not support --atomic push";
+
+/// One atomic push where the remote supports it, so a rejected tag leaves
+/// the remote as it was. Otherwise a plain push: a rerun checks the remote
+/// and creates only the tags that didn't make it.
+fn push_tags(repo_root: &Path, remote: &str, refs: &[String]) -> anyhow::Result<()> {
+    let push = |atomic: bool| {
+        let mut push_args = vec!["push"];
+        if atomic {
+            push_args.push("--atomic");
+        }
+        push_args.push(remote);
+        push_args.extend(refs.iter().map(String::as_str));
+        // The C locale keeps NO_ATOMIC_PUSH in English on a translated git.
+        run_checked_with(repo_root, &push_args, &[("LC_ALL", "C")])
+    };
+    match push(true) {
+        Err(e) if e.to_string().contains(NO_ATOMIC_PUSH) => {
+            eprintln!("{remote} doesn't support atomic pushes; pushing the tags without it");
+            push(false).map(drop)
+        }
+        other => other.map(drop),
+    }
+}
+
 fn run_checked(repo_root: &Path, args: &[&str]) -> anyhow::Result<String> {
+    run_checked_with(repo_root, args, &[])
+}
+
+fn run_checked_with(
+    repo_root: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> anyhow::Result<String> {
     let output = std::process::Command::new("git")
         .args(args)
+        .envs(envs.iter().copied())
         .current_dir(repo_root)
         .output()
         .map_err(|_| crate::errors::ChangesetterError::GitNotFound)?;
@@ -686,6 +719,27 @@ mod tests {
 
         let again = run_in(dir.path(), &a).unwrap();
         assert!(!again[0].created);
+    }
+
+    #[test]
+    fn push_falls_back_to_a_plain_push_when_the_remote_has_no_atomic_push() {
+        let (dir, base, head) = monorepo();
+        let remote = tempfile::tempdir().unwrap();
+        git(remote.path(), &["init", "-q", "--bare"]);
+        git(
+            remote.path(),
+            &["config", "receive.advertiseAtomic", "false"],
+        );
+        let remote_path = remote.path().to_string_lossy().into_owned();
+        git(dir.path(), &["remote", "add", "origin", &remote_path]);
+        git(dir.path(), &["push", "-q", "origin", "main"]);
+
+        let mut a = args(Some(&base));
+        a.push = true;
+        let results = run_in(dir.path(), &a).unwrap();
+        assert!(results[0].created);
+        let remote_tag = git(remote.path(), &["rev-parse", "@s/web@v1.0.1^{commit}"]);
+        assert_eq!(remote_tag, head);
     }
 
     #[test]

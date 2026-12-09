@@ -413,6 +413,44 @@ const methods = () => state.calls.map((c) => `${c.method} ${new URL(c.url).pathn
     assert.strictEqual(remoteTags(r).split("\n").length, 1);
   });
 
+  await scenario("direct release, origin without atomic push: pushes the commit and its tag", () => {
+    const r = makeRepo("direct-no-atomic", { version: "1.1.0", changesets: ["feat-z"] });
+    sh("git config receive.advertiseAtomic false", r.origin);
+    state.versionPr = false;
+    state.handler = () => { throw new Error("direct mode calls no API"); };
+    return { ...r, vars: { "Build.SourceBranch": "refs/heads/main" } };
+  }, (r) => {
+    assert.strictEqual(state.result.r, 0, state.result.m);
+    assert.match(remoteTags(r), /refs\/tags\/v1\.2\.0/);
+    assert.strictEqual(sh("git rev-parse origin/main", r.work), sh("git rev-parse HEAD", r.work));
+  });
+
+  await scenario("direct release, origin without atomic push, tag only on origin: origin untouched", () => {
+    const r = makeRepo("direct-no-atomic-clash", { version: "1.1.0", changesets: ["feat-z"] });
+    sh("git config receive.advertiseAtomic false", r.origin);
+    sh(`git tag -a v1.2.0 -m old ${r.base} && git push -q origin v1.2.0 && git tag -d v1.2.0`, r.work);
+    state.versionPr = false;
+    state.handler = () => { throw new Error("direct mode calls no API"); };
+    return { ...r, vars: { "Build.SourceBranch": "refs/heads/main" } };
+  }, (r) => {
+    assert.strictEqual(state.result.r, 2);
+    assert.match(state.result.m, /Tag already on origin: refs\/tags\/v1\.2\.0/);
+    assert.strictEqual(sh("git ls-remote origin refs/heads/main", r.work).split("\t")[0], r.head);
+  });
+
+  await scenario("direct release, origin without atomic push, a tag on origin in the path's way: origin untouched", () => {
+    const r = makeRepo("direct-no-atomic-path", { version: "1.1.0", changesets: ["feat-z"] });
+    sh("git config receive.advertiseAtomic false", r.origin);
+    sh(`git tag v1.2.0/old ${r.base} && git push -q origin v1.2.0/old && git tag -d v1.2.0/old`, r.work);
+    state.versionPr = false;
+    state.handler = () => { throw new Error("direct mode calls no API"); };
+    return { ...r, vars: { "Build.SourceBranch": "refs/heads/main" } };
+  }, (r) => {
+    assert.strictEqual(state.result.r, 2);
+    assert.match(state.result.m, /Tag already on origin: refs\/tags\/v1\.2\.0\/old/);
+    assert.strictEqual(sh("git ls-remote origin refs/heads/main", r.work).split("\t")[0], r.head);
+  });
+
   await scenario("direct release fails: task fails with the CLI's error", () => {
     const r = makeRepo("direct-local-clash", { version: "1.1.0", changesets: ["feat-z"] });
     sh("git tag v1.2.0", r.work);
