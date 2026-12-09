@@ -260,12 +260,13 @@ fn detail_groups(plan: &ReleasePlan, body: &Body) -> Vec<Vec<usize>> {
 /// the least important `priority` group first. Releases no glob matches rank after every group.
 /// A group shared across priorities ranks with its most important member.
 fn cut_order(plan: &ReleasePlan, body: &Body) -> Vec<Vec<usize>> {
+    let unmatched = body.priority.len();
     let rank = |i: usize| {
         let r = &plan.releases[i];
         body.priority
             .iter()
             .position(|p| matches_any(std::slice::from_ref(p), r, body.root))
-            .unwrap_or(body.priority.len())
+            .unwrap_or(unmatched)
     };
     let mut groups = detail_groups(plan, body);
     groups.sort_by_key(|members| members.iter().map(|&i| rank(i)).min());
