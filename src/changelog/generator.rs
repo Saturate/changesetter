@@ -79,7 +79,7 @@ fn release_section(
     if plan.releases.is_empty() {
         return None;
     }
-    let mut output = String::new();
+    let mut output = String::default();
     if is_monorepo && !config.per_package {
         let versions: Vec<String> = plan
             .releases
