@@ -198,7 +198,7 @@ impl Linker {
     }
 
     /// Which of `ids` `text` references: `AB#12`, `#12` where it links to
-    /// the same place, or a link to the work item's page.
+    /// the same place, or a link to the work item's page, in any project.
     fn work_items_in(&self, text: &str, ids: &BTreeSet<u64>) -> BTreeSet<u64> {
         let url = |prefix: &str| self.rules.iter().find(|(p, _)| p == prefix).map(|(_, u)| u);
         let mut prefixes = vec![WORK_ITEM_PREFIX];
@@ -209,6 +209,7 @@ impl Linker {
         shown.extend(ids.iter().filter(|&&id| {
             self.work_item_url(id)
                 .is_some_and(|page| links_to(text, &page))
+                || links_to(text, &format!("/_workitems/edit/{id}"))
         }));
         shown
     }
@@ -729,7 +730,7 @@ mod tests {
         assert_eq!(
             azure.origin_suffix(
                 Some(&origin),
-                "Fixes [the crash](https://dev.azure.com/o/_workitems/edit/12) \
+                "Fixes [the crash](https://dev.azure.com/o/Other%20Project/_workitems/edit/12) \
                  and https://dev.azure.com/o/_workitems/edit/130"
             ),
             format!(" ({}, {commit})", wi(13))
