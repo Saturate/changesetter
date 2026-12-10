@@ -28,16 +28,15 @@ impl DotnetAdapter {
         Some(content[start..end].trim().to_string())
     }
 
+    /// `AssemblyName` comes first so a project that sets both keeps the
+    /// name changesets and tags already use.
     fn package_name_from_csproj(content: &str, csproj_path: &Path) -> String {
-        if let Some(name) = Self::extract_xml_element(content, "PackageId")
-            && !name.is_empty()
-        {
-            return name;
-        }
-        if let Some(name) = Self::extract_xml_element(content, "AssemblyName")
-            && !name.is_empty()
-        {
-            return name;
+        for property in ["AssemblyName", "PackageId"] {
+            if let Some(name) = Self::extract_xml_element(content, property)
+                && !name.is_empty()
+            {
+                return name;
+            }
         }
         csproj_path
             .file_stem()
@@ -346,7 +345,6 @@ mod tests {
     </PackageReference>
   </ItemGroup>
   <PropertyGroup Label="Package">
-    <AssemblyName>Acme.App.Core</AssemblyName>
     <PackageId>Acme.App</PackageId>
     <Version>2.3.4</Version>
   </PropertyGroup>
@@ -373,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn package_id_wins_over_assembly_name() {
+    fn assembly_name_wins_over_package_id() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("App.csproj"),
@@ -382,7 +380,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             DotnetAdapter.detect(dir.path()).unwrap().unwrap().name,
-            "Pkg"
+            "Asm"
         );
     }
 }
