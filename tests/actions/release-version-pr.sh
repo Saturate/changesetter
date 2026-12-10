@@ -180,6 +180,17 @@ check "released and version PR opened" '[ "$(out 2 released)" = true ] && [ "$(r
 echo "U3: a release branch names its base"
 BASE=feature GITHUB_REF=refs/heads/feature REF_NAME=feature run_steps 3
 check "the run for the base branch isn't skipped" '! grep -q "does nothing" "$FX/log-3" && ! grep -q "version-pr failed" "$FX/log-3"'
+echo "U4: base written as a full ref"
+BASE=refs/heads/feature GITHUB_REF=refs/heads/feature REF_NAME=feature run_steps 4
+check "the run for the base branch isn't skipped" '! grep -q "does nothing" "$FX/log-4" && ! grep -q "version-pr failed" "$FX/log-4"'
+echo "U5: a push to another branch warns"
+GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/feature REF_NAME=feature run_steps 5
+check "the skip is a warning naming the base input" 'grep -q "::warning::Version PR mode runs only for pushes to main" "$FX/log-5" && grep -q "Set the base input" "$FX/log-5"'
+echo "U6: origin's HEAD can't be read"
+git remote set-url origin "$FX/missing.git"
+GITHUB_REF=refs/heads/main run_steps 6
+git remote set-url origin "$O"
+check "the step fails asking for the base input" 'grep -q "set the base input" "$FX/log-6" && grep -q "version-pr failed" "$FX/log-6"'
 
 echo "G: API failure fails the step"
 new_repo g; M=$(version_pr_merge 1.1.0); label_merge "$M"

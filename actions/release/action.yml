@@ -228,8 +228,9 @@ runs:
         # Events without the repository in their payload, such as schedule,
         # leave the default empty: origin's HEAD names the default branch.
         if [ -z "${BASE:-}" ]; then
-          BASE=$(git ls-remote --symref origin HEAD | awk '/^ref:/ { sub("refs/heads/", "", $2); b = $2 } END { print b }')
+          BASE=$(git ls-remote --symref origin HEAD | awk '/^ref:/ { sub("refs/heads/", "", $2); b = $2 } END { print b }') || BASE=""
         fi
+        BASE="${BASE#refs/heads/}"
         if [ -z "$BASE" ]; then
           echo "::error::Couldn't tell the repository's default branch; set the base input"
           exit 1
@@ -238,7 +239,11 @@ runs:
         # feature branch or a merge queue run builds unmerged code, which
         # must not reach the version PR. The CLI checks this too.
         if [ -n "${GITHUB_REF:-}" ] && [ "$GITHUB_REF" != "refs/heads/${BASE}" ]; then
-          echo "::notice::Version PR mode runs only for pushes to ${BASE}; this run is for ${GITHUB_REF}, so it does nothing."
+          # A push trigger on another branch is almost always a release
+          # branch workflow that hasn't set base, so make it visible.
+          level=notice
+          [ "${GITHUB_EVENT_NAME:-}" = "push" ] && level=warning
+          echo "::${level}::Version PR mode runs only for pushes to ${BASE}; this run is for ${GITHUB_REF}, so it does nothing. Set the base input to release from another branch."
           echo "released=false" >> "$GITHUB_OUTPUT"
           exit 0
         fi
