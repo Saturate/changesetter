@@ -2,6 +2,7 @@ use std::path::Path;
 
 use crate::errors::ChangesetterError;
 use crate::package::adapter::{Adapter, Dependency, DependencyKind, ManifestCache};
+use crate::package::text::{set_toml_string, toml_to_string};
 use crate::package::types::{Package, PackageType, Version};
 
 pub struct CargoAdapter;
@@ -120,22 +121,30 @@ impl Adapter for CargoAdapter {
         } else {
             path.join("Cargo.toml")
         };
+        let original =
+            std::fs::read_to_string(&cargo_toml).map_err(|e| ChangesetterError::ManifestRead {
+                path: cargo_toml.clone(),
+                reason: e.to_string(),
+            })?;
         let mut doc = Self::read_document(&cargo_toml)?;
 
         if doc.get("package").and_then(|p| p.get("version")).is_some() {
-            doc["package"]["version"] = toml_edit::value(version.to_string());
+            set_toml_string(&mut doc["package"]["version"], &version.to_string());
         } else if doc
             .get("workspace")
             .and_then(|w| w.get("package"))
             .and_then(|p| p.get("version"))
             .is_some()
         {
-            doc["workspace"]["package"]["version"] = toml_edit::value(version.to_string());
+            set_toml_string(
+                &mut doc["workspace"]["package"]["version"],
+                &version.to_string(),
+            );
         } else {
             anyhow::bail!("no version field to update in {}", cargo_toml.display());
         }
 
-        std::fs::write(&cargo_toml, doc.to_string()).map_err(|e| {
+        std::fs::write(&cargo_toml, toml_to_string(&doc, &original)).map_err(|e| {
             ChangesetterError::ManifestWrite {
                 path: cargo_toml,
                 reason: e.to_string(),
@@ -449,6 +458,26 @@ serde = "1"
         assert!(content.contains("name = \"mylib\""));
         assert!(content.contains("serde = \"1\""));
         assert!(content.contains("edition = \"2024\""));
+    }
+
+    #[test]
+    fn write_keeps_the_version_line_comment_and_line_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo_toml = dir.path().join("Cargo.toml");
+        std::fs::write(
+            &cargo_toml,
+            "[package]\r\nname = \"mylib\"\r\nversion = \"1.0.0\" # bumped by changesetter\r\nedition = \"2024\"\r\n",
+        )
+        .unwrap();
+
+        CargoAdapter
+            .write_version(dir.path(), &Version::new(1, 1, 0))
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&cargo_toml).unwrap(),
+            "[package]\r\nname = \"mylib\"\r\nversion = \"1.1.0\" # bumped by changesetter\r\nedition = \"2024\"\r\n"
+        );
     }
 
     #[test]

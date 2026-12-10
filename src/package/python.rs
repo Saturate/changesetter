@@ -2,6 +2,7 @@ use std::path::Path;
 
 use crate::errors::ChangesetterError;
 use crate::package::adapter::Adapter;
+use crate::package::text::{set_toml_string, toml_to_string};
 use crate::package::types::{Package, PackageType, Version};
 
 pub struct PythonAdapter;
@@ -116,22 +117,27 @@ impl Adapter for PythonAdapter {
 
     fn write_version(&self, path: &Path, version: &Version) -> anyhow::Result<()> {
         let pyproject = Self::pyproject_path(path);
+        let original =
+            std::fs::read_to_string(&pyproject).map_err(|e| ChangesetterError::ManifestRead {
+                path: pyproject.clone(),
+                reason: e.to_string(),
+            })?;
         let mut doc = Self::read_document(&pyproject)?;
 
         if doc.get("project").and_then(|p| p.get("version")).is_some() {
-            doc["project"]["version"] = toml_edit::value(version.to_string());
+            set_toml_string(&mut doc["project"]["version"], &version.to_string());
         } else if doc
             .get("tool")
             .and_then(|t| t.get("poetry"))
             .and_then(|p| p.get("version"))
             .is_some()
         {
-            doc["tool"]["poetry"]["version"] = toml_edit::value(version.to_string());
+            set_toml_string(&mut doc["tool"]["poetry"]["version"], &version.to_string());
         } else {
             anyhow::bail!("no version field to update in {}", pyproject.display());
         }
 
-        std::fs::write(&pyproject, doc.to_string()).map_err(|e| {
+        std::fs::write(&pyproject, toml_to_string(&doc, &original)).map_err(|e| {
             ChangesetterError::ManifestWrite {
                 path: pyproject,
                 reason: e.to_string(),
@@ -243,6 +249,26 @@ dev = ["pytest"]
         let content = std::fs::read_to_string(&pyproject).unwrap();
         assert!(content.contains("name = \"my-lib\""));
         assert!(content.contains("[project.optional-dependencies]"));
+    }
+
+    #[test]
+    fn write_keeps_the_version_line_comment_and_line_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let pyproject = dir.path().join("pyproject.toml");
+        std::fs::write(
+            &pyproject,
+            "[project]\r\nname = \"my-lib\"\r\nversion = \"1.0.0\"  # keep in sync with __init__\r\n",
+        )
+        .unwrap();
+
+        PythonAdapter
+            .write_version(dir.path(), &Version::new(1, 0, 1))
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&pyproject).unwrap(),
+            "[project]\r\nname = \"my-lib\"\r\nversion = \"1.0.1\"  # keep in sync with __init__\r\n"
+        );
     }
 
     #[test]
