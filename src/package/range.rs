@@ -221,10 +221,11 @@ fn desugar(token: &str, flavor: Flavor) -> Option<Vec<Comparator>> {
         version: v,
     };
     let op = match (op, flavor) {
-        ("", Flavor::Cargo) => "^",
-        ("", Flavor::Npm) => "=",
+        ("", Flavor::Cargo) if !p.wildcard => "^",
+        ("", _) => "=",
         (op, _) => op,
     };
+    let nothing = || vec![lt(Version::new(0, 0, 0))];
     Some(match op {
         "^" => {
             let upper = match (p.major, p.minor, p.patch) {
@@ -256,6 +257,7 @@ fn desugar(token: &str, flavor: Flavor) -> Option<Vec<Comparator>> {
             }
         }
         ">=" => vec![gte(floor)],
+        ">" | "<" if p.major.is_none() => nothing(),
         ">" => match (p.major, p.minor, p.patch) {
             (Some(_), Some(_), Some(_)) => vec![Comparator {
                 op: Op::Gt,
@@ -362,6 +364,23 @@ mod tests {
         assert!(npm("1.0.0", "1.0.0"));
         assert!(cargo("0.1.5", "0.1"));
         assert!(!cargo("0.2.0", "0.1"));
+    }
+
+    #[test]
+    fn cargo_wildcard_is_an_x_range_not_a_caret() {
+        assert!(cargo("1.2.5", "1.2.*"));
+        assert!(!cargo("1.3.0", "1.2.*"));
+        assert!(cargo("1.9.0", "1.*"));
+        assert!(!cargo("2.0.0", "1.*"));
+        assert!(cargo("0.9.0", "0.*"));
+        assert!(!cargo("0.2.0", "0.1.*"));
+    }
+
+    #[test]
+    fn greater_or_less_than_any_matches_nothing() {
+        assert!(!npm("1.2.0", ">*"));
+        assert!(!npm("1.2.0", "<*"));
+        assert!(npm("1.2.0", ">=*"));
     }
 
     #[test]
