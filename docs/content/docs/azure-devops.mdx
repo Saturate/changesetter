@@ -259,6 +259,7 @@ The Build Service identity needs the following permissions on the repository:
 | Create tag | Creating version tags |
 | Contribute to pull requests | Posting PR comments, creating version PRs |
 | Create branch | Creating the `changesetter/version-packages` branch |
+| Force push (rewrite history, delete branches and tags) | Updating `changesetter/version-packages`: each run rebuilds it from the current branch and force-pushes it. Grant it on that branch alone to keep it off `main` |
 
 Set these under **Project Settings > Repositories > Security**. Find your build service account (usually `{Project Name} Build Service ({org})`) and grant the permissions listed above.
 
