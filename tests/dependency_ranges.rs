@@ -528,3 +528,29 @@ fn chart_dependency_that_cannot_be_edited_fails_before_anything_is_written() {
     );
     assert_eq!(read(dir.path(), "charts/app/Chart.yaml"), app);
 }
+
+#[test]
+fn a_member_pinning_the_root_crate_that_shares_its_version_moves_the_pin() {
+    let dir = repo(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/cli\"]\nresolver = \"2\"\n\n[workspace.package]\nversion = \"0.2.0\"\nedition = \"2021\"\n\n[package]\nname = \"mylib\"\nversion.workspace = true\nedition.workspace = true\n",
+        ),
+        ("src/lib.rs", LIB),
+        (
+            "crates/cli/Cargo.toml",
+            "[package]\nname = \"mylib-cli\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nmylib = { path = \"../..\", version = \"0.2.0\" }\n",
+        ),
+        ("crates/cli/src/lib.rs", LIB),
+    ]);
+    changeset(dir.path(), "feature", "mylib: minor");
+    release(dir.path(), true).unwrap();
+
+    assert!(
+        read(dir.path(), "crates/cli/Cargo.toml").contains("version = \"0.3.0\" }"),
+        "{}",
+        read(dir.path(), "crates/cli/Cargo.toml")
+    );
+    let meta = cargo_metadata(dir.path());
+    assert!(meta.status.success(), "{meta:?}");
+}
