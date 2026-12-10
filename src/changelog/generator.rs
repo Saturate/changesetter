@@ -451,15 +451,30 @@ pub fn write_changelog(
     Ok(Some(extra))
 }
 
+/// A version heading at any level, like standard-version's patch releases
+/// written as "### [1.0.1](...) (date)".
+fn is_version_heading_at_any_level(line: &str) -> bool {
+    let rest = line.trim_start_matches('#');
+    let level = line.len() - rest.len();
+    (1..=6).contains(&level)
+        && rest
+            .strip_prefix(' ')
+            .is_some_and(|rest| is_any_version_heading(&format!("## {rest}")))
+}
+
 /// Puts a new section at the top: below the header (everything before the
-/// first "## " heading, which may be nothing) and above every existing section.
-/// A file with no sections yet keeps its link references at the end.
+/// first "## " heading or version heading of any level, which may be nothing)
+/// and above every existing section. A file with no sections yet keeps its
+/// link references at the end.
 fn insert_after_header(existing: &str, new_entry: &str) -> String {
     let mut offset = 0;
     let mut split_at = None;
     for line in existing.split_inclusive('\n') {
         let trimmed = line.trim_end_matches(WS);
-        if trimmed.starts_with("## ") || is_link_reference(trimmed) {
+        if trimmed.starts_with("## ")
+            || is_version_heading_at_any_level(trimmed)
+            || is_link_reference(trimmed)
+        {
             split_at = Some(offset);
             break;
         }
@@ -1223,6 +1238,20 @@ mod tests {
             assert!(!dir.path().join("CHANGELOG.md").exists());
             std::fs::remove_file(dir.path().join("a/CHANGELOG.md")).unwrap();
         }
+    }
+
+    #[test]
+    fn a_new_section_goes_above_a_patch_release_written_as_a_level_three_heading() {
+        let existing = "# Changelog\n\nIntro.\n\n### [1.0.1](https://x/compare/v1.0.0...v1.0.1) (2024-01-02)\n\n### Bug Fixes\n\n* old fix\n\n## [1.0.0](https://x) (2024-01-01)\n";
+        assert_eq!(
+            insert_after_header(existing, "## 1.1.0 - d\n\nNew\n"),
+            "# Changelog\n\nIntro.\n\n## 1.1.0 - d\n\nNew\n\n### [1.0.1](https://x/compare/v1.0.0...v1.0.1) (2024-01-02)\n\n### Bug Fixes\n\n* old fix\n\n## [1.0.0](https://x) (2024-01-01)\n"
+        );
+        // A level-three heading that isn't a version stays in the header.
+        assert_eq!(
+            insert_after_header("# C\n\n### Notes\n\nx\n", "## 1.0.0 - d\n"),
+            "# C\n\n### Notes\n\nx\n\n## 1.0.0 - d\n"
+        );
     }
 
     #[test]
