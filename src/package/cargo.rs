@@ -272,7 +272,7 @@ impl Adapter for CargoAdapter {
         let decor = value.decor().clone();
         *value = toml_edit::Value::from(range);
         *value.decor_mut() = decor;
-        Ok(doc.to_string())
+        Ok(toml_to_string(&doc, content))
     }
 }
 
@@ -537,6 +537,29 @@ serde = "1"
         assert_eq!(
             std::fs::read_to_string(&cargo_toml).unwrap(),
             "[package]\r\nname = \"mylib\"\r\nversion = \"1.1.0\" # bumped by changesetter\r\nedition = \"2024\"\r\n"
+        );
+    }
+
+    #[test]
+    fn writing_a_dependency_range_keeps_line_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo_toml = dir.path().join("Cargo.toml");
+        let before = "[package]\r\nname = \"a\"\r\nversion = \"1.0.0\"\r\n\r\n[dependencies]\r\nb = { path = \"../b\", version = \"1.0.0\" }\r\n";
+        std::fs::write(&cargo_toml, before).unwrap();
+
+        let dependency = CargoAdapter
+            .dependencies(dir.path())
+            .unwrap()
+            .into_iter()
+            .find(|d| d.name == "b")
+            .unwrap();
+        let after = CargoAdapter
+            .edit_dependency_range(before, &dependency, "2.0.0")
+            .unwrap();
+
+        assert_eq!(
+            after,
+            before.replace("version = \"1.0.0\" }", "version = \"2.0.0\" }")
         );
     }
 
