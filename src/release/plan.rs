@@ -1496,6 +1496,69 @@ mod tests {
         assert!(plan.releases[0].version.pre.is_none());
     }
 
+    fn pre(mode: &str, released: u64) -> PreState {
+        PreState {
+            mode: mode.to_string(),
+            tag: "beta".to_string(),
+            packages_released: BTreeMap::from([("mylib".to_string(), released)]),
+        }
+    }
+
+    fn released(version: &str, bump: BumpLevel, pre_state: Option<&PreState>) -> String {
+        let packages = vec![make_pkg("mylib", version)];
+        let changesets = vec![make_cs(&[("mylib", bump)], "#### Change", "cs1")];
+        let plan = assemble(&changesets, &packages, &Config::default(), pre_state);
+        plan.releases[0].version.to_string()
+    }
+
+    #[test]
+    fn pre_release_patch_after_patch_keeps_the_base_version() {
+        let state = pre("pre", 1);
+        assert_eq!(
+            released("1.0.1-beta.0", BumpLevel::Patch, Some(&state)),
+            "1.0.1-beta.1"
+        );
+    }
+
+    #[test]
+    fn pre_release_higher_bump_moves_the_base_version() {
+        let state = pre("pre", 2);
+        assert_eq!(
+            released("1.0.1-beta.1", BumpLevel::Minor, Some(&state)),
+            "1.1.0-beta.2"
+        );
+        assert_eq!(
+            released("1.1.0-beta.2", BumpLevel::Minor, Some(&pre("pre", 3))),
+            "1.1.0-beta.3"
+        );
+        assert_eq!(
+            released("1.1.0-beta.3", BumpLevel::Major, Some(&pre("pre", 4))),
+            "2.0.0-beta.4"
+        );
+    }
+
+    #[test]
+    fn pre_exit_releases_the_pre_release_without_another_bump() {
+        let state = pre("exit", 2);
+        assert_eq!(
+            released("1.0.1-beta.1", BumpLevel::Patch, Some(&state)),
+            "1.0.1"
+        );
+        assert_eq!(
+            released("1.0.1-beta.1", BumpLevel::Minor, Some(&state)),
+            "1.1.0"
+        );
+    }
+
+    #[test]
+    fn bump_outside_pre_mode_releases_a_pre_release_version() {
+        assert_eq!(released("2.0.0-rc.1", BumpLevel::Patch, None), "2.0.0");
+        assert_eq!(released("2.0.0-rc.1", BumpLevel::Minor, None), "2.0.0");
+        assert_eq!(released("2.0.0-rc.1", BumpLevel::Major, None), "2.0.0");
+        assert_eq!(released("1.2.3-rc.0", BumpLevel::Minor, None), "1.3.0");
+        assert_eq!(released("1.2.0-rc.0", BumpLevel::Major, None), "2.0.0");
+    }
+
     #[test]
     fn no_pre_state_produces_stable_version() {
         let packages = vec![make_pkg("mylib", "1.0.0")];

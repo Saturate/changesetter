@@ -1750,6 +1750,52 @@ fn pre_release_cycle() {
     );
 }
 
+fn release_with(dir: &Path, name: &str, frontmatter: &str) -> Version {
+    std::fs::write(
+        dir.join(".changeset").join(format!("{name}.md")),
+        format!("---\n{frontmatter}\n---\n\n{name}\n"),
+    )
+    .unwrap();
+    changesetter::cli::release::run_in(
+        dir,
+        &ReleaseArgs {
+            dry_run: false,
+            no_commit: true,
+            output: None,
+        },
+    )
+    .unwrap();
+    NpmAdapter.read_version(dir).unwrap()
+}
+
+#[test]
+fn pre_releases_keep_their_base_version_and_exit_without_another_bump() {
+    let dir = setup_npm_repo();
+    let pre_cmd = |command| {
+        changesetter::cli::pre::run_in(dir.path(), &PreArgs { command }).unwrap();
+    };
+    pre_cmd(PreCommand::Enter {
+        tag: "beta".to_string(),
+    });
+
+    let patch = "my-app: patch";
+    assert_eq!(
+        release_with(dir.path(), "one", patch).to_string(),
+        "1.0.1-beta.0"
+    );
+    assert_eq!(
+        release_with(dir.path(), "two", patch).to_string(),
+        "1.0.1-beta.1"
+    );
+    assert_eq!(
+        release_with(dir.path(), "three", "my-app: minor").to_string(),
+        "1.1.0-beta.2"
+    );
+    pre_cmd(PreCommand::Exit);
+    assert_eq!(release_with(dir.path(), "four", patch).to_string(), "1.1.0");
+    assert_eq!(release_with(dir.path(), "five", patch).to_string(), "1.1.1");
+}
+
 // ---------- Dependency cascading ----------
 
 #[test]

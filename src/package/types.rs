@@ -48,15 +48,27 @@ impl Version {
         })
     }
 
+    // A pre-release already sits on the release it leads up to: 2.0.0-rc.1
+    // carries a major bump, 1.1.0-beta.0 a minor one. Bumping it by a level
+    // it already carries releases it instead of skipping past it.
     pub fn bump_major(&self) -> Self {
+        if self.pre.is_some() && self.minor == 0 && self.patch == 0 {
+            return Self::new(self.major, 0, 0);
+        }
         Self::new(self.major + 1, 0, 0)
     }
 
     pub fn bump_minor(&self) -> Self {
+        if self.pre.is_some() && self.patch == 0 {
+            return Self::new(self.major, self.minor, 0);
+        }
         Self::new(self.major, self.minor + 1, 0)
     }
 
     pub fn bump_patch(&self) -> Self {
+        if self.pre.is_some() {
+            return Self::new(self.major, self.minor, self.patch);
+        }
         Self::new(self.major, self.minor, self.patch + 1)
     }
 }
@@ -169,6 +181,17 @@ mod tests {
     fn version_bump_major() {
         let v = Version::new(1, 2, 3).bump_major();
         assert_eq!(v, Version::new(2, 0, 0));
+    }
+
+    #[test]
+    fn bump_releases_a_pre_release_that_already_has_the_level() {
+        let v = |s: &str| Version::parse(s).unwrap();
+        assert_eq!(v("1.0.1-beta.0").bump_patch(), v("1.0.1"));
+        assert_eq!(v("1.0.1-beta.0").bump_minor(), v("1.1.0"));
+        assert_eq!(v("1.1.0-beta.0").bump_minor(), v("1.1.0"));
+        assert_eq!(v("1.1.0-beta.0").bump_major(), v("2.0.0"));
+        assert_eq!(v("2.0.0-rc.1").bump_major(), v("2.0.0"));
+        assert_eq!(v("2.0.0-rc.1").bump_minor(), v("2.0.0"));
     }
 
     #[test]
