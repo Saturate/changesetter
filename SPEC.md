@@ -644,7 +644,7 @@ When package B depends on package A (detected from manifest files), and A bumps 
 - `update_internal_dependencies = "minor"`: minor and major bumps of A do; a patch only when it leaves B's range
 - `update_internal_dependencies = "none"`: only a bump that leaves B's range does
 
-A bump that leaves B's range always updates B, since B would stop resolving otherwise. A peer dependency's minor or major bump gives B a major bump.
+A bump that leaves B's range always updates B, since B would stop resolving otherwise. A dev-dependency only has its range moved; it doesn't release B.
 
 Dependency detection is ecosystem-aware: every dependency table in Cargo.toml (following `workspace = true` to `[workspace.dependencies]`), `dependencies`, `devDependencies`, `peerDependencies` and `optionalDependencies` in package.json, `dependencies` in Chart.yaml. A dependency only matches a package of the same ecosystem.
 

@@ -146,6 +146,7 @@ impl Adapter for HelmAdapter {
                     name: name.to_string(),
                     kind: DependencyKind::Normal,
                     range,
+                    published_as: None,
                     manifest: chart_yaml.clone(),
                     table: vec!["dependencies".to_string()],
                     key: name.to_string(),
@@ -155,26 +156,18 @@ impl Adapter for HelmAdapter {
         Ok(deps)
     }
 
-    fn write_dependency_range(&self, dependency: &Dependency, range: &str) -> anyhow::Result<()> {
-        let path = &dependency.manifest;
-        let content =
-            std::fs::read_to_string(path).map_err(|e| ChangesetterError::ManifestRead {
-                path: path.clone(),
-                reason: e.to_string(),
-            })?;
-        let output =
-            set_chart_dependency_version(&content, &dependency.key, range).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no version line for dependency {} in {}",
-                    dependency.key,
-                    path.display()
-                )
-            })?;
-        std::fs::write(path, output).map_err(|e| ChangesetterError::ManifestWrite {
-            path: path.clone(),
-            reason: e.to_string(),
-        })?;
-        Ok(())
+    fn edit_dependency_range(
+        &self,
+        content: &str,
+        dependency: &Dependency,
+        range: &str,
+    ) -> anyhow::Result<String> {
+        set_chart_dependency_version(content, &dependency.key, range).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no `version:` line for dependency {} under a block-style `dependencies:` list",
+                dependency.key
+            )
+        })
     }
 }
 

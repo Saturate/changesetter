@@ -46,7 +46,7 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
     let changeset_dir = config.changeset_dir(repo_root);
     let changesets = read_changesets(repo_root, &config, opts)?;
 
-    if changesets.is_empty() {
+    if changesets.is_empty() && !crate::release::pre::exit_pending(&changeset_dir) {
         eprintln!("No pending changesets, nothing to release.");
         return Ok(ExecuteResult {
             plan: ReleasePlan::default(),
@@ -66,7 +66,7 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         pre_state.as_ref()
     };
     let mut release_plan = plan::assemble(&changesets, &packages, &config, pre_ref);
-    plan::check(&release_plan, &changesets, &packages, &config)?;
+    plan::check(repo_root, &release_plan, &changesets, &packages, &config)?;
     for warning in release_plan.breaking_warnings() {
         eprintln!("{warning}");
     }
@@ -158,7 +158,7 @@ fn write_release(
     for release in &release_plan.releases {
         apply_version_bump(repo_root, &release.name, &release.version, inputs.packages)?;
     }
-    crate::release::deps::write_ranges(&release_plan.range_updates)?;
+    crate::release::deps::write_ranges(&release_plan.range_updates, repo_root)?;
     run_post_bump_hooks(repo_root, config)?;
 
     let writes = write_changelogs(

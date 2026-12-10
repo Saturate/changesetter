@@ -83,35 +83,36 @@ pub fn json_status(repo_root: &Path) -> anyhow::Result<serde_json::Value> {
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let (releases, none_entries) = if changesets.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        let pre_state = crate::release::pre::read_pre_state(&changeset_dir);
-        let release_plan = plan::assemble(&changesets, &packages, &config, pre_state.as_ref());
-        plan::check(&release_plan, &changesets, &packages, &config)?;
-        let releases = release_plan
-            .releases
-            .iter()
-            .map(|r| {
-                let version = r.version.to_string();
-                let rel_path = repo_relative(repo_root, &r.path);
-                serde_json::json!({
-                    "name": r.name,
-                    "previous_version": r.previous_version.to_string(),
-                    "version": version,
-                    "bump": r.bump.to_string(),
-                    "tag": config.tag.tag_for(&r.name, &rel_path, &version, is_monorepo),
-                    "entries": r.entries.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
+    let (releases, none_entries) =
+        if changesets.is_empty() && !crate::release::pre::exit_pending(&changeset_dir) {
+            (Vec::new(), Vec::new())
+        } else {
+            let pre_state = crate::release::pre::read_pre_state(&changeset_dir);
+            let release_plan = plan::assemble(&changesets, &packages, &config, pre_state.as_ref());
+            plan::check(repo_root, &release_plan, &changesets, &packages, &config)?;
+            let releases = release_plan
+                .releases
+                .iter()
+                .map(|r| {
+                    let version = r.version.to_string();
+                    let rel_path = repo_relative(repo_root, &r.path);
+                    serde_json::json!({
+                        "name": r.name,
+                        "previous_version": r.previous_version.to_string(),
+                        "version": version,
+                        "bump": r.bump.to_string(),
+                        "tag": config.tag.tag_for(&r.name, &rel_path, &version, is_monorepo),
+                        "entries": r.entries.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
+                    })
                 })
-            })
-            .collect();
-        let none_entries = release_plan
-            .none_entries
-            .iter()
-            .map(|n| n.to_json())
-            .collect();
-        (releases, none_entries)
-    };
+                .collect();
+            let none_entries = release_plan
+                .none_entries
+                .iter()
+                .map(|n| n.to_json())
+                .collect();
+            (releases, none_entries)
+        };
 
     let pending: Vec<_> = changesets
         .iter()
@@ -238,7 +239,7 @@ pub fn run_in(repo_root: &Path) -> anyhow::Result<()> {
     let changeset_dir = config.changeset_dir(repo_root);
     let changesets = reader::read_changesets(&changeset_dir)?;
 
-    if changesets.is_empty() {
+    if changesets.is_empty() && !crate::release::pre::exit_pending(&changeset_dir) {
         println!("No pending changesets");
         return Ok(());
     }
@@ -246,7 +247,7 @@ pub fn run_in(repo_root: &Path) -> anyhow::Result<()> {
     let packages = detector::detect_packages(repo_root, &config)?;
     let pre_state = crate::release::pre::read_pre_state(&changeset_dir);
     let release_plan = plan::assemble(&changesets, &packages, &config, pre_state.as_ref());
-    plan::check(&release_plan, &changesets, &packages, &config)?;
+    plan::check(repo_root, &release_plan, &changesets, &packages, &config)?;
 
     for cs in &changesets {
         let file = cs.filename.as_deref().unwrap_or("changeset");

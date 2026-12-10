@@ -148,6 +148,7 @@ impl Adapter for NpmAdapter {
                     name: name.clone(),
                     kind,
                     range: spec.as_str().and_then(range_of),
+                    published_as: spec.as_str().and_then(published_as),
                     manifest: pkg_json.clone(),
                     table: vec![field.to_string()],
                     key: name.clone(),
@@ -157,25 +158,23 @@ impl Adapter for NpmAdapter {
         Ok(deps)
     }
 
-    fn write_dependency_range(&self, dependency: &Dependency, range: &str) -> anyhow::Result<()> {
-        let path = &dependency.manifest;
-        let content =
-            std::fs::read_to_string(path).map_err(|e| ChangesetterError::ManifestRead {
-                path: path.clone(),
-                reason: e.to_string(),
-            })?;
+    fn edit_dependency_range(
+        &self,
+        content: &str,
+        dependency: &Dependency,
+        range: &str,
+    ) -> anyhow::Result<String> {
         let keys: Vec<&str> = dependency
             .table
             .iter()
             .map(String::as_str)
             .chain([dependency.key.as_str()])
             .collect();
-        let span = json_string_span(&content, &keys).ok_or_else(|| {
+        let span = json_string_span(content, &keys).ok_or_else(|| {
             anyhow::anyhow!(
-                "no {} range for {} in {}",
+                "no {} range for {}",
                 dependency.table.join("."),
-                dependency.key,
-                path.display()
+                dependency.key
             )
         })?;
         let current: String = serde_json::from_str(&content[span.clone()])?;
@@ -183,13 +182,9 @@ impl Adapter for NpmAdapter {
             Some(_) => format!("workspace:{range}"),
             None => range.to_string(),
         };
-        let mut output = content.clone();
+        let mut output = content.to_string();
         output.replace_range(span, &serde_json::to_string(&spec)?);
-        std::fs::write(path, output).map_err(|e| ChangesetterError::ManifestWrite {
-            path: path.clone(),
-            reason: e.to_string(),
-        })?;
-        Ok(())
+        Ok(output)
     }
 }
 
@@ -209,6 +204,16 @@ fn range_of(spec: &str) -> Option<String> {
         return None;
     }
     Some(range.to_string())
+}
+
+/// The operator a `workspace:` shorthand is published with.
+fn published_as(spec: &str) -> Option<&'static str> {
+    match spec.strip_prefix("workspace:")?.trim() {
+        "*" => Some("="),
+        "^" => Some("^"),
+        "~" => Some("~"),
+        _ => None,
+    }
 }
 
 /// Where the string value at `keys` sits in `json`, quotes included, so it
@@ -374,10 +379,10 @@ mod tests {
             .find(|d| d.kind == DependencyKind::Normal && d.name == "a")
             .unwrap();
         assert_eq!(normal.range.as_deref(), Some("~1.0.0"));
-        NpmAdapter.write_dependency_range(normal, "~2.0.0").unwrap();
-
         assert_eq!(
-            std::fs::read_to_string(&pkg_json).unwrap(),
+            NpmAdapter
+                .edit_dependency_range(content, normal, "~2.0.0")
+                .unwrap(),
             content.replace("workspace:~1.0.0", "workspace:~2.0.0")
         );
     }

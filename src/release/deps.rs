@@ -1,4 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use crate::errors::ChangesetterError;
 
 use crate::package::adapter::{Adapter, Dependency, ManifestCache};
 use crate::package::cargo::CargoAdapter;
@@ -109,24 +112,67 @@ pub fn dependents(packages: &[Package]) -> BTreeMap<String, Vec<Edge>> {
 /// Writes every planned range. A range declared once for several
 /// dependents, like a Cargo `[workspace.dependencies]` entry, is written
 /// once.
-pub fn write_ranges(updates: &[RangeUpdate]) -> anyhow::Result<()> {
+pub fn write_ranges(updates: &[RangeUpdate], repo_root: &Path) -> anyhow::Result<()> {
+    apply_ranges(updates, repo_root, true)
+}
+
+/// Fails if any planned range can't be moved, or its manifest can't be
+/// edited, without writing anything.
+pub fn check_ranges(updates: &[RangeUpdate], repo_root: &Path) -> anyhow::Result<()> {
+    apply_ranges(updates, repo_root, false)
+}
+
+fn apply_ranges(updates: &[RangeUpdate], repo_root: &Path, write: bool) -> anyhow::Result<()> {
+    let mut by_manifest: BTreeMap<&Path, Vec<&RangeUpdate>> = BTreeMap::new();
     for update in updates {
-        let Some(range) = &update.range else {
-            anyhow::bail!(unmovable(update));
-        };
-        adapter_for(&update.package_type).write_dependency_range(&update.dependency, range)?;
+        by_manifest
+            .entry(update.dependency.manifest.as_path())
+            .or_default()
+            .push(update);
+    }
+    for (manifest, updates) in by_manifest {
+        let shown = relative(repo_root, manifest);
+        let mut content = std::fs::read_to_string(manifest)
+            .map_err(|e| anyhow::anyhow!("can't read {shown}: {e}"))?;
+        for update in updates {
+            let Some(range) = &update.range else {
+                anyhow::bail!(unmovable(update, repo_root));
+            };
+            content = adapter_for(&update.package_type)
+                .edit_dependency_range(&content, &update.dependency, range)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "can't move {}'s range for {} in {shown}: {e}",
+                        update.dependent,
+                        update.dependency.name
+                    )
+                })?;
+        }
+        if write {
+            std::fs::write(manifest, content).map_err(|e| ChangesetterError::ManifestWrite {
+                path: manifest.to_path_buf(),
+                reason: e.to_string(),
+            })?;
+        }
     }
     Ok(())
 }
 
-pub fn unmovable(update: &RangeUpdate) -> String {
+fn relative(repo_root: &Path, path: &Path) -> String {
+    path.strip_prefix(repo_root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}
+
+fn unmovable(update: &RangeUpdate, repo_root: &Path) -> String {
     format!(
-        "{}'s range \"{}\" for {} doesn't admit {} and changesetter only moves ranges with a single lower bound; widen it in {}",
+        "{}'s range \"{}\" for {} doesn't admit {}, and changesetter can't move a range like it; widen it in {}",
         update.dependent,
         update.dependency.range.as_deref().unwrap_or_default(),
         update.dependency.name,
         update.version,
-        update.dependency.manifest.display(),
+        relative(repo_root, &update.dependency.manifest),
     )
 }
 

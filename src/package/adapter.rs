@@ -26,13 +26,17 @@ pub trait Adapter {
     ) -> anyhow::Result<Vec<Dependency>> {
         self.dependencies(path)
     }
-    /// Sets the range `dependency` declares to `range`, as written in the
-    /// manifest's own syntax and keeping any prefix such as `workspace:`.
-    fn write_dependency_range(&self, dependency: &Dependency, _range: &str) -> anyhow::Result<()> {
-        anyhow::bail!(
-            "changesetter can't update dependency ranges in {}",
-            dependency.manifest.display()
-        )
+    /// `content`, the manifest declaring `dependency`, with its range set to
+    /// `range` in the manifest's own syntax and any prefix such as
+    /// `workspace:` kept. Returns the edited text, so a release can check
+    /// every edit applies before it writes any.
+    fn edit_dependency_range(
+        &self,
+        _content: &str,
+        _dependency: &Dependency,
+        _range: &str,
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("changesetter can't update dependency ranges in this kind of manifest")
     }
 }
 
@@ -56,6 +60,11 @@ pub struct Dependency {
     /// is no range to keep current: a path-only crate, `workspace:*`, a
     /// chart from a remote repository.
     pub range: Option<String>,
+    /// For a spec with no range of its own that the package manager
+    /// replaces when publishing (`workspace:*`, `workspace:^`,
+    /// `workspace:~`), the operator it publishes with in front of the
+    /// dependency's version: `=`, `^` or `~`.
+    pub published_as: Option<&'static str>,
     /// The manifest declaring the range, which for a Cargo dependency with
     /// `workspace = true` is the workspace root's.
     pub manifest: PathBuf,

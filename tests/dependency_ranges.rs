@@ -150,7 +150,11 @@ fn cargo_major_rewrites_every_dependent_range_so_the_workspace_resolves() {
     assert_eq!(version("a"), Version::new(2, 0, 0));
     assert_eq!(version("b"), Version::new(1, 0, 1));
     assert_eq!(version("c"), Version::new(1, 0, 1));
-    assert_eq!(version("d"), Version::new(1, 0, 1));
+    assert_eq!(
+        version("d"),
+        Version::new(1, 0, 0),
+        "a dev-dependency moves its range without a release"
+    );
 }
 
 fn npm_workspace(config: &str, packages: &[(&str, &str)]) -> tempfile::TempDir {
@@ -215,13 +219,14 @@ fn npm_major_rewrites_ranges_and_keeps_operators_and_workspace_prefix() {
     let c = json(dir.path(), "packages/c/package.json");
     assert_eq!(c["peerDependencies"]["@s/a"], "^2.0.0");
     assert_eq!(c["devDependencies"]["@s/a"], "workspace:*");
+    assert_eq!(npm_version(dir.path(), "packages/c"), "1.0.1");
     let d = json(dir.path(), "packages/d/package.json");
     assert_eq!(d["optionalDependencies"]["@s/a"], "2.0.0");
     assert_eq!(npm_version(dir.path(), "packages/d"), "1.0.1");
     assert_eq!(
         npm_version(dir.path(), "packages/e"),
-        "1.0.0",
-        "workspace:~ always takes the local copy"
+        "1.0.1",
+        "workspace:~ publishes as ~1.0.0, which 2.0.0 leaves"
     );
     assert_eq!(
         json(dir.path(), "packages/e/package.json")["dependencies"]["@s/a"],
@@ -229,39 +234,151 @@ fn npm_major_rewrites_ranges_and_keeps_operators_and_workspace_prefix() {
     );
 }
 
+const C_PEER: &str = "{\n  \"name\": \"c\",\n  \"version\": \"1.0.0\",\n  \"peerDependencies\": {\n    \"@s/a\": \"^1.0.0\"\n  }\n}\n";
+
 #[test]
-fn peer_dependency_gets_a_major_when_its_peer_gets_a_minor() {
+fn peer_dependent_gets_a_patch_not_a_major() {
+    let dir = npm_workspace("ignore = [\"\"]\n", &[("a", A), ("c", C_PEER)]);
+    changeset(dir.path(), "feat", "\"@s/a\": minor");
+    release(dir.path(), true).unwrap();
+    assert_eq!(npm_version(dir.path(), "packages/c"), "1.0.0");
+    changeset(dir.path(), "break", "\"@s/a\": major");
+    release(dir.path(), true).unwrap();
+    assert_eq!(npm_version(dir.path(), "packages/c"), "1.0.1");
+    assert_eq!(
+        json(dir.path(), "packages/c/package.json")["peerDependencies"]["@s/a"],
+        "^2.0.0"
+    );
+
+    let dir = npm_workspace(
+        "ignore = [\"\"]\nupdate_internal_dependencies = \"patch\"\n",
+        &[("a", A), ("c", C_PEER)],
+    );
+    changeset(dir.path(), "feat", "\"@s/a\": minor");
+    release(dir.path(), true).unwrap();
+    assert_eq!(npm_version(dir.path(), "packages/c"), "1.0.1");
+    assert_eq!(
+        json(dir.path(), "packages/c/package.json")["peerDependencies"]["@s/a"],
+        "^1.1.0"
+    );
+}
+
+fn commit_all(dir: &Path) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "wip"]);
+}
+
+#[test]
+fn dev_dependent_gets_its_range_moved_without_a_release() {
     let dir = npm_workspace(
         "ignore = [\"\"]\n",
         &[
             ("a", A),
             (
                 "c",
-                "{\n  \"name\": \"c\",\n  \"version\": \"1.0.0\",\n  \"peerDependencies\": {\n    \"@s/a\": \"^1.0.0\"\n  }\n}\n",
+                "{\n  \"name\": \"c\",\n  \"version\": \"1.0.0\",\n  \"devDependencies\": {\n    \"@s/a\": \"^1.0.0\"\n  }\n}\n",
             ),
         ],
     );
-    changeset(dir.path(), "feat", "\"@s/a\": minor");
-    release(dir.path(), true).unwrap();
+    changeset(dir.path(), "break", "\"@s/a\": major");
+    commit_all(dir.path());
+    release(dir.path(), false).unwrap();
     assert_eq!(npm_version(dir.path(), "packages/c"), "1.0.0");
+    assert_eq!(
+        json(dir.path(), "packages/c/package.json")["devDependencies"]["@s/a"],
+        "^2.0.0"
+    );
+    assert!(git(dir.path(), &["status", "--porcelain"]).is_empty());
+    assert!(
+        !git(dir.path(), &["log", "-1", "--format=%s"]).contains("c@"),
+        "c isn't released"
+    );
+}
+
+#[test]
+fn workspace_shorthands_release_the_dependent_when_the_published_pin_breaks() {
+    let dep = |name: &str, spec: &str| {
+        format!(
+            "{{\n  \"name\": \"{name}\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {{\n    \"@s/a\": \"{spec}\"\n  }}\n}}\n"
+        )
+    };
+    let star = dep("star", "workspace:*");
+    let caret = dep("caret", "workspace:^");
+    let dir = npm_workspace(
+        "ignore = [\"\"]\n",
+        &[("a", A), ("star", &star), ("caret", &caret)],
+    );
+    changeset(dir.path(), "fix", "\"@s/a\": patch");
+    release(dir.path(), true).unwrap();
+    assert_eq!(npm_version(dir.path(), "packages/star"), "1.0.1");
+    assert_eq!(npm_version(dir.path(), "packages/caret"), "1.0.0");
+    assert_eq!(
+        read(dir.path(), "packages/star/package.json"),
+        star.replace("\"version\": \"1.0.0\"", "\"version\": \"1.0.1\"")
+    );
+    assert_eq!(read(dir.path(), "packages/caret/package.json"), caret);
+}
+
+#[test]
+fn bounded_range_moves_both_bounds() {
+    let bounded = |range: &str| {
+        format!(
+            "{{\n  \"name\": \"b\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {{\n    \"@s/a\": \"{range}\"\n  }}\n}}\n"
+        )
+    };
+    let dir = npm_workspace(
+        "ignore = [\"\"]\n",
+        &[("a", A), ("b", &bounded(">=1.0.0 <2.0.0"))],
+    );
+    changeset(dir.path(), "break", "\"@s/a\": major");
+    release(dir.path(), true).unwrap();
+    assert_eq!(npm_version(dir.path(), "packages/b"), "1.0.1");
+    assert_eq!(
+        json(dir.path(), "packages/b/package.json")["dependencies"]["@s/a"],
+        ">=2.0.0 <3.0.0"
+    );
 
     let dir = npm_workspace(
         "ignore = [\"\"]\nupdate_internal_dependencies = \"patch\"\n",
+        &[("a", A), ("b", &bounded("<2.0.0 >=1.0.0"))],
+    );
+    changeset(dir.path(), "fix", "\"@s/a\": patch");
+    release(dir.path(), true).unwrap();
+    assert_eq!(
+        json(dir.path(), "packages/b/package.json")["dependencies"]["@s/a"],
+        "<2.0.0 >=1.0.1"
+    );
+}
+
+#[test]
+fn pre_exit_releases_every_package_left_on_a_pre_release() {
+    let dir = npm_workspace(
+        "ignore = [\"\"]\n",
         &[
             ("a", A),
+            ("b", B_CARET),
             (
                 "c",
-                "{\n  \"name\": \"c\",\n  \"version\": \"1.0.0\",\n  \"peerDependencies\": {\n    \"@s/a\": \"^1.0.0\"\n  }\n}\n",
+                "{\n  \"name\": \"c\",\n  \"version\": \"1.0.0\",\n  \"devDependencies\": {\n    \"@s/a\": \"^1.0.0\"\n  }\n}\n",
             ),
         ],
     );
-    changeset(dir.path(), "feat", "\"@s/a\": minor");
+    let pre = |command| changesetter::cli::pre::run_in(dir.path(), &PreArgs { command }).unwrap();
+    pre(PreCommand::Enter {
+        tag: "beta".to_string(),
+    });
+    changeset(dir.path(), "one", "\"@s/a\": patch");
     release(dir.path(), true).unwrap();
-    assert_eq!(npm_version(dir.path(), "packages/c"), "2.0.0");
-    assert_eq!(
-        json(dir.path(), "packages/c/package.json")["peerDependencies"]["@s/a"],
-        "^1.1.0"
-    );
+    assert_eq!(npm_version(dir.path(), "packages/b"), "1.0.1-beta.0");
+    assert_eq!(npm_version(dir.path(), "packages/c"), "1.0.0");
+    pre(PreCommand::Exit);
+
+    release(dir.path(), true).unwrap();
+
+    assert_eq!(npm_version(dir.path(), "packages/a"), "1.0.1");
+    assert_eq!(npm_version(dir.path(), "packages/b"), "1.0.1");
+    assert_eq!(npm_version(dir.path(), "packages/c"), "1.0.0");
+    assert!(!dir.path().join(".changeset/pre.json").exists());
 }
 
 const B_CARET: &str = "{\n  \"name\": \"b\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"@s/a\": \"^1.0.0\"\n  }\n}\n";
@@ -335,14 +452,15 @@ fn range_that_cannot_be_rewritten_fails_before_anything_is_written() {
             ("a", A),
             (
                 "b",
-                "{\n  \"name\": \"b\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"@s/a\": \">=1.0.0 <2.0.0\"\n  }\n}\n",
+                "{\n  \"name\": \"b\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"@s/a\": \"^1.0.0 || ~1.5.0\"\n  }\n}\n",
             ),
         ],
     );
     changeset(dir.path(), "break", "\"@s/a\": major");
     let err = release(dir.path(), true).unwrap_err().to_string();
-    assert!(err.contains(">=1.0.0 <2.0.0"), "{err}");
-    assert!(err.contains("2.0.0"), "{err}");
+    assert!(err.contains("^1.0.0 || ~1.5.0"), "{err}");
+    assert!(err.contains(" packages/b/package.json"), "{err}");
+    assert!(!err.contains(&dir.path().display().to_string()), "{err}");
     assert_eq!(npm_version(dir.path(), "packages/a"), "1.0.0");
 }
 
@@ -389,4 +507,24 @@ fn helm_major_rewrites_a_local_chart_dependency() {
         read(dir.path(), "charts/app/Chart.yaml"),
         "apiVersion: v2\nname: app\nversion: 1.0.1\ndependencies:\n  # the shared chart\n  - name: core\n    version: \"^2.0.0\" # keep in step\n    repository: file://../core\n  - name: redis\n    version: 17.0.0\n    repository: https://charts.example.com\n"
     );
+}
+
+#[test]
+fn chart_dependency_that_cannot_be_edited_fails_before_anything_is_written() {
+    let app = "apiVersion: v2\nname: app\nversion: 1.0.0\ndependencies: [{name: core, version: \"^1.0.0\", repository: \"file://../core\"}]\n";
+    let dir = repo(&[
+        (
+            "charts/core/Chart.yaml",
+            "apiVersion: v2\nname: core\nversion: 1.0.0\n",
+        ),
+        ("charts/app/Chart.yaml", app),
+    ]);
+    changeset(dir.path(), "break", "core: major");
+    let err = release(dir.path(), true).unwrap_err().to_string();
+    assert!(err.contains("charts/app/Chart.yaml"), "{err}");
+    assert_eq!(
+        read(dir.path(), "charts/core/Chart.yaml"),
+        "apiVersion: v2\nname: core\nversion: 1.0.0\n"
+    );
+    assert_eq!(read(dir.path(), "charts/app/Chart.yaml"), app);
 }

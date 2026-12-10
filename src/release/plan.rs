@@ -419,6 +419,7 @@ pub fn assemble(
 
     apply_fixed_groups(&mut bumps_per_package, packages, config);
     apply_linked_groups(&mut bumps_per_package, config);
+    release_left_pre_releases(&mut bumps_per_package, packages, config, pre_state);
     let cascade = apply_dependency_cascading(&mut bumps_per_package, packages, config, pre_state);
     add_dependency_entries(
         &mut bumps_per_package,
@@ -473,8 +474,11 @@ pub fn assemble(
 /// Fails when a changeset or a group names a package that wasn't detected,
 /// with the message `check` gives, so a typo stops `version` before any
 /// manifest is written and `status` never plans a release from 0.0.0. Also
-/// fails when a dependent's range has to move and can't be moved.
+/// fails when a dependent's range has to move and can't be moved, or its
+/// manifest can't be edited, so a range never fails half-way through a
+/// release.
 pub fn check(
+    repo_root: &std::path::Path,
     plan: &ReleasePlan,
     changesets: &[Changeset],
     packages: &[Package],
@@ -527,10 +531,7 @@ pub fn check(
             release.name
         );
     }
-    if let Some(update) = plan.range_updates.iter().find(|u| u.range.is_none()) {
-        anyhow::bail!(crate::release::deps::unmovable(update));
-    }
-    Ok(())
+    crate::release::deps::check_ranges(&plan.range_updates, repo_root)
 }
 
 fn apply_fixed_groups(bumps: &mut BumpMap, packages: &[Package], config: &Config) {
@@ -604,21 +605,56 @@ fn apply_linked_groups(bumps: &mut BumpMap, config: &Config) {
     }
 }
 
+/// On the release that leaves pre mode, every package still on a
+/// pre-release from this pre mode gets its stable version, changeset or
+/// not, as changesets does: a dependent the cascade moved to a pre-release
+/// would otherwise stay on it, requiring a version that's never published.
+fn release_left_pre_releases(
+    bumps: &mut BumpMap,
+    packages: &[Package],
+    config: &Config,
+    pre_state: Option<&PreState>,
+) {
+    let Some(state) = pre_state.filter(|s| s.mode == "exit") else {
+        return;
+    };
+    for pkg in packages {
+        if pkg.version.pre.is_none() || !state.packages_released.contains_key(&pkg.name) {
+            continue;
+        }
+        let entry = bumps
+            .entry(pkg.name.clone())
+            .or_insert((BumpLevel::None, Vec::new()));
+        if entry.0 > BumpLevel::None {
+            continue;
+        }
+        entry.0 = BumpLevel::Patch;
+        entry.1.push(generated_entry(
+            "pre-exit",
+            BumpLevel::Patch,
+            &format!("#### Stable release of {}", pkg.version),
+            config,
+        ));
+    }
+}
+
 /// What the dependency cascade did: each dependent with the bumped
-/// packages it depends on, the bump it got, and the ranges that move.
+/// packages it depends on, and the ranges that move.
 #[derive(Default)]
 struct Cascade {
     updated: BTreeMap<String, BTreeSet<String>>,
-    levels: BTreeMap<String, BumpLevel>,
     range_updates: Vec<RangeUpdate>,
 }
 
-/// Bumps the dependents of bumped packages, transitively. A dependent is
-/// updated when the new version leaves the range it declares, whatever
-/// `update_internal_dependencies` says, since its manifest would otherwise
-/// stop resolving; and when that setting asks for the bump's level ("patch"
-/// for every bump, "minor" for minor and major ones). The changelog entry
-/// waits until the new versions are known, so it can name them.
+/// Gives the dependents of bumped packages a patch, transitively. A
+/// dependent is updated when the new version leaves the range it declares,
+/// whatever `update_internal_dependencies` says, since its manifest would
+/// otherwise stop resolving; and when that setting asks for the bump's
+/// level ("patch" for every bump, "minor" for minor and major ones). A
+/// dev-dependency only has its range moved: it isn't part of what the
+/// dependent ships, so it gets no release for it, as in changesets. The
+/// changelog entry waits until the new versions are known, so it can name
+/// them.
 fn apply_dependency_cascading(
     bumps: &mut BumpMap,
     packages: &[Package],
@@ -647,22 +683,18 @@ fn apply_dependency_cascading(
                 continue;
             };
             for edge in edges.iter().filter(|e| e.dependent != name) {
-                if !needs_update(edge, bump, &version, threshold) {
+                if edge.dependency.kind == DependencyKind::Dev
+                    || !needs_update(edge, bump, &version, threshold, packages)
+                {
                     continue;
                 }
-                let level = cascade_level(edge, bump);
                 let entry = bumps
                     .entry(edge.dependent.clone())
                     .or_insert((BumpLevel::None, Vec::new()));
-                if entry.0 < level {
-                    entry.0 = level;
+                if entry.0 < BumpLevel::Patch {
+                    entry.0 = BumpLevel::Patch;
                     changed = true;
                 }
-                let own = cascade
-                    .levels
-                    .entry(edge.dependent.clone())
-                    .or_insert(BumpLevel::None);
-                *own = (*own).max(level);
                 cascade
                     .updated
                     .entry(edge.dependent.clone())
@@ -679,14 +711,14 @@ fn apply_dependency_cascading(
     let mut seen = BTreeSet::new();
     for (name, bump, version) in bumped(bumps) {
         for edge in dependents_map.get(&name).into_iter().flatten() {
-            if edge.dependent == name || !needs_update(edge, bump, &version, threshold) {
+            if edge.dependent == name || !needs_update(edge, bump, &version, threshold, packages) {
                 continue;
             }
             let Some(current) = &edge.dependency.range else {
                 continue;
             };
             let flavor = crate::release::deps::flavor(&edge.package_type);
-            let moved = range::rewrite(current, &version);
+            let moved = range::rewrite(current, &version, bump, flavor);
             let admits = range::satisfies(&version, current, flavor) != Some(false);
             if moved.as_deref() == Some(current.as_str()) || (moved.is_none() && admits) {
                 continue;
@@ -713,26 +745,25 @@ fn needs_update(
     bump: BumpLevel,
     version: &Version,
     threshold: Option<BumpLevel>,
+    packages: &[Package],
 ) -> bool {
     let flavor = crate::release::deps::flavor(&edge.package_type);
-    let leaves_range = edge
-        .dependency
-        .range
-        .as_deref()
-        .and_then(|r| range::satisfies(version, r, flavor))
+    let leaves_range = effective_range(edge, packages)
+        .and_then(|r| range::satisfies(version, &r, flavor))
         == Some(false);
     leaves_range || threshold.is_some_and(|t| bump >= t)
 }
 
-/// A patch, except for a peer dependency that gets a minor or major: the
-/// dependent's own consumers then have to install a new version of the
-/// peer, which changesets treats as breaking for the dependent.
-fn cascade_level(edge: &Edge, bump: BumpLevel) -> BumpLevel {
-    if edge.dependency.kind == DependencyKind::Peer && bump >= BumpLevel::Minor {
-        BumpLevel::Major
-    } else {
-        BumpLevel::Patch
+/// The range to check a new version against: the one written, or for a
+/// `workspace:*`, `workspace:^` or `workspace:~` spec, the range it's
+/// published as, built on the dependency's current version.
+fn effective_range(edge: &Edge, packages: &[Package]) -> Option<String> {
+    if let Some(range) = &edge.dependency.range {
+        return Some(range.clone());
     }
+    let op = edge.dependency.published_as?;
+    let current = packages.iter().find(|p| p.name == edge.dependency.name)?;
+    Some(format!("{op}{}", current.version))
 }
 
 fn new_version(
@@ -801,11 +832,7 @@ fn add_dependency_entries(
         };
         entries.push(generated_entry(
             DEPENDENCY_LIST,
-            cascade
-                .levels
-                .get(dependent)
-                .copied()
-                .unwrap_or(BumpLevel::Patch),
+            BumpLevel::Patch,
             &format!("#### Updated dependencies\n\n{}", lines.join("\n")),
             config,
         ));

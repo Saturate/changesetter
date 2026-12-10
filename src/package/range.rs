@@ -4,6 +4,7 @@
 
 use std::cmp::Ordering;
 
+use crate::changeset::types::BumpLevel;
 use crate::package::types::Version;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,20 +37,72 @@ pub fn is_any(range: &str) -> bool {
 }
 
 /// `range` moved to `version` with its operator kept: `^1.0.0` becomes
-/// `^2.0.0`, `=1.0.0` becomes `=2.0.0`, a bare `1.0` becomes `2.0.0`. `None`
-/// for ranges with more than one comparator, an upper bound or wildcards,
-/// which only a person can move without changing what they mean.
-pub fn rewrite(range: &str, version: &Version) -> Option<String> {
-    let (op, rest) = split_op(range.trim());
-    if rest.contains([' ', ',', '|']) || partial(rest)?.wildcard {
-        return None;
-    }
-    let op = match op {
-        "" | "^" | "~" | "=" | ">=" => op,
-        ">" => ">=",
-        _ => return None,
+/// `^2.0.0`, `=1.0.0` becomes `=2.0.0`, a bare `1.0` becomes `2.0.0`. A
+/// bounded range moves its lower bound to `version` and keeps its upper
+/// bound while that still admits `version`, or else puts it one `bump`
+/// above, as changesets does: `>=1.0.0 <2.0.0` and a major to 2.0.0 give
+/// `>=2.0.0 <3.0.0`. `None` for alternatives, wildcards, a lone upper bound
+/// and other ranges only a person can move without changing what they mean.
+pub fn rewrite(range: &str, version: &Version, bump: BumpLevel, flavor: Flavor) -> Option<String> {
+    let range = range.trim();
+    let tokens: Vec<String> = match flavor {
+        Flavor::Cargo => range.split(',').map(|t| t.trim().to_string()).collect(),
+        Flavor::Npm if range.contains("||") || range.contains(" - ") => return None,
+        Flavor::Npm => join_ops(range.split([' ', ',']).filter(|t| !t.is_empty())),
     };
-    Some(format!("{op}{version}"))
+    match tokens.as_slice() {
+        [single] => {
+            let (op, rest) = split_op(single);
+            if partial(rest)?.wildcard {
+                return None;
+            }
+            let op = match op {
+                "" | "^" | "~" | "=" | ">=" => op,
+                ">" => ">=",
+                _ => return None,
+            };
+            Some(format!("{op}{version}"))
+        }
+        [first, second] => {
+            let is_lower = |t: &str| t.starts_with('>');
+            let is_upper = |t: &str| t.starts_with('<');
+            let (lower_first, upper) = if is_lower(first) && is_upper(second) {
+                (true, second)
+            } else if is_upper(first) && is_lower(second) {
+                (false, first)
+            } else {
+                return None;
+            };
+            for token in [first, second] {
+                let (_, rest) = split_op(token);
+                if partial(rest)?.wildcard {
+                    return None;
+                }
+            }
+            let upper =
+                if comparator_set(upper, flavor).is_some_and(|set| set_matches(&set, version)) {
+                    upper.clone()
+                } else {
+                    let next = match bump {
+                        BumpLevel::Major => version.bump_major(),
+                        BumpLevel::Minor => version.bump_minor(),
+                        _ => version.bump_patch(),
+                    };
+                    format!("<{next}")
+                };
+            let lower = format!(">={version}");
+            let separator = match flavor {
+                Flavor::Cargo => ", ",
+                Flavor::Npm => " ",
+            };
+            Some(if lower_first {
+                format!("{lower}{separator}{upper}")
+            } else {
+                format!("{upper}{separator}{lower}")
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Semver precedence, build metadata aside.
@@ -420,7 +473,7 @@ mod tests {
     #[test]
     fn rewrite_keeps_the_operator() {
         let new = v("2.0.0");
-        let r = |range: &str| rewrite(range, &new);
+        let r = |range: &str| rewrite(range, &new, BumpLevel::Major, Flavor::Npm);
         assert_eq!(r("^1.0.0").as_deref(), Some("^2.0.0"));
         assert_eq!(r("~1.0").as_deref(), Some("~2.0.0"));
         assert_eq!(r("=1.0.0").as_deref(), Some("=2.0.0"));
@@ -428,12 +481,42 @@ mod tests {
         assert_eq!(r(">=1.0.0").as_deref(), Some(">=2.0.0"));
         assert_eq!(r(">1.0.0").as_deref(), Some(">=2.0.0"));
         assert_eq!(r("<2.0.0"), None);
-        assert_eq!(r(">=1.0.0 <2.0.0"), None);
         assert_eq!(r("1.x"), None);
         assert_eq!(r("^1 || ^2"), None);
         assert_eq!(
-            rewrite("^1.0.0", &v("1.0.1-beta.0")).as_deref(),
+            rewrite("^1.0.0", &v("1.0.1-beta.0"), BumpLevel::Patch, Flavor::Npm).as_deref(),
             Some("^1.0.1-beta.0")
+        );
+    }
+
+    #[test]
+    fn rewrite_moves_both_bounds_of_a_bounded_range() {
+        let r =
+            |range: &str, version: &str, bump, flavor| rewrite(range, &v(version), bump, flavor);
+        assert_eq!(
+            r(">=0.1.0, <0.2.0", "0.2.0", BumpLevel::Minor, Flavor::Cargo).as_deref(),
+            Some(">=0.2.0, <0.3.0")
+        );
+        assert_eq!(
+            r(">=1.0.0 <3.0.0", "2.0.0", BumpLevel::Major, Flavor::Npm).as_deref(),
+            Some(">=2.0.0 <3.0.0")
+        );
+        assert_eq!(
+            r(">=1.0.0 <=2.0.0", "2.0.0", BumpLevel::Major, Flavor::Npm).as_deref(),
+            Some(">=2.0.0 <=2.0.0")
+        );
+        assert_eq!(
+            r(">=1.0.0 <2.0.0", "2.0.0", BumpLevel::Major, Flavor::Npm).as_deref(),
+            Some(">=2.0.0 <3.0.0")
+        );
+        assert_eq!(
+            r(
+                ">=1.0.0 <2.0.0 || ^3",
+                "2.0.0",
+                BumpLevel::Major,
+                Flavor::Npm
+            ),
+            None
         );
     }
 

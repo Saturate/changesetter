@@ -175,41 +175,35 @@ impl Adapter for CargoAdapter {
         Ok(deps)
     }
 
-    fn write_dependency_range(&self, dependency: &Dependency, range: &str) -> anyhow::Result<()> {
-        let path = &dependency.manifest;
-        let mut doc = Self::read_document(path)?;
+    fn edit_dependency_range(
+        &self,
+        content: &str,
+        dependency: &Dependency,
+        range: &str,
+    ) -> anyhow::Result<String> {
+        let mut doc: toml_edit::DocumentMut = content.parse()?;
         let mut item = doc.as_item_mut();
         for key in &dependency.table {
             item = item
                 .as_table_like_mut()
                 .and_then(|t| t.get_mut(key))
-                .ok_or_else(|| anyhow::anyhow!("no [{key}] in {}", path.display()))?;
+                .ok_or_else(|| anyhow::anyhow!("no [{key}] table"))?;
         }
         let entry = item
             .as_table_like_mut()
             .and_then(|t| t.get_mut(&dependency.key))
-            .ok_or_else(|| {
-                anyhow::anyhow!("no dependency {} in {}", dependency.key, path.display())
-            })?;
+            .ok_or_else(|| anyhow::anyhow!("no dependency {}", dependency.key))?;
         let version = match entry.as_table_like_mut() {
             Some(t) => t.get_mut("version"),
             None => Some(entry),
         };
         let Some(value) = version.and_then(|v| v.as_value_mut()) else {
-            anyhow::bail!(
-                "dependency {} in {} has no version",
-                dependency.key,
-                path.display()
-            );
+            anyhow::bail!("dependency {} has no version", dependency.key);
         };
         let decor = value.decor().clone();
         *value = toml_edit::Value::from(range);
         *value.decor_mut() = decor;
-        std::fs::write(path, doc.to_string()).map_err(|e| ChangesetterError::ManifestWrite {
-            path: path.clone(),
-            reason: e.to_string(),
-        })?;
-        Ok(())
+        Ok(doc.to_string())
     }
 }
 
@@ -273,6 +267,7 @@ fn declared(
                 name: package_name(key, item),
                 kind,
                 range: version_of(item),
+                published_as: None,
                 manifest: root,
                 table,
                 key: key.to_string(),
@@ -283,6 +278,7 @@ fn declared(
         name: package_name(key, item),
         kind,
         range: version_of(item),
+        published_as: None,
         manifest: manifest.to_path_buf(),
         table: table.to_vec(),
         key: key.to_string(),
