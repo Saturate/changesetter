@@ -310,6 +310,8 @@ prefix = "AB#"
 url = "https://dev.azure.com/acme/_workitems/edit/{id}"
 ```
 
+The collection is read as the part of the URL before `/{project}/_git/`. An Azure DevOps Server remote without the project segment, like `https://ado.contoso.com/tfs/Main/_git/Repo` (the short form for a repository named after its project), has no project to drop, so work items would link to `https://ado.contoso.com/tfs/_workitems/edit/123`, without the collection. Set `repo_url` to the long form, `https://ado.contoso.com/tfs/Main/Repo/_git/Repo`, or add `#` and `AB#` entries to `[[changelog.issue_links]]` with `url = "https://ado.contoso.com/tfs/Main/_workitems/edit/{id}"`.
+
 The pull request and commit are added only in grouped changelogs, where every entry is one list item. In a flat changelog, `links = true` links issue references only. `status --output json` and `release --output json` have `commit`, `author`, `pr` and `work_items` for every entry either way. Without `--output json`, `links`, a [changelog template](#changelog-template), `version-pr --print-context` or a [version PR template](#version-pr-description) other than the `sections` preset, the history isn't read at all.
 
 `repo_url` defaults to the `origin` remote. A remote with no web pages (a local path or `file://`) gives no links, and an SSH host alias from `~/.ssh/config` can't be turned into the real host, so set `repo_url` in those cases.

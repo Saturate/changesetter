@@ -729,6 +729,26 @@ mod tests {
     }
 
     #[test]
+    fn a_server_url_without_a_project_needs_the_work_item_url_set() {
+        let repo = "https://ado.corp.example/tfs/Main/_git/Repo";
+        assert_eq!(
+            linker(Some(repo), &[]).work_item_url(5),
+            Some("https://ado.corp.example/tfs/_workitems/edit/5".into())
+        );
+        let set = linker(
+            Some(repo),
+            &[(
+                "AB#",
+                "https://ado.corp.example/tfs/Main/_workitems/edit/{id}",
+            )],
+        );
+        assert_eq!(
+            set.work_item_url(5),
+            Some("https://ado.corp.example/tfs/Main/_workitems/edit/5".into())
+        );
+    }
+
+    #[test]
     fn a_repository_named_git_is_not_azure_devops() {
         for remote in [
             "https://github.com/owner/_git",
