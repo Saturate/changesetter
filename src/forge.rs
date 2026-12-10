@@ -167,8 +167,10 @@ fn retry_after(header: Option<&str>) -> std::time::Duration {
 /// The Authorization header for an Azure DevOps token. The job's
 /// `System.AccessToken` is a JWT and goes as a bearer token; a personal
 /// access token is only accepted as Basic auth, with an empty user name.
+/// A JWT is three dot-separated parts, the first base64url JSON, which
+/// always starts `eyJ` (`{"`).
 fn azure_auth(token: &str) -> String {
-    if token.split('.').count() == 3 {
+    if token.starts_with("eyJ") && token.split('.').count() == 3 {
         format!("Bearer {token}")
     } else {
         format!("Basic {}", base64(format!(":{token}").as_bytes()))
@@ -1221,6 +1223,14 @@ pub(crate) mod tests {
         // base64(":pat123")
         assert_eq!(seen[0].auth, "Basic OnBhdDEyMw==");
         assert_eq!(seen[1].auth, format!("Bearer {JOB_TOKEN}"));
+    }
+
+    #[test]
+    fn only_a_token_shaped_like_a_jwt_goes_as_a_bearer_token() {
+        assert_eq!(azure_auth(JOB_TOKEN), format!("Bearer {JOB_TOKEN}"));
+        // base64(":a.b.c")
+        assert_eq!(azure_auth("a.b.c"), "Basic OmEuYi5j");
+        assert!(azure_auth("eyJabc").starts_with("Basic "));
     }
 
     #[test]
