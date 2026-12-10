@@ -18,6 +18,10 @@ inputs:
     description: Title for the version PR
     required: false
     default: "Version Packages"
+  base:
+    description: Version-PR mode only, the branch the version PR targets and the only branch whose pushes it runs for. Defaults to the repository's default branch; a release branch's workflow sets it to that branch.
+    required: false
+    default: ${{ github.event.repository.default_branch }}
   token:
     description: GitHub token for creating releases and PRs. Pass a GitHub App token or PAT for repos with branch protection.
     required: false
@@ -207,6 +211,7 @@ runs:
       env:
         GITHUB_TOKEN: ${{ inputs.token }}
         PR_TITLE: ${{ inputs.version-pr-title }}
+        BASE: ${{ inputs.base }}
         GITHUB_RELEASE: ${{ inputs.github-release }}
         DRAFT: ${{ inputs.draft }}
       run: |
@@ -220,12 +225,30 @@ runs:
             exit 0 ;;
         esac
 
+        # Events without the repository in their payload, such as schedule,
+        # leave the default empty: origin's HEAD names the default branch.
+        if [ -z "${BASE:-}" ]; then
+          BASE=$(git ls-remote --symref origin HEAD | awk '/^ref:/ { sub("refs/heads/", "", $2); b = $2 } END { print b }')
+        fi
+        if [ -z "$BASE" ]; then
+          echo "::error::Couldn't tell the repository's default branch; set the base input"
+          exit 1
+        fi
+        # The base, not the branch this run is for: a workflow_dispatch on a
+        # feature branch or a merge queue run builds unmerged code, which
+        # must not reach the version PR. The CLI checks this too.
+        if [ -n "${GITHUB_REF:-}" ] && [ "$GITHUB_REF" != "refs/heads/${BASE}" ]; then
+          echo "::notice::Version PR mode runs only for pushes to ${BASE}; this run is for ${GITHUB_REF}, so it does nothing."
+          echo "released=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
         if ! changesetter version-pr --help > /dev/null 2>&1; then
           echo "::error::Version PR mode needs changesetter 0.9.0 or newer (changesetter version-pr)"
           exit 1
         fi
 
-        FLAGS=(--provider github --base "$GITHUB_REF_NAME" --title "$PR_TITLE" --output json)
+        FLAGS=(--provider github --base "$BASE" --title "$PR_TITLE" --output json)
         if [ "$GITHUB_RELEASE" != "true" ]; then FLAGS+=(--no-github-release); fi
         if [ "$DRAFT" = "true" ]; then FLAGS+=(--draft); fi
         OUT=$(changesetter version-pr "${FLAGS[@]}")

@@ -86,7 +86,7 @@ run_steps() {
   OUT="$FX/out-$1"; : > "$OUT"
   start_mock
   GITHUB_OUTPUT="$OUT" GITHUB_TOKEN=x GITHUB_API_URL="$API" GITHUB_REPOSITORY=o/r \
-    GITHUB_SHA="$(git rev-parse HEAD)" GITHUB_REF_NAME=main PR_TITLE="Version Packages" \
+    GITHUB_SHA="$(git rev-parse HEAD)" GITHUB_REF_NAME="${REF_NAME:-main}" PR_TITLE="Version Packages" \
     GITHUB_RELEASE=true DRAFT=false \
     bash -eo pipefail "$STEPS/version-pr.sh" > "$FX/log-$1" 2>&1 || echo "version-pr failed" >> "$FX/log-$1"
   stop_mock
@@ -168,6 +168,18 @@ check "nothing tagged, no version branch" '[ -z "$(remote_tag_at v1.1.0)" ] && [
 echo "Q2: the CLI also refuses a pull request ref"
 GITHUB_REF=refs/pull/3/merge run_steps 2
 check "nothing tagged" '! grep -q "version-pr failed" "$FX/log-2" && [ -z "$(remote_tag_at v1.1.0)" ] && [ "$(out 2 released)" = false ]'
+
+echo "U: workflow_dispatch on a feature branch with a version PR merge"
+new_repo u; M=$(version_pr_merge 1.1.0 late); label_merge "$M"
+GITHUB_REF=refs/heads/feature REF_NAME=feature run_steps 1
+check "step succeeds with released=false" '! grep -q "version-pr failed" "$FX/log-1" && [ "$(out 1 released)" = false ]'
+check "nothing tagged, no version branch" '[ -z "$(remote_tag_at v1.1.0)" ] && [ -z "$(git ls-remote "$O" refs/heads/changesetter/version-packages)" ]'
+echo "U2: push to the default branch, base read from origin's HEAD"
+GITHUB_REF=refs/heads/main run_steps 2
+check "released and version PR opened" '[ "$(out 2 released)" = true ] && [ "$(remote_tag_at v1.1.0)" = "$M" ] && [ "$(out 2 pr-url)" = https://github.test/pull/1 ]'
+echo "U3: a release branch names its base"
+BASE=feature GITHUB_REF=refs/heads/feature REF_NAME=feature run_steps 3
+check "the run for the base branch isn't skipped" '! grep -q "does nothing" "$FX/log-3" && ! grep -q "version-pr failed" "$FX/log-3"'
 
 echo "G: API failure fails the step"
 new_repo g; M=$(version_pr_merge 1.1.0); label_merge "$M"

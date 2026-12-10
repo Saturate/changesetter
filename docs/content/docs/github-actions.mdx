@@ -110,6 +110,7 @@ Before releasing, the action deletes local tags that origin doesn't have: a self
 | `draft` | `false` | Create releases as drafts |
 | `version-pr` | `false` | Use version-PR mode instead of direct release |
 | `version-pr-title` | `"Version Packages"` | Title for the version PR |
+| `base` | the repository's default branch | Version-PR mode only: the branch the version PR targets, and the only branch whose pushes it runs for |
 | `version` | `latest` | changesetter version to install |
 
 ### Outputs
@@ -157,7 +158,7 @@ The flow:
 
 A version PR merge that also brings in changesets merged while it was open does both: it releases, then opens a new version PR for those changesets.
 
-Releasing is safe to repeat. Tags and GitHub Releases that already exist are left alone. A re-run of the merge's own run sets `released` again with every tag of the merge, so publish steps that never ran because a later step failed run on the re-run. If the run for a merge was cancelled or failed partway, the next push to main finishes the release of the last merged version PR, and then `released` only has what that run created, so later pushes don't publish it again. On a `pull_request` or `pull_request_target` run, or a push to a branch other than the one the version PR targets, version-PR mode does nothing.
+Releasing is safe to repeat. Tags and GitHub Releases that already exist are left alone. A re-run of the merge's own run sets `released` again with every tag of the merge, so publish steps that never ran because a later step failed run on the re-run. If the run for a merge was cancelled or failed partway, the next push to main finishes the release of the last merged version PR, and then `released` only has what that run created, so later pushes don't publish it again. On a `pull_request` or `pull_request_target` run, or any run for a ref other than the `base` branch (a `workflow_dispatch` on a feature branch, a merge queue run), version-PR mode does nothing, since those check out unmerged code. `base` defaults to the repository's default branch, read from the event, or from origin's `HEAD` for events without the repository in their payload. A workflow that releases from another branch, such as `release/1.x`, has to set `base` to it; before, the action used the branch the run was for.
 
 The action runs [`changesetter version-pr --provider github`](/cli#changesetter-version-pr), which makes the API calls itself with the `token` input, so pipelines that don't use the action can run the same loop.
 
