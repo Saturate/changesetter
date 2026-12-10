@@ -1175,7 +1175,7 @@ mod tests {
                 return (200, r#"{"results":[{}]}"#.into());
             }
             if s.path.contains("/diffs/commits?") {
-                let diff = serde_json::json!({"commonCommit": merge, "behindCount": 0});
+                let diff = serde_json::json!({ "commonCommit": merge });
                 return (200, diff.to_string());
             }
             let pr = serde_json::json!({

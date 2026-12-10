@@ -134,7 +134,7 @@ function handlerFor(head, { merged, prStatus, openPr = null, queryData, target, 
     }
     if (call.method === "GET" && call.url.includes("/diffs/commits?")) {
       const merge = new URL(call.url).searchParams.get("baseVersion");
-      return { status: 200, data: { commonCommit: merge, behindCount: 0 } };
+      return { status: 200, data: { commonCommit: merge } };
     }
     if (call.method === "POST" && call.url.includes("/pullrequests?")) return { status: 201, data: { pullRequestId: 8 } };
     if (call.method === "POST" && call.url.includes("/labels?")) return { status: 200, data: { name: call.body.name } };

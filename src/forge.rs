@@ -367,12 +367,13 @@ impl Azure {
 
     /// Whether `merge` is in the history of `commit`, asked of the API
     /// rather than local history, which a shallow checkout doesn't have.
-    /// With `merge` as the base, `behindCount` counts its commits that
-    /// `commit` lacks. A 404 is the answer for a commit the server can't
-    /// relate, as after a history rewrite: the merge isn't in it either.
+    /// `commonCommit` is the merge base of the two, so it is `merge` exactly
+    /// when `merge` is an ancestor of `commit`. A commit the server can't
+    /// find or relate, as after a history rewrite, gets a 404 or a 400
+    /// (TF401175): the merge isn't in that history either.
     fn contains(&self, commit: &str, merge: &str) -> anyhow::Result<bool> {
         let what = "Version PR merge ancestry check";
-        // $top=1: only the counts are read, not the changed files.
+        // $top=1: only the merge base is read, not the changed files.
         let url = format!(
             "{}diffs/commits?baseVersion={merge}&baseVersionType=commit&targetVersion={}&targetVersionType=commit&$top=1&api-version=7.1",
             self.api,
@@ -380,12 +381,17 @@ impl Azure {
         );
         match self.http.send(what, "GET", &url, None)? {
             (404, _, _) => Ok(false),
-            (status, Some(diff), _) if (200..300).contains(&status) && diff.is_object() => {
-                let common = diff["commonCommit"]
-                    .as_str()
-                    .is_some_and(|c| c.eq_ignore_ascii_case(merge));
-                Ok(common && diff["behindCount"].as_u64() == Some(0))
+            (400, _, text) => {
+                eprintln!(
+                    "warning: {}; treating version PR merge {merge} as not in {commit}'s history",
+                    http_error(what, 400, &text)
+                );
+                Ok(false)
             }
+            (status, Some(diff), _) if (200..300).contains(&status) && diff.is_object() => Ok(diff
+                ["commonCommit"]
+                .as_str()
+                .is_some_and(|c| c.eq_ignore_ascii_case(merge))),
             (status, _, text) => Err(http_error(what, status, &text)),
         }
     }
@@ -538,7 +544,7 @@ impl Forge for Azure {
     fn recover_merged_version_pr(&self, commit: &str) -> anyhow::Result<Option<MergedPr>> {
         let source = Self::source_ref();
         let url = format!(
-            "{}pullrequests?searchCriteria.status=completed&searchCriteria.sourceRefName={}&searchCriteria.targetRefName={}&$top=20&api-version=7.1",
+            "{}pullrequests?searchCriteria.status=completed&searchCriteria.sourceRefName={}&searchCriteria.targetRefName={}&$top=100&api-version=7.1",
             self.api,
             encode(&source),
             encode(&self.target_ref())
@@ -549,7 +555,8 @@ impl Forge for Azure {
         let last = data["value"].as_array().and_then(|prs| {
             prs.iter()
                 .filter(|pr| pr["status"] == "completed" && pr["sourceRefName"] == source.as_str())
-                // The API documents no order, so the newest is picked here.
+                // The API documents no order, so a page of 100 is read and the
+                // newest picked here.
                 // closedDate is UTC with a varying number of fractional
                 // digits, so only its whole seconds sort as text; the id
                 // breaks a tie.
@@ -1046,8 +1053,7 @@ pub(crate) mod tests {
             if s.path.contains("/diffs/commits?") {
                 return (
                     200,
-                    serde_json::json!({"commonCommit": MERGE, "aheadCount": 3, "behindCount": 0})
-                        .to_string(),
+                    serde_json::json!({"commonCommit": MERGE, "aheadCount": 3}).to_string(),
                 );
             }
             let value = [
@@ -1072,7 +1078,7 @@ pub(crate) mod tests {
         assert_eq!(seen[0].method, "GET");
         assert_eq!(
             seen[0].path,
-            "/My%20Project/_apis/git/repositories/repo-id/pullrequests?searchCriteria.status=completed&searchCriteria.sourceRefName=refs%2Fheads%2Fchangesetter%2Fversion-packages&searchCriteria.targetRefName=refs%2Fheads%2Fmain&$top=20&api-version=7.1"
+            "/My%20Project/_apis/git/repositories/repo-id/pullrequests?searchCriteria.status=completed&searchCriteria.sourceRefName=refs%2Fheads%2Fchangesetter%2Fversion-packages&searchCriteria.targetRefName=refs%2Fheads%2Fmain&$top=100&api-version=7.1"
         );
         assert_eq!(
             seen[1].path,
@@ -1088,8 +1094,7 @@ pub(crate) mod tests {
             if s.path.contains("/diffs/commits?") {
                 return (
                     200,
-                    serde_json::json!({"commonCommit": TARGET, "aheadCount": 1, "behindCount": 1})
-                        .to_string(),
+                    serde_json::json!({"commonCommit": TARGET, "aheadCount": 1}).to_string(),
                 );
             }
             let value = [completed(2, "2026-02-01T00:00:00Z", MERGE)];
@@ -1108,6 +1113,35 @@ pub(crate) mod tests {
             (200, serde_json::json!({ "value": value }).to_string())
         });
         assert_eq!(azure(&url).recover_merged_version_pr("head").unwrap(), None);
+    }
+
+    #[test]
+    fn azure_recovery_treats_an_unresolvable_merge_as_not_contained() {
+        let (url, _) = serve(|s| {
+            if s.path.contains("/diffs/commits?") {
+                return (
+                    400,
+                    r#"{"message":"TF401175: The version descriptor could not be resolved"}"#
+                        .into(),
+                );
+            }
+            let value = [completed(2, "2026-02-01T00:00:00Z", MERGE)];
+            (200, serde_json::json!({ "value": value }).to_string())
+        });
+        assert_eq!(azure(&url).recover_merged_version_pr("head").unwrap(), None);
+
+        let (url, _) = serve(|s| {
+            if s.path.contains("/diffs/commits?") {
+                return (500, r#"{"message":"boom"}"#.into());
+            }
+            let value = [completed(2, "2026-02-01T00:00:00Z", MERGE)];
+            (200, serde_json::json!({ "value": value }).to_string())
+        });
+        let err = azure(&url)
+            .recover_merged_version_pr("head")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ancestry check failed: HTTP 500"), "{err}");
     }
 
     #[test]
