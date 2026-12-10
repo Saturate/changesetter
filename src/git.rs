@@ -165,6 +165,30 @@ pub(crate) fn run_git(repo_root: &Path, args: &[&str]) -> anyhow::Result<Option<
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned()))
 }
 
+/// Runs git with `input` on stdin and returns its output, whatever the
+/// exit status.
+pub(crate) fn output_with_input(
+    repo_root: &Path,
+    args: &[&str],
+    input: &str,
+) -> anyhow::Result<std::process::Output> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .args(args)
+        .current_dir(repo_root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|_| ChangesetterError::GitNotFound)?;
+    // A git that exits before reading all of stdin closes the pipe; its exit
+    // status says why, so the write error isn't the one to report.
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    Ok(child.wait_with_output()?)
+}
+
 pub fn git_add(repo_root: &Path, paths: &[&str]) -> anyhow::Result<()> {
     let mut cmd = Command::new("git");
     cmd.arg("add").current_dir(repo_root);
