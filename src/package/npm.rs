@@ -101,19 +101,24 @@ impl Adapter for NpmAdapter {
             })?;
 
         // Replacing just the value keeps everything else byte for byte:
-        // escapes like `é` or `\/`, inline arrays, line endings. The
-        // span must hold the value serde read: with the key written twice
-        // the scanner finds the first and serde keeps the last.
-        let current = json.get("version").and_then(serde_json::Value::as_str);
-        if let Some(current) = current
-            && let Some(span) = json_string_span(&content, &["version"])
-            && content.get(span.start + 1..span.end - 1) == Some(current)
-        {
-            let output = format!(
-                "{}\"{version}\"{}",
+        // escapes like `é` or `\/`, inline arrays, line endings. With the
+        // key written twice the scanner finds the first and serde keeps the
+        // last, so the result is read back before it's kept.
+        let new_version = version.to_string();
+        let spliced = json_string_span(&content, &["version"]).map(|span| {
+            format!(
+                "{}\"{new_version}\"{}",
                 &content[..span.start],
                 &content[span.end..]
-            );
+            )
+        });
+        if let Some(output) = spliced
+            && serde_json::from_str::<serde_json::Value>(&output)
+                .ok()
+                .and_then(|v| v.get("version").and_then(|v| v.as_str()).map(str::to_owned))
+                .as_deref()
+                == Some(new_version.as_str())
+        {
             std::fs::write(&pkg_json, output).map_err(|e| ChangesetterError::ManifestWrite {
                 path: pkg_json,
                 reason: e.to_string(),
@@ -504,6 +509,25 @@ mod tests {
         std::fs::write(
             dir.path().join("package.json"),
             r#"{"name": "w", "version": "1.0.1", "x": 1, "version": "1.0.0"}"#,
+        )
+        .unwrap();
+
+        NpmAdapter
+            .write_version(dir.path(), &Version::new(1, 0, 1))
+            .unwrap();
+
+        assert_eq!(
+            NpmAdapter.read_version(dir.path()).unwrap(),
+            Version::new(1, 0, 1)
+        );
+    }
+
+    #[test]
+    fn write_with_the_version_key_repeated_at_the_same_value_changes_the_one_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name": "w", "version": "1.0.0", "x": 1, "version": "1.0.0"}"#,
         )
         .unwrap();
 
