@@ -10,7 +10,7 @@ changesetter auto-detects packages by scanning for known manifest files using `g
 | Manifest | Ecosystem | Name source | Version field |
 |---|---|---|---|
 | `Cargo.toml` | Rust | `package.name` | `package.version` |
-| `Cargo.toml` (workspace) | Rust | `workspace.package.name` | `workspace.package.version` |
+| `Cargo.toml` (workspace) | Rust | `package.name` of a root crate with `version.workspace = true`, else `workspace.package.name` | `workspace.package.version` |
 | `package.json` | Node | `name` | `version` |
 | `pyproject.toml` | Python (PEP 621) | `project.name` | `project.version` |
 | `pyproject.toml` | Python (Poetry) | `tool.poetry.name` | `tool.poetry.version` |
@@ -24,7 +24,9 @@ Only the Cargo, Node and Helm adapters read dependencies, so only those packages
 
 Detects single crates and workspaces. When a Cargo.toml has `workspace.package.version`, the workspace is treated as a single package by default. A virtual workspace root without that version is skipped; its member crates are still detected.
 
-Member crates with `version.workspace = true` are skipped (they inherit the workspace version). To bump workspace members independently, list them in `changesetter.toml`:
+One `workspace.package.version` is one package, however many crates inherit it. When the root Cargo.toml is also a crate with `version.workspace = true`, that package takes the root crate's `package.name`; otherwise it takes `workspace.package.name`, or no name. Releasing it writes `workspace.package.version`, so the root crate and every member with `version.workspace = true` move to the new version together.
+
+Member crates with `version.workspace = true` are skipped, since that one package covers them. Listing such a member under `[[package]]` fails with an error naming its Cargo.toml: bumping it alone would change the version of every crate sharing it without releasing them. To bump workspace members independently, give each its own `version` and list them in `changesetter.toml`:
 
 ```toml
 [[package]]

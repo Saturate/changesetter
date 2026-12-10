@@ -25,8 +25,35 @@ impl CargoAdapter {
     }
 }
 
-impl Adapter for CargoAdapter {
-    fn detect(&self, path: &Path) -> anyhow::Result<Option<Package>> {
+/// Whether `[package]` has `version.workspace = true`.
+fn inherits_version(doc: &toml_edit::DocumentMut) -> bool {
+    doc.get("package")
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_table_like())
+        .and_then(|t| t.get("workspace"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn workspace_version(doc: &toml_edit::DocumentMut) -> Option<&str> {
+    doc.get("workspace")
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_str())
+}
+
+/// A crate that inherits a version from a workspace root in another file
+/// shares that version with every other crate inheriting it. Bumping it on
+/// its own would change theirs too without releasing them, so it's refused.
+fn inherited_elsewhere(cargo_toml: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} has version.workspace = true, so its version is the workspace root's, shared with every crate that inherits it; release the workspace root instead, or give this crate a version of its own",
+        cargo_toml.display()
+    )
+}
+
+impl CargoAdapter {
+    fn detect_inner(&self, path: &Path, configured: bool) -> anyhow::Result<Option<Package>> {
         let cargo_toml = path.join("Cargo.toml");
         if !cargo_toml.exists() {
             return Ok(None);
@@ -41,17 +68,25 @@ impl Adapter for CargoAdapter {
                 .unwrap_or_default()
                 .to_string();
 
-            let version_item = pkg.get("version");
-            let is_workspace_inherited = version_item
-                .and_then(|v| v.as_table_like())
-                .and_then(|t| t.get("workspace"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-
-            if is_workspace_inherited {
-                return Ok(None);
+            // A root crate inheriting from its own [workspace.package] is
+            // the workspace's release: one version for every crate that
+            // inherits it, written to [workspace.package].
+            if inherits_version(&doc) {
+                let Some(version_str) = workspace_version(&doc) else {
+                    if configured {
+                        return Err(inherited_elsewhere(&cargo_toml));
+                    }
+                    return Ok(None);
+                };
+                return Ok(Some(Package {
+                    name,
+                    path: path.to_path_buf(),
+                    package_type: PackageType::CargoWorkspace,
+                    version: Version::parse(version_str)?,
+                }));
             }
 
+            let version_item = pkg.get("version");
             let version_str = version_item.and_then(|v| v.as_str()).unwrap_or("0.0.0");
             let version = Version::parse(version_str)?;
 
@@ -86,6 +121,16 @@ impl Adapter for CargoAdapter {
 
         Ok(None)
     }
+}
+
+impl Adapter for CargoAdapter {
+    fn detect(&self, path: &Path) -> anyhow::Result<Option<Package>> {
+        self.detect_inner(path, false)
+    }
+
+    fn detect_configured(&self, path: &Path) -> anyhow::Result<Option<Package>> {
+        self.detect_inner(path, true)
+    }
 
     fn read_version(&self, path: &Path) -> anyhow::Result<Version> {
         let cargo_toml = if path.is_file() {
@@ -103,13 +148,11 @@ impl Adapter for CargoAdapter {
             return Ok(Version::parse(v)?);
         }
 
-        if let Some(v) = doc
-            .get("workspace")
-            .and_then(|w| w.get("package"))
-            .and_then(|p| p.get("version"))
-            .and_then(|v| v.as_str())
-        {
+        if let Some(v) = workspace_version(&doc) {
             return Ok(Version::parse(v)?);
+        }
+        if inherits_version(&doc) {
+            return Err(inherited_elsewhere(&cargo_toml));
         }
 
         anyhow::bail!("no version found in {}", cargo_toml.display());
@@ -128,18 +171,19 @@ impl Adapter for CargoAdapter {
             })?;
         let mut doc = Self::read_document(&cargo_toml)?;
 
-        if doc.get("package").and_then(|p| p.get("version")).is_some() {
-            set_toml_string(&mut doc["package"]["version"], &version.to_string());
-        } else if doc
-            .get("workspace")
-            .and_then(|w| w.get("package"))
+        let own_version = doc
+            .get("package")
             .and_then(|p| p.get("version"))
-            .is_some()
-        {
+            .is_some_and(|v| v.is_str());
+        if own_version {
+            set_toml_string(&mut doc["package"]["version"], &version.to_string());
+        } else if workspace_version(&doc).is_some() {
             set_toml_string(
                 &mut doc["workspace"]["package"]["version"],
                 &version.to_string(),
             );
+        } else if inherits_version(&doc) {
+            return Err(inherited_elsewhere(&cargo_toml));
         } else {
             anyhow::bail!("no version field to update in {}", cargo_toml.display());
         }
@@ -501,6 +545,60 @@ version = "0.1.0"
             .unwrap();
         let v = adapter.read_version(dir.path()).unwrap();
         assert_eq!(v, Version::new(0, 2, 0));
+    }
+
+    const ROOT_CRATE_INHERITING: &str = "[package]\nname = \"app\"\nversion.workspace = true # shared\nedition = \"2024\"\n\n[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"1.2.0\"\n";
+
+    #[test]
+    fn root_crate_inheriting_its_own_workspace_version_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo_toml = dir.path().join("Cargo.toml");
+        std::fs::write(&cargo_toml, ROOT_CRATE_INHERITING).unwrap();
+
+        let pkg = CargoAdapter.detect(dir.path()).unwrap().unwrap();
+        assert_eq!(pkg.name, "app");
+        assert_eq!(pkg.version, Version::new(1, 2, 0));
+        assert_eq!(pkg.package_type, PackageType::CargoWorkspace);
+
+        CargoAdapter
+            .write_version(dir.path(), &Version::new(1, 3, 0))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&cargo_toml).unwrap(),
+            ROOT_CRATE_INHERITING.replace("\"1.2.0\"", "\"1.3.0\"")
+        );
+        assert_eq!(
+            CargoAdapter.read_version(dir.path()).unwrap(),
+            Version::new(1, 3, 0)
+        );
+    }
+
+    #[test]
+    fn a_configured_member_inheriting_the_workspace_version_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo_toml = dir.path().join("Cargo.toml");
+        std::fs::write(
+            &cargo_toml,
+            "[package]\nname = \"member\"\nversion.workspace = true\n",
+        )
+        .unwrap();
+
+        let err = CargoAdapter
+            .detect_configured(dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("version.workspace = true"), "{err}");
+        assert!(err.contains(&cargo_toml.display().to_string()), "{err}");
+
+        let err = CargoAdapter
+            .write_version(dir.path(), &Version::new(1, 0, 0))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("version.workspace = true"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&cargo_toml).unwrap(),
+            "[package]\nname = \"member\"\nversion.workspace = true\n"
+        );
     }
 
     #[test]
