@@ -632,7 +632,13 @@ fn release_left_pre_releases(
         entry.1.push(generated_entry(
             "pre-exit",
             BumpLevel::Patch,
-            &format!("#### Stable release of {}", pkg.version),
+            &format!(
+                "#### Stable release of {}",
+                Version {
+                    pre: None,
+                    ..pkg.version.clone()
+                }
+            ),
             config,
         ));
     }

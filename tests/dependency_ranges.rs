@@ -378,6 +378,11 @@ fn pre_exit_releases_every_package_left_on_a_pre_release() {
     assert_eq!(npm_version(dir.path(), "packages/a"), "1.0.1");
     assert_eq!(npm_version(dir.path(), "packages/b"), "1.0.1");
     assert_eq!(npm_version(dir.path(), "packages/c"), "1.0.0");
+    let changelog = read(dir.path(), "CHANGELOG.md");
+    assert!(
+        changelog.contains("Stable release of 1.0.1\n"),
+        "{changelog}"
+    );
     assert!(!dir.path().join(".changeset/pre.json").exists());
 }
 
