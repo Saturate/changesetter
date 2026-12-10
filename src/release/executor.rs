@@ -201,27 +201,48 @@ fn consume_empty_changesets(
     config: &Config,
     opts: &ExecuteOptions,
 ) -> anyhow::Result<()> {
+    let changeset_dir = config.changeset_dir(repo_root);
     let empty = changesets.iter().filter(|c| c.packages.is_empty()).count();
-    if empty == 0 || opts.snapshot.is_some() {
+    // Leaving pre mode with nothing left on a pre-release still has to end
+    // pre mode, or the next run plans the same empty exit again.
+    let leave_pre = crate::release::pre::exit_pending(&changeset_dir);
+    if (empty == 0 && !leave_pre) || opts.snapshot.is_some() {
         eprintln!("No pending changesets, nothing to release.");
         return Ok(());
     }
     if opts.dry_run {
-        eprintln!("Would remove {empty} empty changeset(s); nothing to release.");
+        if leave_pre {
+            eprintln!("Would leave pre mode; nothing to release.");
+        }
+        if empty > 0 {
+            eprintln!("Would remove {empty} empty changeset(s); nothing to release.");
+        }
         return Ok(());
     }
     if !opts.no_commit && !crate::git::is_working_tree_clean(repo_root)? {
         anyhow::bail!(ChangesetterError::DirtyWorkingTree);
     }
+    let clean_up = || -> anyhow::Result<()> {
+        remove_changesets(&changeset_dir, changesets)?;
+        if leave_pre {
+            crate::release::pre::remove_pre_state(&changeset_dir)?;
+        }
+        Ok(())
+    };
     if opts.no_commit {
-        remove_changesets(&config.changeset_dir(repo_root), changesets)?;
+        clean_up()?;
     } else {
         restoring_on_error(repo_root, || {
-            remove_changesets(&config.changeset_dir(repo_root), changesets)?;
+            clean_up()?;
             commit_version_changes(repo_root, release_plan, config, &[])
         })?;
     }
-    eprintln!("Removed {empty} empty changeset(s); nothing to release.");
+    if leave_pre {
+        eprintln!("Left pre mode; nothing to release.");
+    }
+    if empty > 0 {
+        eprintln!("Removed {empty} empty changeset(s); nothing to release.");
+    }
     Ok(())
 }
 

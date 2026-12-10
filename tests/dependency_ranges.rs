@@ -554,3 +554,20 @@ fn a_member_pinning_the_root_crate_that_shares_its_version_moves_the_pin() {
     let meta = cargo_metadata(dir.path());
     assert!(meta.status.success(), "{meta:?}");
 }
+
+#[test]
+fn leaving_pre_mode_with_nothing_on_a_pre_release_removes_pre_json() {
+    let dir = npm_workspace("", &[("a", A)]);
+    let pre = |command| changesetter::cli::pre::run_in(dir.path(), &PreArgs { command }).unwrap();
+    pre(PreCommand::Enter {
+        tag: "beta".to_string(),
+    });
+    pre(PreCommand::Exit);
+    commit_all(dir.path());
+
+    release(dir.path(), false).unwrap();
+
+    assert!(!dir.path().join(".changeset/pre.json").exists());
+    assert_eq!(git(dir.path(), &["status", "--porcelain"]), "");
+    assert_eq!(npm_version(dir.path(), "packages/a"), "1.0.0");
+}
