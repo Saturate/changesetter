@@ -511,6 +511,40 @@ pub(crate) fn packages_at(repo_root: &Path, rev: &str) -> anyhow::Result<Snapsho
     })
 }
 
+/// How the temporary worktrees' directories are named, to tell them apart
+/// from the user's own.
+const TEMP_WORKTREE_PREFIX: &str = "changesetter-since-";
+
+/// Unregisters the temporary worktrees of runs cancelled before Drop, whose
+/// directory CI cleaned up while the registration stayed. Not a plain
+/// `git worktree prune`: that would also drop a user's worktree whose
+/// directory is only missing for now, such as one on an unmounted disk.
+fn remove_stale_worktrees(repo_root: &Path) -> anyhow::Result<()> {
+    let list = run_checked(repo_root, &["worktree", "list", "--porcelain", "-z"])?;
+    let missing: Vec<&str> = list
+        .split('\0')
+        .filter_map(|field| field.strip_prefix("worktree "))
+        .filter(|path| !Path::new(path).exists())
+        .collect();
+    let ours = |path: &str| {
+        Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(TEMP_WORKTREE_PREFIX))
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+    if missing.iter().all(|p| ours(p)) {
+        run_checked(repo_root, &["worktree", "prune"])?;
+        return Ok(());
+    }
+    for path in missing.iter().filter(|p| ours(p)) {
+        run_checked(repo_root, &["worktree", "remove", "--force", path])?;
+    }
+    Ok(())
+}
+
 pub(crate) struct TempWorktree {
     repo_root: PathBuf,
     pub path: PathBuf,
@@ -528,14 +562,12 @@ impl TempWorktree {
             .unwrap_or_default();
         let n = WORKTREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "changesetter-since-{}-{n}-{nanos}",
+            "{TEMP_WORKTREE_PREFIX}{}-{n}-{nanos}",
             std::process::id()
         ));
         let path_str = path.to_string_lossy().into_owned();
-        // A run cancelled before Drop leaves its worktree registered, and
-        // CI cleans up the directory but not the registration. Cleanup only,
-        // so a failure here doesn't stop the run.
-        let _ = run_checked(repo_root, &["worktree", "prune"]);
+        // Cleanup only, so a failure here doesn't stop the run.
+        let _ = remove_stale_worktrees(repo_root);
         // Hooks off: a post-checkout hook (husky, LFS) has no business in a
         // throwaway checkout, and a failing one would fail the command. No
         // LFS download either: manifests and changelogs aren't LFS files,
@@ -1021,6 +1053,33 @@ mod tests {
         let _next = TempWorktree::add(p, &base).unwrap();
         let registered = std::fs::read_dir(p.join(".git/worktrees")).unwrap().count();
         assert_eq!(registered, 1);
+    }
+
+    #[test]
+    fn a_users_worktree_whose_directory_is_missing_stays_registered() {
+        let (dir, base, _) = monorepo();
+        let p = dir.path();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let mine = elsewhere.path().join("on-a-usb-stick");
+        git(
+            p,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                mine.to_str().unwrap(),
+                &base,
+            ],
+        );
+        std::fs::remove_dir_all(&mine).unwrap();
+        let left = TempWorktree::add(p, &base).unwrap();
+        std::fs::remove_dir_all(&left.path).unwrap();
+        std::mem::forget(left);
+        let _next = TempWorktree::add(p, &base).unwrap();
+        assert!(p.join(".git/worktrees/on-a-usb-stick").exists());
+        let registered = std::fs::read_dir(p.join(".git/worktrees")).unwrap().count();
+        assert_eq!(registered, 2);
     }
 
     #[test]
