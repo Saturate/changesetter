@@ -242,8 +242,11 @@ runs:
           # A push trigger on another branch is almost always a release
           # branch workflow that hasn't set base, so make it visible.
           level=notice
-          [ "${GITHUB_EVENT_NAME:-}" = "push" ] && level=warning
-          echo "::${level}::Version PR mode runs only for pushes to ${BASE}; this run is for ${GITHUB_REF}, so it does nothing. Set the base input to release from another branch."
+          hint=""
+          case "${GITHUB_EVENT_NAME:-}:$GITHUB_REF" in
+            push:refs/heads/*) level=warning; hint=" Set the base input to release from another branch." ;;
+          esac
+          echo "::${level}::Version PR mode runs only for pushes to ${BASE}; this run is for ${GITHUB_REF}, so it does nothing.${hint}"
           echo "released=false" >> "$GITHUB_OUTPUT"
           exit 0
         fi

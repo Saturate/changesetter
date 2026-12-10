@@ -186,6 +186,9 @@ check "the run for the base branch isn't skipped" '! grep -q "does nothing" "$FX
 echo "U5: a push to another branch warns"
 GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/feature REF_NAME=feature run_steps 5
 check "the skip is a warning naming the base input" 'grep -q "::warning::Version PR mode runs only for pushes to main" "$FX/log-5" && grep -q "Set the base input" "$FX/log-5"'
+echo "U5b: a tag push only notes the skip"
+GITHUB_EVENT_NAME=push GITHUB_REF=refs/tags/v9.9.9 REF_NAME=v9.9.9 run_steps 7
+check "a notice without the base hint" 'grep -q "::notice::Version PR mode runs only" "$FX/log-7" && ! grep -q "Set the base input" "$FX/log-7"'
 echo "U6: origin's HEAD can't be read"
 git remote set-url origin "$FX/missing.git"
 GITHUB_REF=refs/heads/main run_steps 6

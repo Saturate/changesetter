@@ -89,7 +89,9 @@ impl Repo {
         // Azure DevOps Server runs on any host, but its repository URLs
         // all have a `/_git/` segment followed by the repository name; a
         // repository that is itself named `_git` has nothing after it.
-        let known_other = host_l == "github.com" || host_l == "gitlab.com";
+        let known_other = ["github.com", "gitlab.com"]
+            .iter()
+            .any(|h| host_l == *h || host_l.ends_with(&format!(".{h}")));
         let forge = if hosted_azure || (!known_other && format!("/{path}").contains("/_git/")) {
             // ssh.dev.azure.com:v3/org/project/repo -> dev.azure.com/org/project/_git/repo
             if hosted_azure && let Some(rest) = path.strip_prefix("v3/") {
@@ -759,6 +761,12 @@ mod tests {
         );
         assert_eq!(
             Repo::parse("git@github.com:owner/_git/repo.git")
+                .unwrap()
+                .forge,
+            Forge::GitHub
+        );
+        assert_eq!(
+            Repo::parse("ssh://git@ssh.github.com:443/owner/_git/repo")
                 .unwrap()
                 .forge,
             Forge::GitHub
