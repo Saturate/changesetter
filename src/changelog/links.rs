@@ -288,6 +288,7 @@ impl Linker {
         let mut out = String::with_capacity(line.len());
         let mut state = Inline::default();
         let mut i = 0;
+        let mut last_link_end = None;
         while i < line.len() {
             let rest = &line[i..];
             // A run to copy as it is: a bare URL, or a link's "](".
@@ -303,13 +304,17 @@ impl Linker {
                 i += verbatim;
                 continue;
             }
+            // A range ("AB#18-AB#19"): a hyphen right after a reference
+            // starts the next one, where it otherwise joins words.
+            let after_range = i > 0 && last_link_end == Some(i - 1) && bytes[i - 1] == b'-';
             if state.free()
-                && starts_token(line, i)
+                && (after_range || starts_token(line, i))
                 && let Some(link) = self.link_at(rest)
             {
                 found(&link);
                 out.push_str(&link.markdown);
                 i += link.len;
+                last_link_end = Some(i);
                 continue;
             }
             let c = rest.chars().next().unwrap_or(' ');
@@ -343,7 +348,10 @@ impl Linker {
                 [b'_', b, ..] => b.is_ascii_alphanumeric() || *b == b'_',
                 _ => false,
             };
-            (digits > 0 && !joined).then_some((prefix.as_str(), url.as_str(), digits))
+            // No issue or work item is number 0, and one too large for a
+            // u64 isn't a number anything would be filed under.
+            let number = after[..digits].parse::<u64>().is_ok_and(|n| n > 0);
+            (number && !joined).then_some((prefix.as_str(), url.as_str(), digits))
         })
     }
 }
@@ -717,6 +725,24 @@ mod tests {
                 forge: Forge::AzureDevOps
             }
         );
+    }
+
+    #[test]
+    fn work_item_mentions_in_a_range_and_out_of_range() {
+        assert_eq!(
+            mentions(
+                "AB#18-AB#19, AB#0 and AB#99999999999999999999",
+                &[WORK_ITEM_PREFIX]
+            ),
+            BTreeSet::from([18, 19])
+        );
+        let l = linker(Some("https://dev.azure.com/o/p/_git/r"), &[]);
+        let wi = |n: u32| format!("[AB#{n}](https://dev.azure.com/o/_workitems/edit/{n})");
+        assert_eq!(
+            l.linkify("AB#18-AB#19, AB#0 and AB#99999999999999999999"),
+            format!("{}-{}, AB#0 and AB#99999999999999999999", wi(18), wi(19))
+        );
+        assert_eq!(gh().linkify("x-#4 a/b-#5"), "x-#4 a/b-#5");
     }
 
     #[test]
