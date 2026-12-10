@@ -167,13 +167,6 @@ pub fn run_with(
     args: &VersionPrArgs,
     forge: &dyn Forge,
 ) -> anyhow::Result<Outcome> {
-    let rev = args
-        .commit
-        .clone()
-        .or_else(|| forge.ci_commit().filter(|c| !c.trim().is_empty()))
-        .unwrap_or_else(|| "HEAD".to_string());
-    let commit = tag::resolve_commit(repo_root, rev.trim())?;
-
     let mut outcome = Outcome {
         merged_pr: None,
         commit: None,
@@ -182,6 +175,23 @@ pub fn run_with(
         github_releases: Vec::new(),
         version_pr: None,
     };
+    // A pull request build checks out the PR's unmerged code, and its
+    // changesets would go into the version PR as if they had merged. On
+    // Azure Repos `pr: none` doesn't stop the builds a branch policy runs.
+    if let Some(reason) = not_a_base_build(&forge.ci_build(), &args.base) {
+        eprintln!(
+            "{reason}: version-pr runs only for pushes to {}, so it does nothing here",
+            args.base
+        );
+        return Ok(outcome);
+    }
+
+    let rev = args
+        .commit
+        .clone()
+        .or_else(|| forge.ci_commit().filter(|c| !c.trim().is_empty()))
+        .unwrap_or_else(|| "HEAD".to_string());
+    let commit = tag::resolve_commit(repo_root, rev.trim())?;
 
     let merged = match forge.merged_version_pr(&commit)? {
         Some(pr) => {
@@ -263,6 +273,15 @@ pub fn run_with(
         }
     });
     Ok(outcome)
+}
+
+/// Why this CI build isn't one of the base branch's own, if it isn't.
+fn not_a_base_build(build: &crate::forge::CiBuild, base: &str) -> Option<String> {
+    if build.pull_request {
+        return Some("This is a pull request build".to_string());
+    }
+    let source = build.source_ref.as_deref()?;
+    (source != format!("refs/heads/{base}")).then(|| format!("This build is for {source}"))
 }
 
 /// Whether HEAD has changeset files, the same ones the reader would take:
@@ -569,7 +588,7 @@ fn git(repo_root: &Path, args: &[&str]) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forge::MergedPr;
+    use crate::forge::{CiBuild, MergedPr};
     use std::cell::RefCell;
     use std::process::Command;
 
@@ -586,6 +605,7 @@ mod tests {
         /// Answers `work_items_of` for the pull requests it has.
         work_items: std::collections::HashMap<u64, std::collections::BTreeSet<u64>>,
         fail_work_items: bool,
+        ci: CiBuild,
         calls: RefCell<Vec<String>>,
         published: RefCell<Vec<ReleaseInfo>>,
         bodies: RefCell<Vec<String>>,
@@ -666,6 +686,9 @@ mod tests {
         }
         fn ci_commit(&self) -> Option<String> {
             None
+        }
+        fn ci_build(&self) -> CiBuild {
+            self.ci.clone()
         }
     }
 
@@ -1012,6 +1035,62 @@ mod tests {
         let out = run_with(&r.work, &github(), &again).unwrap();
         assert_eq!(out.to_json()["released"], serde_json::json!([]));
         assert!(again.published.borrow().is_empty());
+    }
+
+    fn no_remote_changes(r: &Repo) {
+        let refs = remote_refs(r);
+        assert!(
+            !refs.contains("refs/tags/") && !refs.contains(VERSION_BRANCH),
+            "{refs}"
+        );
+    }
+
+    #[test]
+    fn a_pull_request_build_does_nothing() {
+        let r = repo(true);
+        let forge = FakeForge {
+            merged: merged(&r),
+            ci: CiBuild {
+                pull_request: true,
+                source_ref: Some("refs/pull/3/merge".into()),
+            },
+            ..Default::default()
+        };
+        let out = run_with(&r.work, &args(), &forge).unwrap();
+        assert!(forge.calls.borrow().is_empty());
+        assert!(out.tags.is_empty() && out.version_pr.is_none());
+        no_remote_changes(&r);
+    }
+
+    #[test]
+    fn a_build_of_another_branch_does_nothing() {
+        let r = repo(true);
+        let forge = FakeForge {
+            merged: merged(&r),
+            ci: CiBuild {
+                pull_request: false,
+                source_ref: Some("refs/heads/feature/x".into()),
+            },
+            ..Default::default()
+        };
+        run_with(&r.work, &args(), &forge).unwrap();
+        assert!(forge.calls.borrow().is_empty());
+        no_remote_changes(&r);
+    }
+
+    #[test]
+    fn a_push_build_of_the_base_branch_runs() {
+        let r = repo(false);
+        let forge = FakeForge {
+            merged: merged(&r),
+            ci: CiBuild {
+                pull_request: false,
+                source_ref: Some("refs/heads/main".into()),
+            },
+            ..Default::default()
+        };
+        let out = run_with(&r.work, &args(), &forge).unwrap();
+        assert_eq!(out.tags.len(), 1);
     }
 
     #[test]

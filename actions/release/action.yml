@@ -167,6 +167,16 @@ runs:
         GITHUB_RELEASE: ${{ inputs.github-release }}
         DRAFT: ${{ inputs.draft }}
       run: |
+        # A pull request run checks out the PR's unmerged code, whose
+        # changesets must not reach the version PR. The CLI checks this too;
+        # checking here also covers a pinned CLI from before it did.
+        case "${GITHUB_EVENT_NAME:-}" in
+          pull_request|pull_request_target)
+            echo "::notice::Version PR mode does nothing on a ${GITHUB_EVENT_NAME} run."
+            echo "released=false" >> "$GITHUB_OUTPUT"
+            exit 0 ;;
+        esac
+
         if ! changesetter version-pr --help > /dev/null 2>&1; then
           echo "::error::Version PR mode needs changesetter 0.9.0 or newer (changesetter version-pr)"
           exit 1

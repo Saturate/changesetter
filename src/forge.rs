@@ -63,6 +63,17 @@ pub trait Forge {
     fn body_limit(&self) -> usize;
     /// The commit the pipeline was triggered for, from the CI environment.
     fn ci_commit(&self) -> Option<String>;
+    /// Why the pipeline runs and for which ref, from the CI environment.
+    fn ci_build(&self) -> CiBuild;
+}
+
+/// What the CI environment says about the build. Empty outside CI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CiBuild {
+    /// A pull request validation build.
+    pub pull_request: bool,
+    /// The full ref the build is for, such as `refs/heads/main`.
+    pub source_ref: Option<String>,
 }
 
 /// A release page for a tag.
@@ -463,6 +474,13 @@ impl Forge for Azure {
     fn ci_commit(&self) -> Option<String> {
         optional_env("BUILD_SOURCEVERSION")
     }
+
+    fn ci_build(&self) -> CiBuild {
+        CiBuild {
+            pull_request: optional_env("BUILD_REASON").as_deref() == Some("PullRequest"),
+            source_ref: optional_env("BUILD_SOURCEBRANCH").filter(|r| !r.trim().is_empty()),
+        }
+    }
 }
 
 // ---------- GitHub ----------
@@ -747,6 +765,16 @@ impl Forge for GitHub {
 
     fn ci_commit(&self) -> Option<String> {
         optional_env("GITHUB_SHA")
+    }
+
+    fn ci_build(&self) -> CiBuild {
+        CiBuild {
+            pull_request: matches!(
+                optional_env("GITHUB_EVENT_NAME").as_deref(),
+                Some("pull_request" | "pull_request_target")
+            ),
+            source_ref: optional_env("GITHUB_REF").filter(|r| !r.trim().is_empty()),
+        }
     }
 }
 

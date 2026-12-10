@@ -137,6 +137,8 @@ function runVersionPr(bin, prTitle) {
     BUILD_REPOSITORY_ID: tl.getVariable("Build.Repository.ID") || "",
     BUILD_REPOSITORY_NAME: tl.getVariable("Build.Repository.Name") || "",
     BUILD_SOURCEVERSION: tl.getVariable("Build.SourceVersion") || "",
+    BUILD_REASON: tl.getVariable("Build.Reason") || "",
+    BUILD_SOURCEBRANCH: tl.getVariable("Build.SourceBranch") || "",
   };
   const args = ["version-pr", "--provider", "azure", "--title", prTitle, "--output", "json"];
   // Async, not execFileSync: a blocked event loop would hold up anything
@@ -167,14 +169,29 @@ function runVersionPr(bin, prTitle) {
   });
 }
 
+// The branch the CLI's version PR targets, its --base default.
+const VERSION_PR_BASE = "main";
+
 async function versionPrRelease(binDir, prTitle) {
   const bin = path.join(binDir, "changesetter");
 
-  exec(`git config user.name "Azure Pipelines"`);
-  exec(`git config user.email "azuredevops@users.noreply.dev.azure.com"`);
-
   tl.setVariable("released", "false");
   tl.setVariable("releases", "[]");
+
+  // A PR validation build checks out the PR's unmerged code, and its
+  // changesets would go into the version PR as if they had merged. `pr: none`
+  // doesn't stop the builds a branch policy runs. The CLI checks this too;
+  // checking here also covers a pinned CLI from before it did.
+  const reason = tl.getVariable("Build.Reason") || "";
+  const branch = tl.getVariable("Build.SourceBranch") || "";
+  if (reason === "PullRequest" || (branch && branch !== `refs/heads/${VERSION_PR_BASE}`)) {
+    const what = reason === "PullRequest" ? "a pull request build" : `a build of ${branch}`;
+    console.log(`Version PR mode runs only for pushes to ${VERSION_PR_BASE}; this is ${what}, so it does nothing`);
+    return;
+  }
+
+  exec(`git config user.name "Azure Pipelines"`);
+  exec(`git config user.email "azuredevops@users.noreply.dev.azure.com"`);
 
   const result = await runVersionPr(bin, prTitle);
   const tags = result.tags || [];

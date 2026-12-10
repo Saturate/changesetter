@@ -143,6 +143,12 @@ steps:
 
   - script: |
       set -euo pipefail
+      # `pr: none` doesn't stop the build a branch policy runs for each pull
+      # request, which checks out the PR's unmerged code.
+      if [ "$BUILD_REASON" = PullRequest ] || [ "$BUILD_SOURCEBRANCH" != refs/heads/main ]; then
+        echo "Not a push to main, nothing to release."
+        exit 0
+      fi
       # Nothing to release exits 0, so a failure here is real.
       BEFORE=$(git rev-parse HEAD)
       OUTPUT=$(changesetter release --output json)
@@ -174,6 +180,8 @@ Azure DevOps doesn't have a "GitHub Releases" equivalent. The release is the git
 ### Version-PR pattern
 
 Instead of releasing on every merge, create a PR that batches pending changesets. Merging that PR triggers the release.
+
+`pr: none` only turns off this YAML's own pull request trigger. A branch policy's build validation still queues this pipeline for every pull request into main, on the PR's unmerged code. `version-pr` checks why it runs: on a pull request build (`BUILD_REASON` is `PullRequest`) or a build of any branch other than `--base` (`BUILD_SOURCEBRANCH`), it says so in the log and exits 0 without tagging, pushing or calling the API. Versions up to 0.15.1 don't check, and push the pull request's changesets into the version PR: with those, keep the release pipeline out of build validation policies.
 
 Only the build for the version PR's merge commit releases, so leave `batch` off in the trigger. With `batch: true`, a push that lands while that build is queued folds the merge commit into a later build, and the release never happens.
 
@@ -213,7 +221,7 @@ steps:
       SYSTEM_ACCESSTOKEN: $(System.AccessToken)
 ```
 
-`changesetter version-pr` does the whole loop, reading `SYSTEM_ACCESSTOKEN`, `SYSTEM_COLLECTIONURI`, `SYSTEM_TEAMPROJECT`, `BUILD_REPOSITORY_ID` and `BUILD_SOURCEVERSION` from the job. Only the token has to be mapped in with `env:`; Azure Pipelines doesn't expose it otherwise.
+`changesetter version-pr` does the whole loop, reading `SYSTEM_ACCESSTOKEN`, `SYSTEM_COLLECTIONURI`, `SYSTEM_TEAMPROJECT`, `BUILD_REPOSITORY_ID`, `BUILD_SOURCEVERSION`, `BUILD_REASON` and `BUILD_SOURCEBRANCH` from the job. Only the token has to be mapped in with `env:`; Azure Pipelines doesn't expose it otherwise.
 
 1. It asks Azure DevOps whether the commit being built is the merge commit of a completed `changesetter/version-packages` PR. It matches by merge commit, because the newest completed version PR stays completed forever and an active PR's merge commit is the test merge its PR validation builds run on. A failed API call fails the step instead of looking like "not a version PR".
 2. If it is, it runs [`tag --since <merge target> --push`](/cli#changesetter-tag): every package whose version the merge changed gets its tag, minus `[tag] skip`. Azure Repos has no atomic push, so the tags go in one plain push; if one doesn't make it, rerunning the job pushes the rest. The merge target comes from the PR, and is fetched when the checkout is shallow.

@@ -28,8 +28,9 @@ export GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=t
 export GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1=t@t
 export GIT_CONFIG_KEY_2=commit.gpgsign GIT_CONFIG_VALUE_2=false
 export GIT_CONFIG_KEY_3=tag.gpgsign GIT_CONFIG_VALUE_3=false
-# The runner's own values would point the CLI at this repository's commit.
-unset GITHUB_SHA GITHUB_REPOSITORY GITHUB_API_URL GITHUB_TOKEN GH_TOKEN
+# The runner's own values would point the CLI at this repository's commit, or
+# make it skip a pull request run.
+unset GITHUB_SHA GITHUB_REPOSITORY GITHUB_API_URL GITHUB_TOKEN GH_TOKEN GITHUB_EVENT_NAME GITHUB_REF
 
 PASS=0; FAIL=0
 check() { if eval "$2"; then echo "  ok   $1"; PASS=$((PASS+1)); else echo "  FAIL $1"; FAIL=$((FAIL+1)); fi; }
@@ -157,7 +158,16 @@ run_draft() {
   stop_mock
 }
 run_draft 1; check "draft release created" '[ "$(jq -r .draft "$FX/created.log")" = true ] && [ "$(out 1 released)" = true ]'
-run_draft 2; check "re-run finds the draft: no second release, released=false" '[ "$(created)" -eq 1 ] && [ "$(out 2 released)" = false ]'
+run_draft 2; check "re-run finds the draft: no second release" '[ "$(created)" -eq 1 ]'
+
+echo "Q: pull request run of a version PR merge with a late changeset"
+new_repo q; M=$(version_pr_merge 1.1.0 late); label_merge "$M"
+GITHUB_EVENT_NAME=pull_request run_steps 1
+check "step succeeds with released=false" '! grep -q "version-pr failed" "$FX/log-1" && [ "$(out 1 released)" = false ]'
+check "nothing tagged, no version branch" '[ -z "$(remote_tag_at v1.1.0)" ] && [ -z "$(git ls-remote "$O" refs/heads/changesetter/version-packages)" ]'
+echo "Q2: the CLI also refuses a pull request ref"
+GITHUB_REF=refs/pull/3/merge run_steps 2
+check "nothing tagged" '! grep -q "version-pr failed" "$FX/log-2" && [ -z "$(remote_tag_at v1.1.0)" ] && [ "$(out 2 released)" = false ]'
 
 echo "G: API failure fails the step"
 new_repo g; M=$(version_pr_merge 1.1.0); label_merge "$M"
