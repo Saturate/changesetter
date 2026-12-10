@@ -395,11 +395,15 @@ fn push_version_branch(
     git(wt, &["add", "-A"])?;
     // Hooks off: the throwaway checkout has none of the tooling a husky
     // pre-commit or pre-push hook expects.
+    // Unsigned: nobody verifies this commit, as the version PR's merge is
+    // what lands, and an agent that signs everything may have no key.
     let mut commit = crate::git::identity_fallback(wt)?;
     commit.extend(
         [
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgSign=false",
             "commit",
             "-q",
             "--allow-empty",
@@ -1100,6 +1104,18 @@ mod tests {
         };
         let out = run_with(&r.work, &args(), &forge).unwrap();
         assert_eq!(out.tags.len(), 1);
+    }
+
+    #[test]
+    fn the_version_commit_is_never_signed() {
+        let r = repo(true);
+        // A signing setup without a usable key, as on an agent whose global
+        // config signs everything.
+        sh(&r.work, &["config", "commit.gpgsign", "true"]);
+        sh(&r.work, &["config", "gpg.format", "openpgp"]);
+        sh(&r.work, &["config", "gpg.program", "false"]);
+        run_with(&r.work, &args(), &FakeForge::default()).unwrap();
+        assert!(remote_refs(&r).contains(VERSION_BRANCH));
     }
 
     #[test]
