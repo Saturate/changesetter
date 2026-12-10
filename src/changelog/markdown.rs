@@ -214,26 +214,43 @@ pub(crate) fn unclosed_fence(text: &str) -> Option<(char, usize)> {
     scan(&lines).1
 }
 
-/// Whether `text` leaves an HTML comment block open: a line outside fenced
-/// code that starts with `<!--` (indented at most 3 spaces) and no `-->`
-/// after it. Rendered, everything below it would be hidden.
-pub(crate) fn unclosed_html_comment(text: &str) -> bool {
+/// The line that closes an HTML comment `text` leaves open, if it leaves
+/// one. Rendered, everything below such a comment would be hidden.
+///
+/// An HTML block opens at a line outside fenced code that starts with
+/// `<!--` (indented at most 3 spaces) and passes through as raw HTML up to
+/// the line holding its first `-->`. Within it, comments open and close in
+/// order, so `<!-- a --> <!-- b` ends the block with `b` still open. While
+/// the block runs, a `-->` line closes the comment; after it ends, a plain
+/// `-->` would be escaped as text, so the closer is an HTML block of its
+/// own, `<!-- -->`, whose `-->` closes the open comment.
+pub(crate) fn unclosed_html_comment(text: &str) -> Option<&'static str> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let (code, _) = scan(&lines);
-    let mut open = false;
+    let mut in_block = false;
+    let mut in_comment = false;
     for (line, is_code) in lines.iter().zip(code) {
-        if open {
-            open = !line.contains("-->");
-        } else if !is_code {
+        if !in_block && !is_code {
             let (cols, start) = indent_width(line);
-            if cols <= 3
-                && let Some(rest) = line[start..].strip_prefix("<!--")
-            {
-                open = !rest.contains("-->");
-            }
+            in_block = cols <= 3 && line[start..].starts_with("<!--");
         }
+        if !in_block {
+            continue;
+        }
+        let mut rest = *line;
+        loop {
+            let marker = if in_comment { "-->" } else { "<!--" };
+            let Some(at) = rest.find(marker) else { break };
+            in_comment = !in_comment;
+            rest = &rest[at + marker.len()..];
+        }
+        in_block = !line.contains("-->");
     }
-    open
+    match (in_comment, in_block) {
+        (false, _) => None,
+        (true, true) => Some("-->"),
+        (true, false) => Some("<!-- -->"),
+    }
 }
 
 /// Per line of `text` (split after each '\n'), whether it's fenced code.
@@ -370,8 +387,8 @@ pub fn demote_headings(body: &str) -> String {
     if let Some((c, run)) = unclosed {
         push_line(&mut out, &c.to_string().repeat(run));
     }
-    if unclosed_html_comment(&out) {
-        push_line(&mut out, "-->");
+    if let Some(closer) = unclosed_html_comment(&out) {
+        push_line(&mut out, closer);
     }
     out
 }
@@ -512,8 +529,21 @@ mod tests {
             "Fix\n\n<!-- TODO: notes\nmore\n-->\n"
         );
         assert_eq!(demote_headings("Fix\n  <!-- x"), "Fix\n  <!-- x\n-->");
+        // The HTML block ends at the line with the first `-->`, but the
+        // second comment on it is still open in the HTML it passes through,
+        // and a plain `-->` line after the block would be escaped as text.
+        assert_eq!(
+            demote_headings("Fix\n\n<!-- a --> <!-- b\n\nmore\n"),
+            "Fix\n\n<!-- a --> <!-- b\n\nmore\n<!-- -->\n"
+        );
+        assert_eq!(
+            demote_headings("<!-- a\n--> <!-- b\nc\n"),
+            "<!-- a\n--> <!-- b\nc\n<!-- -->\n"
+        );
         for body in [
             "Fix\n\n<!-- closed -->\n",
+            "<!-- a --> <!-- b -->\n",
+            "<!-- a\n<!-- b\n-->\n",
             "Fix\n\n<!-- over\ntwo lines -->\n",
             "```html\n<!-- in code\n```\n",
             "Inline <!-- isn't a block\n",

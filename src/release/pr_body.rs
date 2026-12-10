@@ -421,8 +421,10 @@ fn truncate(text: &str, limit: usize) -> String {
         let kept = whole_lines(text, &taken);
         let mut close = crate::changelog::markdown::unclosed_fence(kept)
             .map(|(c, run)| format!("\n{}", c.to_string().repeat(run)));
-        if crate::changelog::markdown::unclosed_html_comment(kept) {
-            close.get_or_insert_default().push_str("\n-->");
+        if let Some(closer) = crate::changelog::markdown::unclosed_html_comment(kept) {
+            close
+                .get_or_insert_default()
+                .push_str(&format!("\n{closer}"));
         }
         if kept.is_empty() {
             return take_units(TRUNCATED.trim_start(), limit);
