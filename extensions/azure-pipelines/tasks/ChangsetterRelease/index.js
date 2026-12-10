@@ -191,7 +191,7 @@ function runVersionPr(bin, prTitle) {
 // Not the branch being built: a pipeline that also runs on feature branches
 // would open a version PR against each of them.
 function versionPrBase() {
-  return tl.getInput("base", false) || "main";
+  return (tl.getInput("base", false) || "main").replace(/^refs\/heads\//, "");
 }
 
 async function versionPrRelease(binDir, prTitle) {
