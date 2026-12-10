@@ -149,6 +149,21 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// Tries per request when the server answers 429 Too Many Requests.
+const MAX_ATTEMPTS: usize = 3;
+/// The wait without a usable `Retry-After`, and the longest one honoured, so
+/// a throttled run fails in minutes rather than hanging the job.
+const DEFAULT_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `Retry-After` in seconds, the form Azure DevOps and GitHub send.
+fn retry_after(header: Option<&str>) -> std::time::Duration {
+    header
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(DEFAULT_RETRY_WAIT, std::time::Duration::from_secs)
+        .min(MAX_RETRY_WAIT)
+}
+
 /// The Authorization header for an Azure DevOps token. The job's
 /// `System.AccessToken` is a JWT and goes as a bearer token; a personal
 /// access token is only accepted as Basic auth, with an empty user name.
@@ -160,6 +175,9 @@ fn azure_auth(token: &str) -> String {
     }
 }
 
+/// A response's status, its body parsed as JSON if it is JSON, and its text.
+type Reply = (u16, Option<serde_json::Value>, String);
+
 struct Http {
     agent: ureq::Agent,
     auth: String,
@@ -168,14 +186,40 @@ struct Http {
 
 impl Http {
     /// Sends a request and returns the status and the parsed JSON body, if
-    /// the body is JSON.
+    /// the body is JSON. A 429 is retried after the `Retry-After` wait, a few
+    /// times at most: the server refused it unprocessed, so a retried POST
+    /// can't create anything twice.
     fn send(
         &self,
         what: &str,
         method: &str,
         url: &str,
         body: Option<&serde_json::Value>,
-    ) -> anyhow::Result<(u16, Option<serde_json::Value>, String)> {
+    ) -> anyhow::Result<Reply> {
+        let mut attempt = 1;
+        loop {
+            let (wait, reply) = self.send_once(what, method, url, body)?;
+            if reply.0 != 429 || attempt >= MAX_ATTEMPTS {
+                return Ok(reply);
+            }
+            eprintln!(
+                "{what}: throttled (HTTP 429), retrying in {}s",
+                wait.as_secs()
+            );
+            std::thread::sleep(wait);
+            attempt += 1;
+        }
+    }
+
+    /// One try: how long `Retry-After` says to wait, and the reply `send`
+    /// returns.
+    fn send_once(
+        &self,
+        what: &str,
+        method: &str,
+        url: &str,
+        body: Option<&serde_json::Value>,
+    ) -> anyhow::Result<(std::time::Duration, Reply)> {
         let mut req = ureq::http::Request::builder()
             .method(method)
             .uri(url)
@@ -199,9 +243,14 @@ impl Http {
             .run(req)
             .with_context(|| format!("{what} failed"))?;
         let status = res.status().as_u16();
+        let wait = retry_after(
+            res.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+        );
         let text = res.body_mut().read_to_string().unwrap_or_default();
         let parsed = serde_json::from_str(&text).ok();
-        Ok((status, parsed, text))
+        Ok((wait, (status, parsed, text)))
     }
 
     /// The JSON body of a 2xx response. Azure DevOps answers a missing or
@@ -821,10 +870,11 @@ mod tests {
         body: serde_json::Value,
     }
 
-    type Reply = fn(&Seen) -> (u16, String);
-
-    /// A one-request-per-connection HTTP server on localhost.
-    fn serve(reply: Reply) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    /// A one-request-per-connection HTTP server on localhost. A 429 says
+    /// `Retry-After: 0`, so retries don't slow the tests down.
+    fn serve(
+        reply: impl Fn(&Seen) -> (u16, String) + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<Seen>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -862,9 +912,14 @@ mod tests {
                 };
                 let (status, text) = reply(&s);
                 log.lock().unwrap().push(s);
+                let retry = if status == 429 {
+                    "Retry-After: 0\r\n"
+                } else {
+                    ""
+                };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{retry}Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
                     text.len()
                 );
             }
@@ -901,6 +956,43 @@ mod tests {
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foob"), "Zm9vYg==");
         assert_eq!(base64(&[0xfb, 0xff]), "+/8=");
+    }
+
+    #[test]
+    fn retry_waits_are_bounded() {
+        use std::time::Duration;
+        assert_eq!(retry_after(Some(" 7 ")), Duration::from_secs(7));
+        assert_eq!(retry_after(Some("3600")), MAX_RETRY_WAIT);
+        assert_eq!(retry_after(None), DEFAULT_RETRY_WAIT);
+        assert_eq!(
+            retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT")),
+            DEFAULT_RETRY_WAIT
+        );
+    }
+
+    #[test]
+    fn a_throttled_request_is_retried_after_the_wait_it_names() {
+        let hits = Arc::new(Mutex::new(0));
+        let count = hits.clone();
+        let (url, seen) = serve(move |_| {
+            let mut n = count.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                (429, r#"{"message":"TF400733: blocked"}"#.into())
+            } else {
+                (200, r#"{"value":[{"pullRequestId":4}]}"#.into())
+            }
+        });
+        assert_eq!(
+            azure(&url).open_version_pr().unwrap().map(|p| p.id),
+            Some(4)
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        let (url, seen) = serve(|_| (429, r#"{"message":"TF400733: blocked"}"#.into()));
+        let err = azure(&url).open_version_pr().unwrap_err().to_string();
+        assert!(err.contains("HTTP 429"), "{err}");
+        assert_eq!(seen.lock().unwrap().len(), MAX_ATTEMPTS);
     }
 
     #[test]
