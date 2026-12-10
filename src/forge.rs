@@ -128,6 +128,38 @@ fn encode(s: &str) -> String {
     out
 }
 
+/// Standard base64 with padding, for a Basic auth header.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                let sextet = usize::try_from((n >> (18 - 6 * i)) & 63).unwrap_or_default();
+                out.push(char::from(ALPHABET[sextet]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// The Authorization header for an Azure DevOps token. The job's
+/// `System.AccessToken` is a JWT and goes as a bearer token; a personal
+/// access token is only accepted as Basic auth, with an empty user name.
+fn azure_auth(token: &str) -> String {
+    if token.split('.').count() == 3 {
+        format!("Bearer {token}")
+    } else {
+        format!("Basic {}", base64(format!(":{token}").as_bytes()))
+    }
+}
+
 struct Http {
     agent: ureq::Agent,
     auth: String,
@@ -135,9 +167,6 @@ struct Http {
 }
 
 impl Http {
-    /// Sends a request and returns the JSON body of a 2xx response. Azure
-    /// DevOps answers a missing or under-scoped token with a 203 HTML sign-in
-    /// page, so a 2xx that isn't JSON is a failure too.
     /// Sends a request and returns the status and the parsed JSON body, if
     /// the body is JSON.
     fn send(
@@ -270,7 +299,7 @@ impl Azure {
         Ok(Self {
             http: Http {
                 agent: agent(),
-                auth: format!("Bearer {token}"),
+                auth: azure_auth(token),
                 extra: Vec::new(),
             },
             api,
@@ -843,8 +872,35 @@ mod tests {
         (format!("http://{addr}/"), seen)
     }
 
+    /// Shaped like the job's `System.AccessToken`, a JWT.
+    const JOB_TOKEN: &str = "eyJ0eXAiOiJKV1QifQ.eyJzdWIiOiJidWlsZCJ9.c2ln";
+
     fn azure(url: &str) -> Azure {
-        Azure::new(url, "My Project", "repo-id", Some("web"), "tok", "main").unwrap()
+        Azure::new(url, "My Project", "repo-id", Some("web"), JOB_TOKEN, "main").unwrap()
+    }
+
+    #[test]
+    fn azure_sends_a_personal_access_token_as_basic_auth() {
+        let (url, seen) = serve(|_| (200, r#"{"value":[]}"#.into()));
+        Azure::new(&url, "p", "r", None, "pat123", "main")
+            .unwrap()
+            .open_version_pr()
+            .unwrap();
+        azure(&url).open_version_pr().unwrap();
+        let seen = seen.lock().unwrap();
+        // base64(":pat123")
+        assert_eq!(seen[0].auth, "Basic OnBhdDEyMw==");
+        assert_eq!(seen[1].auth, format!("Bearer {JOB_TOKEN}"));
+    }
+
+    #[test]
+    fn base64_pads_every_length() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foob"), "Zm9vYg==");
+        assert_eq!(base64(&[0xfb, 0xff]), "+/8=");
     }
 
     #[test]
@@ -875,7 +931,7 @@ mod tests {
             s.path,
             "/My%20Project/_apis/git/repositories/repo-id/pullrequestquery?api-version=7.1"
         );
-        assert_eq!(s.auth, "Bearer tok");
+        assert_eq!(s.auth, format!("Bearer {JOB_TOKEN}"));
         assert_eq!(
             s.body,
             serde_json::json!({"queries": [{"type": "lastMergeCommit", "items": ["abc123"]}]})

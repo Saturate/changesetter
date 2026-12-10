@@ -12,6 +12,8 @@ const assert = require("assert");
 const taskPath = path.join(__dirname, "index.js");
 
 const state = { vars: {}, out: {}, warnings: [], result: null, calls: [], handler: null, binDir: "", versionPr: true };
+// Shaped like System.AccessToken, a JWT, which the CLI sends as a bearer token.
+const JOB_TOKEN = "eyJ0eXAiOiJKV1QifQ.eyJzdWIiOiJidWlsZCJ9.c2ln";
 
 const tlStub = {
   getVariable: (k) => state.vars[k],
@@ -143,7 +145,7 @@ async function scenario(name, setup, check, binDir = path.dirname(REAL_CLI)) {
     "System.CollectionUri": `http://127.0.0.1:${server.address().port}/org/`,
     "System.TeamProject": "proj",
     "Build.Repository.ID": "repo-id",
-    "System.AccessToken": "tok",
+    "System.AccessToken": JOB_TOKEN,
     "Build.SourceVersion": repo.head,
     ...repo.vars,
   };
@@ -182,7 +184,7 @@ const methods = () => state.calls.map((c) => `${c.method} ${new URL(c.url).pathn
     assert.strictEqual(remoteTags(r), "");
     assert.match(remoteBranches(r), /refs\/heads\/changesetter\/version-packages/);
     assert.deepStrictEqual(methods(), ["POST pullrequestquery", "GET pullrequests", "POST pullrequests"]);
-    assert.ok(state.calls.every((c) => c.auth === "Bearer tok"));
+    assert.ok(state.calls.every((c) => c.auth === `Bearer ${JOB_TOKEN}`));
     const created = state.calls[2].body;
     assert.match(created.description, /^## demo 1\.1\.0 → 1\.2\.0\n\nLate change$/m);
     assert.ok(created.description.length <= 4000);

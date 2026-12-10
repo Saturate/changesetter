@@ -235,6 +235,8 @@ A squash merge with a custom commit message has no `Merged PR 31:` line for chan
 
 With `--output json` it prints `{"merged_pr", "commit", "recovered", "tags", "released", "version_pr"}`, where `tags` is the [`tag --output json`](/cli#changesetter-tag) list and `version_pr` is `{"id", "url", "created"}` or `null`. Options: `--title` (default `Version Packages`), `--base` for the branch the PR targets (default `main`), `--commit` to check another commit than the build's, and `--remote` (default `origin`). Without a git identity in the checkout, the version commit is authored as `changesetter`.
 
+`SYSTEM_ACCESSTOKEN` can also hold a personal access token, for running `version-pr` outside a pipeline; it's sent as Basic auth, as Azure DevOps requires for one.
+
 ## Azure Pipelines extension
 
 For a more integrated experience, changesetter provides an Azure Pipelines extension with custom tasks for checking and releasing. See `extensions/azure-pipelines/` in the changesetter repository.
