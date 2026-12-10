@@ -101,11 +101,13 @@ impl Adapter for NpmAdapter {
             })?;
 
         // Replacing just the value keeps everything else byte for byte:
-        // escapes like `é` or `\/`, inline arrays, line endings.
-        if json
-            .get("version")
-            .is_some_and(serde_json::Value::is_string)
+        // escapes like `é` or `\/`, inline arrays, line endings. The
+        // span must hold the value serde read: with the key written twice
+        // the scanner finds the first and serde keeps the last.
+        let current = json.get("version").and_then(serde_json::Value::as_str);
+        if let Some(current) = current
             && let Some(span) = json_string_span(&content, &["version"])
+            && content.get(span.start + 1..span.end - 1) == Some(current)
         {
             let output = format!(
                 "{}\"{version}\"{}",
@@ -493,6 +495,25 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&pkg_json).unwrap(),
             before.replace("\"version\" : \"1.0.0\"", "\"version\" : \"1.0.1\"")
+        );
+    }
+
+    #[test]
+    fn write_with_a_duplicated_version_key_changes_the_one_that_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name": "w", "version": "1.0.1", "x": 1, "version": "1.0.0"}"#,
+        )
+        .unwrap();
+
+        NpmAdapter
+            .write_version(dir.path(), &Version::new(1, 0, 1))
+            .unwrap();
+
+        assert_eq!(
+            NpmAdapter.read_version(dir.path()).unwrap(),
+            Version::new(1, 0, 1)
         );
     }
 
