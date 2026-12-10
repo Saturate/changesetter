@@ -28,7 +28,8 @@ pub fn exit_pending(changeset_dir: &Path) -> bool {
 
 pub fn write_pre_state(changeset_dir: &Path, state: &PreState) -> anyhow::Result<()> {
     let path = changeset_dir.join("pre.json");
-    let content = serde_json::to_string_pretty(state)?;
+    let mut content = serde_json::to_string_pretty(state)?;
+    content.push('\n');
     std::fs::write(&path, content)?;
     Ok(())
 }
@@ -102,5 +103,19 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
         assert_eq!(parsed["mode"], "pre");
         assert_eq!(parsed["tag"], "beta");
+    }
+
+    #[test]
+    fn written_file_ends_with_a_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = PreState {
+            mode: "pre".to_string(),
+            tag: "beta".to_string(),
+            packages_released: BTreeMap::new(),
+        };
+        write_pre_state(dir.path(), &state).unwrap();
+
+        let content = std::fs::read_to_string(dir.path().join("pre.json")).unwrap();
+        assert!(content.ends_with("}\n"), "{content:?}");
     }
 }
