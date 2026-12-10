@@ -86,24 +86,10 @@ impl Adapter for HelmAdapter {
                 reason: e.to_string(),
             })?;
 
-        let mut result = String::new();
-        let mut replaced = false;
-
-        for line in content.lines() {
-            let trimmed = line.trim_start();
-            if !replaced && trimmed.starts_with("version:") {
-                let indent = &line[..line.len() - trimmed.len()];
-                result.push_str(&format!("{indent}version: {version}"));
-                replaced = true;
-            } else {
-                result.push_str(line);
-            }
-            result.push('\n');
-        }
-
-        if !replaced {
+        let Some((start, end)) = top_level_version_span(&content) else {
             anyhow::bail!("no version field to update in {}", chart_yaml.display());
-        }
+        };
+        let result = format!("{}{version}{}", &content[..start], &content[end..]);
 
         std::fs::write(&chart_yaml, &result).map_err(|e| ChangesetterError::ManifestWrite {
             path: chart_yaml,
@@ -247,6 +233,37 @@ fn unquote(value: &str) -> &str {
     value.trim().trim_matches(['"', '\''])
 }
 
+/// The byte range of the top-level `version:` value, inside its quotes if
+/// it has them, so a rewrite keeps the quoting, a trailing comment and the
+/// line ending. Only an unindented key counts: an indented `version:`
+/// belongs to something nested, like an entry under `dependencies:`.
+fn top_level_version_span(content: &str) -> Option<(usize, usize)> {
+    let mut offset = 0;
+    for line in content.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        let Some(after) = line.strip_prefix("version:") else {
+            continue;
+        };
+        let text = after.trim_end_matches(['\n', '\r']);
+        let value = text.trim_start_matches([' ', '\t']);
+        let start = line_start + "version:".len() + (text.len() - value.len());
+        let len = match value.chars().next() {
+            Some(q @ ('"' | '\'')) => {
+                let close = value[1..].find(q)?;
+                return Some((start + 1, start + 1 + close));
+            }
+            _ => value
+                .find(" #")
+                .or_else(|| value.find("\t#"))
+                .unwrap_or(value.len()),
+        };
+        let token = value[..len].trim_end_matches([' ', '\t']);
+        return (!token.is_empty()).then_some((start, start + token.len()));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +337,23 @@ mod tests {
         assert!(content.contains("name: my-chart"));
         assert!(content.contains("description: A Helm chart"));
         assert!(content.contains("type: application"));
+    }
+
+    #[test]
+    fn write_changes_the_chart_version_not_a_dependency_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let chart_yaml = dir.path().join("Chart.yaml");
+        let original = "apiVersion: v2\r\nname: web\r\ndependencies:\r\n  - name: redis\r\n    version: 1.3.0\r\nversion: \"1.2.0\" # chart version\r\nappVersion: \"1.0\"\r\n";
+        std::fs::write(&chart_yaml, original).unwrap();
+
+        HelmAdapter
+            .write_version(dir.path(), &Version::new(1, 2, 1))
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&chart_yaml).unwrap(),
+            original.replace("\"1.2.0\"", "\"1.2.1\"")
+        );
     }
 
     #[test]
