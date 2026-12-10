@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::errors::ChangesetterError;
-use crate::package::adapter::{Adapter, Dependency, DependencyKind};
+use crate::package::adapter::{Adapter, Dependency, DependencyKind, ManifestCache};
 use crate::package::types::{Package, PackageType, Version};
 
 pub struct CargoAdapter;
@@ -146,6 +146,14 @@ impl Adapter for CargoAdapter {
     }
 
     fn dependencies(&self, path: &Path) -> anyhow::Result<Vec<Dependency>> {
+        self.dependencies_cached(path, &mut ManifestCache::default())
+    }
+
+    fn dependencies_cached(
+        &self,
+        path: &Path,
+        cache: &mut ManifestCache,
+    ) -> anyhow::Result<Vec<Dependency>> {
         let cargo_toml = if path.is_file() {
             path.to_path_buf()
         } else {
@@ -161,7 +169,7 @@ impl Adapter for CargoAdapter {
                 continue;
             };
             for (key, item) in entries.iter() {
-                deps.push(declared(&cargo_toml, &table, key, item, kind)?);
+                deps.push(declared(&cargo_toml, &table, key, item, kind, cache)?);
             }
         }
         Ok(deps)
@@ -248,14 +256,17 @@ fn declared(
     key: &str,
     item: &toml_edit::Item,
     kind: DependencyKind,
+    cache: &mut ManifestCache,
 ) -> anyhow::Result<Dependency> {
     let inherited = item
         .as_table_like()
         .and_then(|t| t.get("workspace"))
         .and_then(|w| w.as_bool())
         .unwrap_or(false);
-    if inherited && let Some(root) = workspace_root(manifest)? {
-        let doc = CargoAdapter::read_document(&root)?;
+    if inherited
+        && let Some(root) = workspace_root(manifest, cache)?
+        && let Some(Some(doc)) = cache.cargo.get(&root)
+    {
         let table = vec!["workspace".to_string(), "dependencies".to_string()];
         if let Some(item) = table_at(doc.as_item(), &table).and_then(|t| t.get(key)) {
             return Ok(Dependency {
@@ -295,17 +306,34 @@ fn version_of(item: &toml_edit::Item) -> Option<String> {
 }
 
 /// The nearest manifest at or above `manifest` with a `[workspace]` table.
-fn workspace_root(manifest: &Path) -> anyhow::Result<Option<std::path::PathBuf>> {
+fn workspace_root(
+    manifest: &Path,
+    cache: &mut ManifestCache,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
     let mut dir = manifest.parent();
     while let Some(d) = dir {
         let candidate = d.join("Cargo.toml");
-        if candidate.exists() && CargoAdapter::read_document(&candidate)?.contains_key("workspace")
-        {
+        if cached_document(&candidate, cache)?.is_some_and(|doc| doc.contains_key("workspace")) {
             return Ok(Some(candidate));
         }
         dir = d.parent();
     }
     Ok(None)
+}
+
+fn cached_document<'a>(
+    path: &Path,
+    cache: &'a mut ManifestCache,
+) -> anyhow::Result<Option<&'a toml_edit::DocumentMut>> {
+    if !cache.cargo.contains_key(path) {
+        let doc = if path.exists() {
+            Some(CargoAdapter::read_document(path)?)
+        } else {
+            None
+        };
+        cache.cargo.insert(path.to_path_buf(), doc);
+    }
+    Ok(cache.cargo.get(path).and_then(Option::as_ref))
 }
 
 #[cfg(test)]
@@ -352,6 +380,38 @@ version = "0.5.0"
         assert_eq!(pkg.name, "my-workspace");
         assert_eq!(pkg.version, Version::new(0, 5, 0));
         assert_eq!(pkg.package_type, PackageType::CargoWorkspace);
+    }
+
+    #[test]
+    fn workspace_root_is_parsed_once_per_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Cargo.toml");
+        std::fs::write(
+            &root,
+            "[workspace]\nmembers = [\"a\", \"b\"]\n\n[workspace.dependencies]\nx = { path = \"x\", version = \"1.0.0\" }\n",
+        )
+        .unwrap();
+        for member in ["a", "b"] {
+            std::fs::create_dir(dir.path().join(member)).unwrap();
+            std::fs::write(
+                dir.path().join(member).join("Cargo.toml"),
+                format!("[package]\nname = \"{member}\"\nversion = \"1.0.0\"\n\n[dependencies]\nx.workspace = true\n"),
+            )
+            .unwrap();
+        }
+
+        let mut cache = ManifestCache::default();
+        let a = CargoAdapter
+            .dependencies_cached(&dir.path().join("a"), &mut cache)
+            .unwrap();
+        assert_eq!(a[0].range.as_deref(), Some("1.0.0"));
+        assert_eq!(a[0].manifest, root);
+        // Only a re-read would see this.
+        std::fs::write(&root, "[workspace]\n").unwrap();
+        let b = CargoAdapter
+            .dependencies_cached(&dir.path().join("b"), &mut cache)
+            .unwrap();
+        assert_eq!(b[0].range.as_deref(), Some("1.0.0"));
     }
 
     #[test]

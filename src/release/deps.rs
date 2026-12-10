@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::package::adapter::{Adapter, Dependency};
+use crate::package::adapter::{Adapter, Dependency, ManifestCache};
 use crate::package::cargo::CargoAdapter;
 use crate::package::dotnet::DotnetAdapter;
 use crate::package::godot::GodotAdapter;
@@ -74,10 +74,14 @@ pub fn dependents(packages: &[Package]) -> BTreeMap<String, Vec<Edge>> {
         .collect();
     let mut dependents: BTreeMap<String, Vec<Edge>> = BTreeMap::new();
 
+    let mut cache = ManifestCache::default();
     for pkg in packages {
         let adapter = adapter_for(&pkg.package_type);
         let eco = ecosystem(&pkg.package_type);
-        for mut dependency in adapter.dependencies(&pkg.path).unwrap_or_default() {
+        let declared = adapter
+            .dependencies_cached(&pkg.path, &mut cache)
+            .unwrap_or_default();
+        for mut dependency in declared {
             // `*` takes every release, so there's nothing to keep current.
             if dependency
                 .range

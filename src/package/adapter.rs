@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::package::types::{Package, Version};
@@ -15,6 +16,15 @@ pub trait Adapter {
     /// Every dependency the package at `path` declares, in-repo or not.
     fn dependencies(&self, _path: &Path) -> anyhow::Result<Vec<Dependency>> {
         Ok(vec![])
+    }
+    /// `dependencies`, reusing manifests other packages' dependencies
+    /// already parsed, such as a workspace root every member inherits from.
+    fn dependencies_cached(
+        &self,
+        path: &Path,
+        _cache: &mut ManifestCache,
+    ) -> anyhow::Result<Vec<Dependency>> {
+        self.dependencies(path)
     }
     /// Sets the range `dependency` declares to `range`, as written in the
     /// manifest's own syntax and keeping any prefix such as `workspace:`.
@@ -53,4 +63,11 @@ pub struct Dependency {
     pub table: Vec<String>,
     /// Its key in that table.
     pub key: String,
+}
+
+/// Manifests parsed while reading dependencies, by path; `None` when there
+/// is no file there.
+#[derive(Default)]
+pub struct ManifestCache {
+    pub(crate) cargo: BTreeMap<PathBuf, Option<toml_edit::DocumentMut>>,
 }
