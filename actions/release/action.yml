@@ -187,8 +187,9 @@ runs:
         if [ "$DRAFT" = "true" ]; then FLAGS+=(--draft); fi
         OUT=$(changesetter version-pr "${FLAGS[@]}")
 
-        # `released` lists only what this run tagged or published, so a
-        # re-run doesn't re-trigger publish steps gated on it.
+        # `released` lists every tag of the merge being built, also on a
+        # re-run, so publish steps a failed run never reached run then. When
+        # finishing an earlier merge's release, only what this run created.
         RELEASES=$(jq -c '.released' <<<"$OUT")
         COMMIT=$(jq -r '.commit // empty' <<<"$OUT")
         if [ "$RELEASES" = "[]" ]; then

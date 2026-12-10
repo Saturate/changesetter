@@ -155,7 +155,7 @@ The flow:
 
 A version PR merge that also brings in changesets merged while it was open does both: it releases, then opens a new version PR for those changesets.
 
-Releasing is safe to repeat. Tags and GitHub Releases that already exist are left alone, and `released` is only `true` for what the run actually created. If the run for a merge was cancelled or failed partway, the next push to main finishes the release of the last merged version PR.
+Releasing is safe to repeat. Tags and GitHub Releases that already exist are left alone. A re-run of the merge's own run sets `released` again with every tag of the merge, so publish steps that never ran because a later step failed run on the re-run. If the run for a merge was cancelled or failed partway, the next push to main finishes the release of the last merged version PR, and then `released` only has what that run created, so later pushes don't publish it again. On a `pull_request` or `pull_request_target` run, or a push to a branch other than the one the version PR targets, version-PR mode does nothing.
 
 The action runs [`changesetter version-pr --provider github`](/cli#changesetter-version-pr), which makes the API calls itself with the `token` input, so pipelines that don't use the action can run the same loop.
 

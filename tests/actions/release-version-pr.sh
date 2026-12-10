@@ -106,7 +106,7 @@ check "tag message is the 1.1.0 section" '[ "$(tag_notes v1.1.0)" = "- Notes for
 check "no version PR without pending changesets" '[ ! -f "$FX/pr-body.md" ] && [ -z "$(out 1 pr-url)" ]'
 
 echo "B: re-run of the same merge"
-run_steps 2; check "released=false (nothing new)" '[ "$(out 2 released)" = false ]'
+run_steps 2; check "released=true again, for publish steps a failed run never reached" '[ "$(out 2 released)" = true ] && [ "$(out 2 releases | jq -r ".[0].tag")" = v1.1.0 ]'
 check "no second GitHub Release" '[ "$(created)" -eq 1 ]'
 
 echo "C: run for the merge was cancelled, next push recovers"

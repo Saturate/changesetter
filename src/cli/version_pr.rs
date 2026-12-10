@@ -89,14 +89,18 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    /// What this run released: a tag it created or a release page it
-    /// created. A re-run, or the recovery check on a later push, releases
-    /// nothing again, so publish steps gated on it don't run twice.
+    /// What the built commit released. When it is the version PR merge,
+    /// every tag of the merge, also on a re-run: an earlier run that tagged
+    /// and then failed never reached the publish steps gated on this. When
+    /// it finishes an earlier merge's release, only what this run created:
+    /// that check runs on every later push, and a fully released merge
+    /// mustn't trigger the publish steps again on each one.
     fn released(&self) -> Vec<&TagResult> {
         self.tags
             .iter()
             .filter(|t| {
-                t.created
+                !self.recovered
+                    || t.created
                     || self
                         .github_releases
                         .iter()
@@ -1026,15 +1030,20 @@ mod tests {
         assert_eq!(json["released"][0]["changelog"], "- Web fix");
         assert_eq!(json["github_releases"][0]["created"].as_bool(), Some(true));
 
-        // A re-run creates nothing and reports nothing released.
+        // A re-run creates nothing, but still reports the merge's tags as
+        // released: an earlier run that tagged and then failed never got to
+        // the publish steps gated on them.
         let again = FakeForge {
             merged,
             existing_releases: vec!["@d/web@v1.0.1".into()],
             ..Default::default()
         };
         let out = run_with(&r.work, &github(), &again).unwrap();
-        assert_eq!(out.to_json()["released"], serde_json::json!([]));
         assert!(again.published.borrow().is_empty());
+        let json = out.to_json();
+        assert_eq!(json["released"][0]["tag"], "@d/web@v1.0.1");
+        assert_eq!(json["released"][0]["changelog"], "- Web fix");
+        assert_eq!(json["tags"][0]["created"].as_bool(), Some(false));
     }
 
     fn no_remote_changes(r: &Repo) {
