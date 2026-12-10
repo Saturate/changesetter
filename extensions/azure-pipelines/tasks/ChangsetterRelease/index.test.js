@@ -130,6 +130,7 @@ function handlerFor(head, { merged, prStatus, openPr = null, queryData, target }
       return { status: 200, data: { value: openPr ? [openPr] : [] } };
     }
     if (call.method === "POST" && call.url.includes("/pullrequests?")) return { status: 201, data: { pullRequestId: 8 } };
+    if (call.method === "POST" && call.url.includes("/labels?")) return { status: 200, data: { name: call.body.name } };
     if (call.method === "PATCH") return { status: 200, data: { pullRequestId: openPr.pullRequestId } };
     throw new Error(`unexpected call ${call.method} ${call.url}`);
   };
@@ -183,7 +184,7 @@ const methods = () => state.calls.map((c) => `${c.method} ${new URL(c.url).pathn
     assert.strictEqual(state.out.released, "false");
     assert.strictEqual(remoteTags(r), "");
     assert.match(remoteBranches(r), /refs\/heads\/changesetter\/version-packages/);
-    assert.deepStrictEqual(methods(), ["POST pullrequestquery", "GET pullrequests", "POST pullrequests"]);
+    assert.deepStrictEqual(methods(), ["POST pullrequestquery", "GET pullrequests", "POST pullrequests", "POST labels"]);
     assert.ok(state.calls.every((c) => c.auth === `Bearer ${JOB_TOKEN}`));
     const created = state.calls[2].body;
     assert.match(created.description, /^## demo 1\.1\.0 → 1\.2\.0\n\nLate change$/m);

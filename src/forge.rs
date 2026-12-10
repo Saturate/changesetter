@@ -465,7 +465,6 @@ impl Forge for Azure {
             "targetRefName": format!("refs/heads/{}", self.target_branch),
             "title": title,
             "description": body,
-            "labels": [{ "name": VERSION_LABEL }],
         });
         let data = self.http.json(
             "Creating version PR",
@@ -479,6 +478,19 @@ impl Forge for Azure {
                 snippet(&data.to_string())
             )
         })?;
+        // Only a marker for people: nothing reads it back. The first use
+        // creates the tag, which needs "Create tag definition" on the
+        // project, so a refusal leaves the PR unlabelled instead of failing.
+        let what = "Labelling the version PR";
+        let url = format!("{}pullRequests/{id}/labels?api-version=7.1", self.api);
+        let label = serde_json::json!({ "name": VERSION_LABEL });
+        match self.http.send(what, "POST", &url, Some(&label)) {
+            Ok((status, _, _)) if (200..300).contains(&status) => {}
+            Ok((status, _, text)) => {
+                eprintln!("warning: {}", http_error(what, status, &text));
+            }
+            Err(e) => eprintln!("warning: {e:#}"),
+        }
         Ok(self.open(id))
     }
 
@@ -935,6 +947,31 @@ mod tests {
     }
 
     #[test]
+    fn azure_labels_the_version_pr_but_a_refused_label_still_opens_it() {
+        let (url, seen) = serve(|s| {
+            if s.path.contains("/labels?") {
+                return (403, r#"{"message":"TF401289: no permission"}"#.into());
+            }
+            (201, r#"{"pullRequestId":8}"#.into())
+        });
+        let pr = azure(&url)
+            .create_version_pr("Next Release", "body")
+            .unwrap();
+        assert_eq!(pr.id, 8);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].body.get("labels"), None);
+        assert_eq!(seen[1].method, "POST");
+        assert_eq!(
+            seen[1].path,
+            "/My%20Project/_apis/git/repositories/repo-id/pullRequests/8/labels?api-version=7.1"
+        );
+        assert_eq!(
+            seen[1].body,
+            serde_json::json!({"name": "changesetter:version"})
+        );
+    }
+
+    #[test]
     fn azure_sends_a_personal_access_token_as_basic_auth() {
         let (url, seen) = serve(|_| (200, r#"{"value":[]}"#.into()));
         Azure::new(&url, "p", "r", None, "pat123", "main")
@@ -1165,16 +1202,17 @@ mod tests {
             "/My%20Project/_apis/git/repositories/repo-id/pullrequests?searchCriteria.status=active&searchCriteria.sourceRefName=refs%2Fheads%2Fchangesetter%2Fversion-packages&$top=1&api-version=7.1"
         );
         assert_eq!(seen[1].body["targetRefName"], "refs/heads/main");
-        assert_eq!(
-            seen[1].body["labels"],
-            serde_json::json!([{"name": "changesetter:version"}])
+        assert!(
+            seen[2]
+                .path
+                .ends_with("/pullRequests/8/labels?api-version=7.1")
         );
-        assert_eq!(seen[2].method, "PATCH");
+        assert_eq!(seen[3].method, "PATCH");
         assert_eq!(
-            seen[2].path,
+            seen[3].path,
             "/My%20Project/_apis/git/repositories/repo-id/pullrequests/8?api-version=7.1"
         );
-        assert_eq!(seen[2].body, serde_json::json!({"description": "new body"}));
+        assert_eq!(seen[3].body, serde_json::json!({"description": "new body"}));
     }
 
     #[test]
