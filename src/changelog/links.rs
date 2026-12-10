@@ -84,11 +84,13 @@ impl Repo {
             return None;
         }
         let host_l = host.to_lowercase();
-        let forge = if host_l.contains("gitlab") {
-            Forge::GitLab
-        } else if host_l.ends_with("dev.azure.com") || host_l.ends_with("visualstudio.com") {
+        let hosted_azure =
+            host_l.ends_with("dev.azure.com") || host_l.ends_with("visualstudio.com");
+        // Azure DevOps Server runs on any host, but its repository URLs
+        // all have `/_git/` before the repository name.
+        let forge = if hosted_azure || format!("/{path}/").contains("/_git/") {
             // ssh.dev.azure.com:v3/org/project/repo -> dev.azure.com/org/project/_git/repo
-            if let Some(rest) = path.strip_prefix("v3/") {
+            if hosted_azure && let Some(rest) = path.strip_prefix("v3/") {
                 let parts: Vec<&str> = rest.splitn(3, '/').collect();
                 if let [org, project, repo] = parts[..] {
                     return Some(Self {
@@ -98,6 +100,8 @@ impl Repo {
                 }
             }
             Forge::AzureDevOps
+        } else if host_l.contains("gitlab") {
+            Forge::GitLab
         } else {
             Forge::GitHub
         };
@@ -138,8 +142,9 @@ impl Repo {
         }
     }
 
-    /// `https://dev.azure.com/{org}` or `https://{org}.visualstudio.com`:
-    /// the URL before the project.
+    /// `https://dev.azure.com/{org}`, `https://{org}.visualstudio.com` or
+    /// an Azure DevOps Server collection such as
+    /// `https://{server}/tfs/{collection}`: the URL before the project.
     fn organization_url(&self) -> Option<String> {
         let (project, _) = self.url.split_once("/_git/")?;
         let (scheme, rest) = project.split_once("://")?;
@@ -673,6 +678,44 @@ mod tests {
         assert_eq!(
             page("https://org.visualstudio.com/proj/_git/repo"),
             Some("https://org.visualstudio.com/_workitems/edit/5".into())
+        );
+    }
+
+    #[test]
+    fn azure_devops_server_remotes_link_through_their_collection() {
+        let l = linker(
+            Some("https://tfs.corp.example/tfs/DefaultCollection/Integration%20Platform/_git/Repo"),
+            &[],
+        );
+        assert_eq!(l.repo().unwrap().forge, Forge::AzureDevOps);
+        assert_eq!(
+            l.linkify("Fix #77"),
+            "Fix [#77](https://tfs.corp.example/tfs/DefaultCollection/_workitems/edit/77)"
+        );
+        assert_eq!(
+            l.repo().unwrap().pr_url(12),
+            "https://tfs.corp.example/tfs/DefaultCollection/Integration%20Platform/_git/Repo/pullrequest/12"
+        );
+
+        let port = Repo::parse("http://ado.corp.example:8080/tfs/Main/Proj/_git/Repo.git").unwrap();
+        assert_eq!(
+            port,
+            Repo {
+                url: "http://ado.corp.example:8080/tfs/Main/Proj/_git/Repo".into(),
+                forge: Forge::AzureDevOps
+            }
+        );
+        assert_eq!(
+            linker(Some(&port.url), &[]).work_item_url(5),
+            Some("http://ado.corp.example:8080/tfs/Main/_workitems/edit/5".into())
+        );
+
+        assert_eq!(
+            Repo::parse("ssh://ado.corp.example:22/Main/Proj/_git/Repo").unwrap(),
+            Repo {
+                url: "https://ado.corp.example/Main/Proj/_git/Repo".into(),
+                forge: Forge::AzureDevOps
+            }
         );
     }
 
