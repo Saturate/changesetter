@@ -495,7 +495,7 @@ Azure DevOps rejects a description over 4000 characters, and GitHub one over 655
 1. Packages that match no `priority` glob, last package first.
 2. Then the groups in `priority`, from the last glob to the first, last package first within each.
 
-Packages bumped only by a dependency cascade, and `concise` packages, have no details section, so nothing of theirs is dropped. The `table` preset keeps every package's row; only details are dropped, and a line under them names whose. When the rest is too long even without any details, such as a table of 150 packages on Azure DevOps, nothing is dropped: the description is cut, at the end of a line where it can be, any code block the cut leaves open is closed, and a note says it was truncated.
+Packages bumped only by a dependency cascade, and `concise` packages, have no details section, so nothing of theirs is dropped. The `table` preset keeps every package's row; only details are dropped, and a line under them names whose. When the rest is too long even without any details, such as a table of 150 packages on Azure DevOps, nothing is dropped: the description is cut, at the end of a line where it can be, any code block or HTML comment the cut leaves open is closed, and a note says it was truncated.
 
 ### Writing a template
 

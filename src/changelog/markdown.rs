@@ -214,6 +214,28 @@ pub(crate) fn unclosed_fence(text: &str) -> Option<(char, usize)> {
     scan(&lines).1
 }
 
+/// Whether `text` leaves an HTML comment block open: a line outside fenced
+/// code that starts with `<!--` (indented at most 3 spaces) and no `-->`
+/// after it. Rendered, everything below it would be hidden.
+pub(crate) fn unclosed_html_comment(text: &str) -> bool {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let (code, _) = scan(&lines);
+    let mut open = false;
+    for (line, is_code) in lines.iter().zip(code) {
+        if open {
+            open = !line.contains("-->");
+        } else if !is_code {
+            let (cols, start) = indent_width(line);
+            if cols <= 3
+                && let Some(rest) = line[start..].strip_prefix("<!--")
+            {
+                open = !rest.contains("-->");
+            }
+        }
+    }
+    open
+}
+
 /// Per line of `text` (split after each '\n'), whether it's fenced code.
 pub(crate) fn fenced_lines(text: &str) -> Vec<bool> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
@@ -284,8 +306,8 @@ fn demoted_level(level: usize, is_first: bool) -> usize {
 /// the body's first line is the entry's title and is written at the entry
 /// level, `####`. Any other heading of that level or higher (ATX or Setext)
 /// becomes `#####`, keeping its indent. Fenced code is left alone, and a fence
-/// the body never closes gets closed, so the rest of the changelog doesn't
-/// render as code.
+/// or HTML comment the body never closes gets closed, so the rest of the
+/// changelog doesn't render as code or vanish.
 pub fn demote_headings(body: &str) -> String {
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
     let (code, unclosed) = scan(&lines);
@@ -346,16 +368,24 @@ pub fn demote_headings(body: &str) -> String {
     }
     let mut out = out.concat();
     if let Some((c, run)) = unclosed {
-        let ends_with_newline = out.ends_with('\n');
-        if !ends_with_newline {
-            out.push('\n');
-        }
-        out.push_str(&c.to_string().repeat(run));
-        if ends_with_newline {
-            out.push('\n');
-        }
+        push_line(&mut out, &c.to_string().repeat(run));
+    }
+    if unclosed_html_comment(&out) {
+        push_line(&mut out, "-->");
     }
     out
+}
+
+/// Appends `line`, keeping whether `out` ended with a newline.
+fn push_line(out: &mut String, line: &str) {
+    let ends_with_newline = out.ends_with('\n');
+    if !ends_with_newline {
+        out.push('\n');
+    }
+    out.push_str(line);
+    if ends_with_newline {
+        out.push('\n');
+    }
 }
 
 #[cfg(test)]
@@ -473,6 +503,24 @@ mod tests {
             "Fix\n\n```sh\necho unclosed\n```\n"
         );
         assert_eq!(demote_headings("Fix\n\n~~~~\nx"), "Fix\n\n~~~~\nx\n~~~~");
+    }
+
+    #[test]
+    fn an_unclosed_html_comment_is_closed() {
+        assert_eq!(
+            demote_headings("Fix\n\n<!-- TODO: notes\nmore\n"),
+            "Fix\n\n<!-- TODO: notes\nmore\n-->\n"
+        );
+        assert_eq!(demote_headings("Fix\n  <!-- x"), "Fix\n  <!-- x\n-->");
+        for body in [
+            "Fix\n\n<!-- closed -->\n",
+            "Fix\n\n<!-- over\ntwo lines -->\n",
+            "```html\n<!-- in code\n```\n",
+            "Inline <!-- isn't a block\n",
+            "    <!-- indented code\n",
+        ] {
+            assert_eq!(demote_headings(body), body, "{body:?}");
+        }
     }
 
     #[test]
