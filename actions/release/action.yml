@@ -90,8 +90,10 @@ runs:
           if [ "$(git rev-parse --is-shallow-repository)" = true ]; then DEPTH=(--depth=1); fi
           git fetch --quiet --no-tags "${DEPTH[@]}" origin "$LANDED"
           # The raw object: in a shallow clone the commit's parents are hidden.
-          PARENT=$(git cat-file -p "$LANDED" | sed -n 's/^parent //p' | head -n 1)
-          if [ "$PARENT" = "$GITHUB_SHA" ] && git ls-remote --tags origin | cut -f1 | grep -qx "$LANDED"; then
+          # awk reads to the end in both checks: a reader that stops early
+          # kills the writer with SIGPIPE, which pipefail turns into a miss.
+          PARENT=$(git cat-file -p "$LANDED" | awk '/^parent / && !p { p = $2 } END { print p }')
+          if [ "$PARENT" = "$GITHUB_SHA" ] && [ -n "$(git ls-remote --tags origin | awk -v c="$LANDED" '$1 == c { found = 1 } END { if (found) print c }')" ]; then
             git checkout --quiet --detach "$LANDED"
             RELEASES=$(changesetter tag --since "$GITHUB_SHA" --dry-run --output json | jq -c '[.tags[] | {name, version, tag, changelog}]')
             echo "::notice::The release of ${GITHUB_SHA} already landed as ${LANDED}; reporting its tags and checking it out for the steps after this one."

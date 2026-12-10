@@ -296,6 +296,9 @@ new_repo t; add_fix_changeset; SHA=$(git rev-parse HEAD)
 run_direct 1 "$SHA"; push_direct 1
 RELEASED=$(git rev-parse HEAD)
 check "run 1 pushed the release" '[ "$(remote_tag_at v1.0.1)" = "$RELEASED" ] && ! grep -q failed "$FX/log-push-1"'
+# Thousands of tags listed after the release's: a check that stops reading
+# ls-remote early kills it with SIGPIPE, which pipefail turns into "no tag".
+for i in $(seq 1 3000); do echo "create refs/tags/zz-old@v0.0.$i $SHA"; done | git -C "$O" update-ref --stdin
 # A re-run checks out the same commit, as actions/checkout does: shallow, no tags.
 RR="$ROOT/t-rerun"; git init -q "$RR"; cd "$RR" || exit 1
 git remote add origin "file://$O"

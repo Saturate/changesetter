@@ -47,8 +47,8 @@ jobs:
           LANDED=$(git ls-remote origin refs/heads/main | cut -f1)
           if [ -n "$LANDED" ] && [ "$LANDED" != "$GITHUB_SHA" ]; then
             git fetch --quiet --no-tags origin "$LANDED"
-            PARENT=$(git cat-file -p "$LANDED" | sed -n 's/^parent //p' | head -n 1)
-            if [ "$PARENT" = "$GITHUB_SHA" ] && git ls-remote --tags origin | cut -f1 | grep -qx "$LANDED"; then
+            PARENT=$(git cat-file -p "$LANDED" | awk '/^parent / && !p { p = $2 } END { print p }')
+            if [ "$PARENT" = "$GITHUB_SHA" ] && [ -n "$(git ls-remote --tags origin | awk -v c="$LANDED" '$1 == c { found = 1 } END { if (found) print c }')" ]; then
               git checkout --quiet --detach "$LANDED"
               RELEASES=$(./target/release/changesetter tag --since "$GITHUB_SHA" --dry-run --output json | jq -c '[.tags[] | {name, version, tag, changelog}]')
               echo "::notice::The release of ${GITHUB_SHA} already landed as ${LANDED}; reporting its tags."
