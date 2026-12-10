@@ -80,8 +80,9 @@ pub fn rewrite(range: &str, version: &Version, bump: BumpLevel, flavor: Flavor) 
                 }
             }
             // The stable release, not the pre-release: `<2.0.0` doesn't admit
-            // `1.1.0-beta.0` under the pre-release rule, and recomputing the
-            // bound from it would shrink the range to that one minor.
+            // `1.1.0-beta.0` under the pre-release rule, and a bound computed
+            // from `2.0.0-beta.0` would be `<2.0.0`, which the exit release
+            // then narrows to one patch.
             let stable = Version {
                 pre: None,
                 ..version.clone()
@@ -91,9 +92,9 @@ pub fn rewrite(range: &str, version: &Version, bump: BumpLevel, flavor: Flavor) 
                     upper.clone()
                 } else {
                     let next = match bump {
-                        BumpLevel::Major => version.bump_major(),
-                        BumpLevel::Minor => version.bump_minor(),
-                        _ => version.bump_patch(),
+                        BumpLevel::Major => stable.bump_major(),
+                        BumpLevel::Minor => stable.bump_minor(),
+                        _ => stable.bump_patch(),
                     };
                     format!("<{next}")
                 };
@@ -519,6 +520,26 @@ mod tests {
             )
             .as_deref(),
             Some(">=1.1.0-beta.0, <2.0.0")
+        );
+        assert_eq!(
+            r(
+                ">=1.0.0 <2.0.0",
+                "2.0.0-beta.0",
+                BumpLevel::Major,
+                Flavor::Npm
+            )
+            .as_deref(),
+            Some(">=2.0.0-beta.0 <3.0.0")
+        );
+        assert_eq!(
+            r(
+                ">=1.0.0 <1.1.0",
+                "1.1.0-beta.0",
+                BumpLevel::Minor,
+                Flavor::Npm
+            )
+            .as_deref(),
+            Some(">=1.1.0-beta.0 <1.2.0")
         );
     }
 
