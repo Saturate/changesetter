@@ -87,8 +87,9 @@ impl Repo {
         let hosted_azure =
             host_l.ends_with("dev.azure.com") || host_l.ends_with("visualstudio.com");
         // Azure DevOps Server runs on any host, but its repository URLs
-        // all have `/_git/` before the repository name.
-        let forge = if hosted_azure || format!("/{path}/").contains("/_git/") {
+        // all have a `/_git/` segment followed by the repository name; a
+        // repository that is itself named `_git` has nothing after it.
+        let forge = if hosted_azure || format!("/{path}").contains("/_git/") {
             // ssh.dev.azure.com:v3/org/project/repo -> dev.azure.com/org/project/_git/repo
             if hosted_azure && let Some(rest) = path.strip_prefix("v3/") {
                 let parts: Vec<&str> = rest.splitn(3, '/').collect();
@@ -724,6 +725,29 @@ mod tests {
                 url: "https://ado.corp.example/Main/Proj/_git/Repo".into(),
                 forge: Forge::AzureDevOps
             }
+        );
+    }
+
+    #[test]
+    fn a_repository_named_git_is_not_azure_devops() {
+        for remote in [
+            "https://github.com/owner/_git",
+            "git@github.com:owner/_git.git",
+        ] {
+            assert_eq!(
+                Repo::parse(remote).unwrap(),
+                Repo {
+                    url: "https://github.com/owner/_git".into(),
+                    forge: Forge::GitHub
+                },
+                "{remote}"
+            );
+        }
+        assert_eq!(
+            Repo::parse("https://gitlab.example.com/group/_git")
+                .unwrap()
+                .forge,
+            Forge::GitLab
         );
     }
 
