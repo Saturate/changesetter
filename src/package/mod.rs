@@ -6,6 +6,7 @@ pub mod godot;
 pub mod helm;
 pub mod npm;
 pub mod python;
+pub mod range;
 pub mod types;
 
 pub use types::{Package, PackageType, Version};

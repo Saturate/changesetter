@@ -5,13 +5,19 @@ use crate::changelog::groups;
 use crate::changelog::links::Linker;
 use crate::changeset::types::{BumpLevel, Changeset, Origin};
 use crate::config::Config;
+use crate::package::adapter::DependencyKind;
+use crate::package::range;
 use crate::package::types::{Package, Version};
+use crate::release::deps::{Edge, RangeUpdate};
 use crate::release::pre::PreState;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ReleasePlan {
     pub releases: Vec<PlannedRelease>,
     pub none_entries: Vec<NoneEntry>,
+    /// Dependency ranges in dependents' manifests that move with this
+    /// release.
+    pub range_updates: Vec<RangeUpdate>,
 }
 
 #[derive(Debug, Clone)]
@@ -413,10 +419,10 @@ pub fn assemble(
 
     apply_fixed_groups(&mut bumps_per_package, packages, config);
     apply_linked_groups(&mut bumps_per_package, config);
-    let updated_deps = apply_dependency_cascading(&mut bumps_per_package, packages, config);
+    let cascade = apply_dependency_cascading(&mut bumps_per_package, packages, config, pre_state);
     add_dependency_entries(
         &mut bumps_per_package,
-        &updated_deps,
+        &cascade,
         packages,
         config,
         pre_state,
@@ -460,13 +466,15 @@ pub fn assemble(
     ReleasePlan {
         releases,
         none_entries,
+        range_updates: cascade.range_updates,
     }
 }
 
 /// Fails when a changeset or a group names a package that wasn't detected,
 /// with the message `check` gives, so a typo stops `version` before any
-/// manifest is written and `status` never plans a release from 0.0.0.
-pub fn check_packages(
+/// manifest is written and `status` never plans a release from 0.0.0. Also
+/// fails when a dependent's range has to move and can't be moved.
+pub fn check(
     plan: &ReleasePlan,
     changesets: &[Changeset],
     packages: &[Package],
@@ -518,6 +526,9 @@ pub fn check_packages(
             "unknown package \"{}\"{group} in changesetter.toml",
             release.name
         );
+    }
+    if let Some(update) = plan.range_updates.iter().find(|u| u.range.is_none()) {
+        anyhow::bail!(crate::release::deps::unmovable(update));
     }
     Ok(())
 }
@@ -593,46 +604,70 @@ fn apply_linked_groups(bumps: &mut BumpMap, config: &Config) {
     }
 }
 
-/// Bumps the dependents of bumped packages, transitively, and returns each
-/// dependent with the bumped packages it depends on. The changelog entry
+/// What the dependency cascade did: each dependent with the bumped
+/// packages it depends on, the bump it got, and the ranges that move.
+#[derive(Default)]
+struct Cascade {
+    updated: BTreeMap<String, BTreeSet<String>>,
+    levels: BTreeMap<String, BumpLevel>,
+    range_updates: Vec<RangeUpdate>,
+}
+
+/// Bumps the dependents of bumped packages, transitively. A dependent is
+/// updated when the new version leaves the range it declares, whatever
+/// `update_internal_dependencies` says, since its manifest would otherwise
+/// stop resolving; and when that setting asks for the bump's level ("patch"
+/// for every bump, "minor" for minor and major ones). The changelog entry
 /// waits until the new versions are known, so it can name them.
 fn apply_dependency_cascading(
     bumps: &mut BumpMap,
     packages: &[Package],
     config: &Config,
-) -> BTreeMap<String, BTreeSet<String>> {
-    let mut updated: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mode = match config.update_internal_dependencies.as_deref() {
-        Some("patch") | Some("minor") => BumpLevel::Patch,
-        _ => return updated,
+    pre_state: Option<&PreState>,
+) -> Cascade {
+    let mut cascade = Cascade::default();
+    let threshold = match config.update_internal_dependencies.as_deref() {
+        Some("patch") => Some(BumpLevel::Patch),
+        Some("minor") => Some(BumpLevel::Minor),
+        _ => None,
     };
-
-    let dependents_map = crate::release::deps::build_dependents_map(packages);
-
-    loop {
-        let bumped: Vec<String> = bumps
+    let dependents_map = crate::release::deps::dependents(packages);
+    let bumped = |bumps: &BumpMap| -> Vec<(String, BumpLevel, Version)> {
+        bumps
             .iter()
             .filter(|(_, (b, _))| *b > BumpLevel::None)
-            .map(|(name, _)| name.clone())
-            .collect();
+            .map(|(name, (b, _))| (name.clone(), *b, new_version(name, *b, packages, pre_state)))
+            .collect()
+    };
 
+    loop {
         let mut changed = false;
-        for bumped_pkg in &bumped {
-            let Some(dependents) = dependents_map.get(bumped_pkg) else {
+        for (name, bump, version) in bumped(bumps) {
+            let Some(edges) = dependents_map.get(&name) else {
                 continue;
             };
-            for dependent in dependents.iter().filter(|d| *d != bumped_pkg) {
+            for edge in edges.iter().filter(|e| e.dependent != name) {
+                if !needs_update(edge, bump, &version, threshold) {
+                    continue;
+                }
+                let level = cascade_level(edge, bump);
                 let entry = bumps
-                    .entry(dependent.clone())
+                    .entry(edge.dependent.clone())
                     .or_insert((BumpLevel::None, Vec::new()));
-                if entry.0 < mode {
-                    entry.0 = mode;
+                if entry.0 < level {
+                    entry.0 = level;
                     changed = true;
                 }
-                updated
-                    .entry(dependent.clone())
+                let own = cascade
+                    .levels
+                    .entry(edge.dependent.clone())
+                    .or_insert(BumpLevel::None);
+                *own = (*own).max(level);
+                cascade
+                    .updated
+                    .entry(edge.dependent.clone())
                     .or_default()
-                    .insert(bumped_pkg.clone());
+                    .insert(name.clone());
             }
         }
         if !changed {
@@ -640,7 +675,64 @@ fn apply_dependency_cascading(
         }
     }
 
-    updated
+    // Ranges once every version is final, each declaration once.
+    let mut seen = BTreeSet::new();
+    for (name, bump, version) in bumped(bumps) {
+        for edge in dependents_map.get(&name).into_iter().flatten() {
+            if edge.dependent == name || !needs_update(edge, bump, &version, threshold) {
+                continue;
+            }
+            let Some(current) = &edge.dependency.range else {
+                continue;
+            };
+            let flavor = crate::release::deps::flavor(&edge.package_type);
+            let moved = range::rewrite(current, &version);
+            let admits = range::satisfies(&version, current, flavor) != Some(false);
+            if moved.as_deref() == Some(current.as_str()) || (moved.is_none() && admits) {
+                continue;
+            }
+            let d = &edge.dependency;
+            if !seen.insert((d.manifest.clone(), d.table.clone(), d.key.clone())) {
+                continue;
+            }
+            cascade.range_updates.push(RangeUpdate {
+                dependent: edge.dependent.clone(),
+                package_type: edge.package_type.clone(),
+                dependency: edge.dependency.clone(),
+                version: version.clone(),
+                range: moved,
+            });
+        }
+    }
+
+    cascade
+}
+
+fn needs_update(
+    edge: &Edge,
+    bump: BumpLevel,
+    version: &Version,
+    threshold: Option<BumpLevel>,
+) -> bool {
+    let flavor = crate::release::deps::flavor(&edge.package_type);
+    let leaves_range = edge
+        .dependency
+        .range
+        .as_deref()
+        .and_then(|r| range::satisfies(version, r, flavor))
+        == Some(false);
+    leaves_range || threshold.is_some_and(|t| bump >= t)
+}
+
+/// A patch, except for a peer dependency that gets a minor or major: the
+/// dependent's own consumers then have to install a new version of the
+/// peer, which changesets treats as breaking for the dependent.
+fn cascade_level(edge: &Edge, bump: BumpLevel) -> BumpLevel {
+    if edge.dependency.kind == DependencyKind::Peer && bump >= BumpLevel::Minor {
+        BumpLevel::Major
+    } else {
+        BumpLevel::Patch
+    }
 }
 
 fn new_version(
@@ -660,11 +752,12 @@ fn new_version(
 /// package it depends on with its new version.
 fn add_dependency_entries(
     bumps: &mut BumpMap,
-    updated: &BTreeMap<String, BTreeSet<String>>,
+    cascade: &Cascade,
     packages: &[Package],
     config: &Config,
     pre_state: Option<&PreState>,
 ) {
+    let updated = &cascade.updated;
     let inline = config.changelog.include_dependencies;
     // Each package's entries from its own changesets, before any cascade
     // entry is added, so a package bumped only by the cascade adds nothing.
@@ -706,10 +799,13 @@ fn add_dependency_entries(
         let Some((_, entries)) = bumps.get_mut(dependent) else {
             continue;
         };
-        // Cascading only ever gives a patch, whatever else bumps the package.
         entries.push(generated_entry(
             DEPENDENCY_LIST,
-            BumpLevel::Patch,
+            cascade
+                .levels
+                .get(dependent)
+                .copied()
+                .unwrap_or(BumpLevel::Patch),
             &format!("#### Updated dependencies\n\n{}", lines.join("\n")),
             config,
         ));

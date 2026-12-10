@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::errors::ChangesetterError;
-use crate::package::adapter::Adapter;
+use crate::package::adapter::{Adapter, Dependency, DependencyKind};
 use crate::package::types::{Package, PackageType, Version};
 
 pub struct CargoAdapter;
@@ -145,7 +145,7 @@ impl Adapter for CargoAdapter {
         Ok(())
     }
 
-    fn dependencies(&self, path: &Path) -> anyhow::Result<Vec<String>> {
+    fn dependencies(&self, path: &Path) -> anyhow::Result<Vec<Dependency>> {
         let cargo_toml = if path.is_file() {
             path.to_path_buf()
         } else {
@@ -156,13 +156,156 @@ impl Adapter for CargoAdapter {
         }
         let doc = Self::read_document(&cargo_toml)?;
         let mut deps = Vec::new();
-        if let Some(table) = doc.get("dependencies").and_then(|d| d.as_table_like()) {
-            for (key, _) in table.iter() {
-                deps.push(key.to_string());
+        for (table, kind) in dependency_tables(&doc) {
+            let Some(entries) = table_at(doc.as_item(), &table) else {
+                continue;
+            };
+            for (key, item) in entries.iter() {
+                deps.push(declared(&cargo_toml, &table, key, item, kind)?);
             }
         }
         Ok(deps)
     }
+
+    fn write_dependency_range(&self, dependency: &Dependency, range: &str) -> anyhow::Result<()> {
+        let path = &dependency.manifest;
+        let mut doc = Self::read_document(path)?;
+        let mut item = doc.as_item_mut();
+        for key in &dependency.table {
+            item = item
+                .as_table_like_mut()
+                .and_then(|t| t.get_mut(key))
+                .ok_or_else(|| anyhow::anyhow!("no [{key}] in {}", path.display()))?;
+        }
+        let entry = item
+            .as_table_like_mut()
+            .and_then(|t| t.get_mut(&dependency.key))
+            .ok_or_else(|| {
+                anyhow::anyhow!("no dependency {} in {}", dependency.key, path.display())
+            })?;
+        let version = match entry.as_table_like_mut() {
+            Some(t) => t.get_mut("version"),
+            None => Some(entry),
+        };
+        let Some(value) = version.and_then(|v| v.as_value_mut()) else {
+            anyhow::bail!(
+                "dependency {} in {} has no version",
+                dependency.key,
+                path.display()
+            );
+        };
+        let decor = value.decor().clone();
+        *value = toml_edit::Value::from(range);
+        *value.decor_mut() = decor;
+        std::fs::write(path, doc.to_string()).map_err(|e| ChangesetterError::ManifestWrite {
+            path: path.clone(),
+            reason: e.to_string(),
+        })?;
+        Ok(())
+    }
+}
+
+/// Every dependency table in a manifest, `[target.*]` ones included.
+fn dependency_tables(doc: &toml_edit::DocumentMut) -> Vec<(Vec<String>, DependencyKind)> {
+    let kinds = [
+        ("dependencies", DependencyKind::Normal),
+        ("dev-dependencies", DependencyKind::Dev),
+        ("build-dependencies", DependencyKind::Build),
+    ];
+    let mut tables: Vec<(Vec<String>, DependencyKind)> = kinds
+        .iter()
+        .map(|(name, kind)| (vec![(*name).to_string()], *kind))
+        .collect();
+    if let Some(targets) = doc.get("target").and_then(|t| t.as_table_like()) {
+        for (target, _) in targets.iter() {
+            for (name, kind) in kinds {
+                tables.push((
+                    vec!["target".to_string(), target.to_string(), name.to_string()],
+                    kind,
+                ));
+            }
+        }
+    }
+    tables
+}
+
+fn table_at<'a>(
+    item: &'a toml_edit::Item,
+    path: &[String],
+) -> Option<&'a dyn toml_edit::TableLike> {
+    let mut item = item;
+    for key in path {
+        item = item.as_table_like()?.get(key)?;
+    }
+    item.as_table_like()
+}
+
+/// The dependency `key = item` in `table`, following `workspace = true` to
+/// the workspace root, where its range is declared.
+fn declared(
+    manifest: &Path,
+    table: &[String],
+    key: &str,
+    item: &toml_edit::Item,
+    kind: DependencyKind,
+) -> anyhow::Result<Dependency> {
+    let inherited = item
+        .as_table_like()
+        .and_then(|t| t.get("workspace"))
+        .and_then(|w| w.as_bool())
+        .unwrap_or(false);
+    if inherited && let Some(root) = workspace_root(manifest)? {
+        let doc = CargoAdapter::read_document(&root)?;
+        let table = vec!["workspace".to_string(), "dependencies".to_string()];
+        if let Some(item) = table_at(doc.as_item(), &table).and_then(|t| t.get(key)) {
+            return Ok(Dependency {
+                name: package_name(key, item),
+                kind,
+                range: version_of(item),
+                manifest: root,
+                table,
+                key: key.to_string(),
+            });
+        }
+    }
+    Ok(Dependency {
+        name: package_name(key, item),
+        kind,
+        range: version_of(item),
+        manifest: manifest.to_path_buf(),
+        table: table.to_vec(),
+        key: key.to_string(),
+    })
+}
+
+fn package_name(key: &str, item: &toml_edit::Item) -> String {
+    item.as_table_like()
+        .and_then(|t| t.get("package"))
+        .and_then(|p| p.as_str())
+        .unwrap_or(key)
+        .to_string()
+}
+
+fn version_of(item: &toml_edit::Item) -> Option<String> {
+    match item.as_table_like() {
+        Some(t) => t.get("version").and_then(|v| v.as_str()),
+        None => item.as_str(),
+    }
+    .map(str::to_string)
+}
+
+/// The nearest manifest at or above `manifest` with a `[workspace]` table.
+fn workspace_root(manifest: &Path) -> anyhow::Result<Option<std::path::PathBuf>> {
+    let mut dir = manifest.parent();
+    while let Some(d) = dir {
+        let candidate = d.join("Cargo.toml");
+        if candidate.exists() && CargoAdapter::read_document(&candidate)?.contains_key("workspace")
+        {
+            return Ok(Some(candidate));
+        }
+        dir = d.parent();
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

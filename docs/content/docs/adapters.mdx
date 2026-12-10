@@ -18,7 +18,7 @@ changesetter auto-detects packages by scanning for known manifest files using `g
 | `Chart.yaml` | Helm | `name` | `version` |
 | `project.godot` | Godot | `config/name` under `[application]` | `config/version` under `[application]` |
 
-Only the Cargo, Node and Helm adapters read dependencies, so only those packages take part in dependency cascades. A cascade bumps the dependent's version but leaves the range it declares unchanged. See [Dependency cascading](/configuration#dependency-cascading).
+Only the Cargo, Node and Helm adapters read dependencies, so only those packages take part in dependency cascades, and only within their own ecosystem. A cascade bumps the dependent's version and moves the range it declares to the new version. Python dependencies are PEP 508 strings that usually point at a local path without a version, and .NET project references carry no version, so neither has a range to move. See [Dependency cascading](/configuration#dependency-cascading).
 
 ## Cargo
 

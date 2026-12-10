@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::package::types::{Package, Version};
 
@@ -12,7 +12,45 @@ pub trait Adapter {
     }
     fn read_version(&self, path: &Path) -> anyhow::Result<Version>;
     fn write_version(&self, path: &Path, version: &Version) -> anyhow::Result<()>;
-    fn dependencies(&self, _path: &Path) -> anyhow::Result<Vec<String>> {
+    /// Every dependency the package at `path` declares, in-repo or not.
+    fn dependencies(&self, _path: &Path) -> anyhow::Result<Vec<Dependency>> {
         Ok(vec![])
     }
+    /// Sets the range `dependency` declares to `range`, as written in the
+    /// manifest's own syntax and keeping any prefix such as `workspace:`.
+    fn write_dependency_range(&self, dependency: &Dependency, _range: &str) -> anyhow::Result<()> {
+        anyhow::bail!(
+            "changesetter can't update dependency ranges in {}",
+            dependency.manifest.display()
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DependencyKind {
+    Normal,
+    Dev,
+    Build,
+    Peer,
+    Optional,
+}
+
+/// One dependency as a manifest declares it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dependency {
+    /// The package it refers to, which a renamed Cargo dependency gives
+    /// under `package`.
+    pub name: String,
+    pub kind: DependencyKind,
+    /// The version range, without a `workspace:` prefix. `None` when there
+    /// is no range to keep current: a path-only crate, `workspace:*`, a
+    /// chart from a remote repository.
+    pub range: Option<String>,
+    /// The manifest declaring the range, which for a Cargo dependency with
+    /// `workspace = true` is the workspace root's.
+    pub manifest: PathBuf,
+    /// The table holding it in that manifest, such as `["dev-dependencies"]`.
+    pub table: Vec<String>,
+    /// Its key in that table.
+    pub key: String,
 }

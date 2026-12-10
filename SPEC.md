@@ -640,11 +640,13 @@ Packages in a `linked` group share version numbers but only bump when they indiv
 
 When package B depends on package A (detected from manifest files), and A bumps its version:
 
-- `update_internal_dependencies = "patch"`: always bump B (at least patch) and update its dependency on A
-- `update_internal_dependencies = "minor"`: only bump B if A's version change would break B's dependency range
-- `update_internal_dependencies = "none"`: don't cascade; the user manages it
+- `update_internal_dependencies = "patch"`: every bump of A bumps B (at least patch) and moves its range for A
+- `update_internal_dependencies = "minor"`: minor and major bumps of A do; a patch only when it leaves B's range
+- `update_internal_dependencies = "none"`: only a bump that leaves B's range does
 
-Dependency detection is ecosystem-aware: reads `[dependencies]` from Cargo.toml, `dependencies` from package.json, etc.
+A bump that leaves B's range always updates B, since B would stop resolving otherwise. A peer dependency's minor or major bump gives B a major bump.
+
+Dependency detection is ecosystem-aware: every dependency table in Cargo.toml (following `workspace = true` to `[workspace.dependencies]`), `dependencies`, `devDependencies`, `peerDependencies` and `optionalDependencies` in package.json, `dependencies` in Chart.yaml. A dependency only matches a package of the same ecosystem.
 
 ### Ignored packages
 

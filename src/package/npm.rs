@@ -3,7 +3,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::errors::ChangesetterError;
-use crate::package::adapter::Adapter;
+use crate::package::adapter::{Adapter, Dependency, DependencyKind};
 use crate::package::types::{Package, PackageType, Version};
 
 pub struct NpmAdapter;
@@ -127,7 +127,7 @@ impl Adapter for NpmAdapter {
         Ok(())
     }
 
-    fn dependencies(&self, path: &Path) -> anyhow::Result<Vec<String>> {
+    fn dependencies(&self, path: &Path) -> anyhow::Result<Vec<Dependency>> {
         let pkg_json = if path.is_file() {
             path.to_path_buf()
         } else {
@@ -139,14 +139,188 @@ impl Adapter for NpmAdapter {
         let content = std::fs::read_to_string(&pkg_json)?;
         let json: serde_json::Value = serde_json::from_str(&content)?;
         let mut deps = Vec::new();
-        for key in ["dependencies", "devDependencies"] {
-            if let Some(obj) = json.get(key).and_then(|v| v.as_object()) {
-                for name in obj.keys() {
-                    deps.push(name.clone());
-                }
+        for (field, kind) in DEPENDENCY_FIELDS {
+            let Some(obj) = json.get(field).and_then(|v| v.as_object()) else {
+                continue;
+            };
+            for (name, spec) in obj {
+                deps.push(Dependency {
+                    name: name.clone(),
+                    kind,
+                    range: spec.as_str().and_then(range_of),
+                    manifest: pkg_json.clone(),
+                    table: vec![field.to_string()],
+                    key: name.clone(),
+                });
             }
         }
         Ok(deps)
+    }
+
+    fn write_dependency_range(&self, dependency: &Dependency, range: &str) -> anyhow::Result<()> {
+        let path = &dependency.manifest;
+        let content =
+            std::fs::read_to_string(path).map_err(|e| ChangesetterError::ManifestRead {
+                path: path.clone(),
+                reason: e.to_string(),
+            })?;
+        let keys: Vec<&str> = dependency
+            .table
+            .iter()
+            .map(String::as_str)
+            .chain([dependency.key.as_str()])
+            .collect();
+        let span = json_string_span(&content, &keys).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no {} range for {} in {}",
+                dependency.table.join("."),
+                dependency.key,
+                path.display()
+            )
+        })?;
+        let current: String = serde_json::from_str(&content[span.clone()])?;
+        let spec = match current.strip_prefix("workspace:") {
+            Some(_) => format!("workspace:{range}"),
+            None => range.to_string(),
+        };
+        let mut output = content.clone();
+        output.replace_range(span, &serde_json::to_string(&spec)?);
+        std::fs::write(path, output).map_err(|e| ChangesetterError::ManifestWrite {
+            path: path.clone(),
+            reason: e.to_string(),
+        })?;
+        Ok(())
+    }
+}
+
+const DEPENDENCY_FIELDS: [(&str, DependencyKind); 4] = [
+    ("dependencies", DependencyKind::Normal),
+    ("devDependencies", DependencyKind::Dev),
+    ("peerDependencies", DependencyKind::Peer),
+    ("optionalDependencies", DependencyKind::Optional),
+];
+
+/// The range in a dependency spec. `workspace:*`, `workspace:^` and
+/// `workspace:~` always take the local copy, so they have none to keep
+/// current; neither has `*`.
+fn range_of(spec: &str) -> Option<String> {
+    let range = spec.strip_prefix("workspace:").unwrap_or(spec).trim();
+    if matches!(range, "^" | "~") || crate::package::range::is_any(range) {
+        return None;
+    }
+    Some(range.to_string())
+}
+
+/// Where the string value at `keys` sits in `json`, quotes included, so it
+/// can be replaced without reformatting the rest of the file.
+fn json_string_span(json: &str, keys: &[&str]) -> Option<std::ops::Range<usize>> {
+    let mut scanner = JsonScanner {
+        bytes: json.as_bytes(),
+        pos: 0,
+    };
+    scanner.find(keys)
+}
+
+struct JsonScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl JsonScanner<'_> {
+    fn skip_ws(&mut self) {
+        while self
+            .bytes
+            .get(self.pos)
+            .is_some_and(|b| b.is_ascii_whitespace())
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> Option<()> {
+        self.skip_ws();
+        (self.bytes.get(self.pos) == Some(&byte)).then(|| self.pos += 1)
+    }
+
+    /// The span of the string starting at the cursor, quotes included.
+    fn string(&mut self) -> Option<std::ops::Range<usize>> {
+        self.skip_ws();
+        let start = self.pos;
+        self.eat(b'"')?;
+        loop {
+            match self.bytes.get(self.pos)? {
+                b'\\' => self.pos += 2,
+                b'"' => {
+                    self.pos += 1;
+                    return Some(start..self.pos);
+                }
+                _ => self.pos += 1,
+            }
+        }
+    }
+
+    fn skip_value(&mut self) -> Option<()> {
+        self.skip_ws();
+        match self.bytes.get(self.pos)? {
+            b'"' => self.string().map(|_| ()),
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                loop {
+                    match self.bytes.get(self.pos)? {
+                        b'"' => {
+                            self.string()?;
+                            continue;
+                        }
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                self.pos += 1;
+                                return Some(());
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.pos += 1;
+                }
+            }
+            _ => {
+                while self
+                    .bytes
+                    .get(self.pos)
+                    .is_some_and(|b| !matches!(b, b',' | b'}' | b']'))
+                {
+                    self.pos += 1;
+                }
+                Some(())
+            }
+        }
+    }
+
+    fn find(&mut self, keys: &[&str]) -> Option<std::ops::Range<usize>> {
+        let (first, rest) = keys.split_first()?;
+        self.eat(b'{')?;
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b'}') {
+                return None;
+            }
+            let key = self.string()?;
+            let key: String = serde_json::from_slice(&self.bytes[key]).ok()?;
+            self.eat(b':')?;
+            if key == *first {
+                if rest.is_empty() {
+                    self.skip_ws();
+                    return self.string();
+                }
+                return self.find(rest);
+            }
+            self.skip_value()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b',') {
+                self.pos += 1;
+            }
+        }
     }
 }
 
@@ -185,6 +359,35 @@ mod tests {
         assert_eq!(pkg.name, "@myorg/utils");
         assert_eq!(pkg.version, Version::new(2, 1, 0));
         assert_eq!(pkg.package_type, PackageType::Npm);
+    }
+
+    #[test]
+    fn dependency_range_is_replaced_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_json = dir.path().join("package.json");
+        let content = "{\r\n\t\"name\": \"b\", \"files\": [\"dist\", {\"x\": \"}\\\"\"}],\r\n\t\"devDependencies\": {\"a\": \"^1.0.0\"},\r\n\t\"dependencies\": { \"z\": 1, \"a\" : \"workspace:~1.0.0\" }\r\n}";
+        std::fs::write(&pkg_json, content).unwrap();
+
+        let deps = NpmAdapter.dependencies(dir.path()).unwrap();
+        let normal = deps
+            .iter()
+            .find(|d| d.kind == DependencyKind::Normal && d.name == "a")
+            .unwrap();
+        assert_eq!(normal.range.as_deref(), Some("~1.0.0"));
+        NpmAdapter.write_dependency_range(normal, "~2.0.0").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&pkg_json).unwrap(),
+            content.replace("workspace:~1.0.0", "workspace:~2.0.0")
+        );
+    }
+
+    #[test]
+    fn workspace_shorthands_and_star_have_no_range() {
+        assert_eq!(range_of("workspace:*"), None);
+        assert_eq!(range_of("workspace:^"), None);
+        assert_eq!(range_of("*"), None);
+        assert_eq!(range_of("workspace:^1.2.0").as_deref(), Some("^1.2.0"));
     }
 
     #[test]

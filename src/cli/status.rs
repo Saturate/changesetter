@@ -88,7 +88,7 @@ pub fn json_status(repo_root: &Path) -> anyhow::Result<serde_json::Value> {
     } else {
         let pre_state = crate::release::pre::read_pre_state(&changeset_dir);
         let release_plan = plan::assemble(&changesets, &packages, &config, pre_state.as_ref());
-        plan::check_packages(&release_plan, &changesets, &packages, &config)?;
+        plan::check(&release_plan, &changesets, &packages, &config)?;
         let releases = release_plan
             .releases
             .iter()
@@ -246,7 +246,7 @@ pub fn run_in(repo_root: &Path) -> anyhow::Result<()> {
     let packages = detector::detect_packages(repo_root, &config)?;
     let pre_state = crate::release::pre::read_pre_state(&changeset_dir);
     let release_plan = plan::assemble(&changesets, &packages, &config, pre_state.as_ref());
-    plan::check_packages(&release_plan, &changesets, &packages, &config)?;
+    plan::check(&release_plan, &changesets, &packages, &config)?;
 
     for cs in &changesets {
         let file = cs.filename.as_deref().unwrap_or("changeset");
