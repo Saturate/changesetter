@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::errors::ChangesetterError;
 use crate::package::adapter::Adapter;
 use crate::package::text::{set_toml_string, toml_to_string};
-use crate::package::types::{Package, PackageType, Version};
+use crate::package::types::{Package, PackageType, Version, parse_manifest_version};
 
 pub struct PythonAdapter;
 
@@ -55,7 +55,7 @@ impl Adapter for PythonAdapter {
                 None => return Ok(None),
             };
 
-            let version = Version::parse(version_str)?;
+            let version = parse_manifest_version(version_str, &pyproject, "version", Some(&name))?;
             return Ok(Some(Package {
                 name,
                 path: path.to_path_buf(),
@@ -79,7 +79,7 @@ impl Adapter for PythonAdapter {
                 None => return Ok(None),
             };
 
-            let version = Version::parse(version_str)?;
+            let version = parse_manifest_version(version_str, &pyproject, "version", Some(&name))?;
             return Ok(Some(Package {
                 name,
                 path: path.to_path_buf(),
@@ -100,7 +100,7 @@ impl Adapter for PythonAdapter {
             .and_then(|p| p.get("version"))
             .and_then(|v| v.as_str())
         {
-            return Ok(Version::parse(v)?);
+            return Ok(parse_manifest_version(v, &pyproject, "version", None)?);
         }
 
         if let Some(v) = doc
@@ -109,7 +109,7 @@ impl Adapter for PythonAdapter {
             .and_then(|p| p.get("version"))
             .and_then(|v| v.as_str())
         {
-            return Ok(Version::parse(v)?);
+            return Ok(parse_manifest_version(v, &pyproject, "version", None)?);
         }
 
         anyhow::bail!("no version found in {}", pyproject.display());

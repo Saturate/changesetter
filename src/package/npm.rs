@@ -5,7 +5,7 @@ use serde::Serialize;
 use crate::errors::ChangesetterError;
 use crate::package::adapter::{Adapter, Dependency, DependencyKind};
 use crate::package::text::{uses_crlf, with_line_endings};
-use crate::package::types::{Package, PackageType, Version};
+use crate::package::types::{Package, PackageType, Version, parse_manifest_version};
 
 pub struct NpmAdapter;
 
@@ -39,7 +39,7 @@ impl Adapter for NpmAdapter {
             .and_then(|v| v.as_str())
             .unwrap_or("0.0.0");
 
-        let version = Version::parse(version_str)?;
+        let version = parse_manifest_version(version_str, &pkg_json, "version", Some(&name))?;
 
         Ok(Some(Package {
             name,
@@ -73,7 +73,12 @@ impl Adapter for NpmAdapter {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("no version field in {}", pkg_json.display()))?;
 
-        Ok(Version::parse(version_str)?)
+        Ok(parse_manifest_version(
+            version_str,
+            &pkg_json,
+            "version",
+            None,
+        )?)
     }
 
     fn write_version(&self, path: &Path, version: &Version) -> anyhow::Result<()> {

@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::errors::ChangesetterError;
 use crate::package::adapter::Adapter;
-use crate::package::types::{Package, PackageType, Version};
+use crate::package::types::{Package, PackageType, Version, parse_manifest_version};
 
 pub struct DotnetAdapter;
 
@@ -124,8 +124,8 @@ impl Adapter for DotnetAdapter {
             _ => return Ok(None),
         };
 
-        let version = Version::parse(&version_str)?;
         let name = Self::package_name_from_csproj(&content, &csproj_path);
+        let version = parse_manifest_version(&version_str, &csproj_path, "<Version>", Some(&name))?;
         let dir = csproj_path.parent().unwrap_or(Path::new("."));
 
         Ok(Some(Package {
@@ -153,7 +153,12 @@ impl Adapter for DotnetAdapter {
         let version_str = Self::extract_xml_element(&content, "Version")
             .ok_or_else(|| anyhow::anyhow!("no <Version> found in {}", csproj_path.display()))?;
 
-        Ok(Version::parse(&version_str)?)
+        Ok(parse_manifest_version(
+            &version_str,
+            &csproj_path,
+            "<Version>",
+            None,
+        )?)
     }
 
     fn write_version(&self, path: &Path, version: &Version) -> anyhow::Result<()> {

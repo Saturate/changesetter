@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::errors::ChangesetterError;
 use crate::package::adapter::{Adapter, Dependency, DependencyKind, ManifestCache};
 use crate::package::text::{set_toml_string, toml_to_string};
-use crate::package::types::{Package, PackageType, Version};
+use crate::package::types::{Package, PackageType, Version, parse_manifest_version};
 
 pub struct CargoAdapter;
 
@@ -78,17 +78,23 @@ impl CargoAdapter {
                     }
                     return Ok(None);
                 };
+                let version = parse_manifest_version(
+                    version_str,
+                    &cargo_toml,
+                    "workspace.package.version",
+                    Some(&name),
+                )?;
                 return Ok(Some(Package {
                     name,
                     path: path.to_path_buf(),
                     package_type: PackageType::CargoWorkspace,
-                    version: Version::parse(version_str)?,
+                    version,
                 }));
             }
 
             let version_item = pkg.get("version");
             let version_str = version_item.and_then(|v| v.as_str()).unwrap_or("0.0.0");
-            let version = Version::parse(version_str)?;
+            let version = parse_manifest_version(version_str, &cargo_toml, "version", Some(&name))?;
 
             return Ok(Some(Package {
                 name,
@@ -109,7 +115,12 @@ impl CargoAdapter {
             let Some(version_str) = ws_pkg.get("version").and_then(|v| v.as_str()) else {
                 return Ok(None);
             };
-            let version = Version::parse(version_str)?;
+            let version = parse_manifest_version(
+                version_str,
+                &cargo_toml,
+                "workspace.package.version",
+                Some(&name),
+            )?;
 
             return Ok(Some(Package {
                 name,
@@ -145,11 +156,16 @@ impl Adapter for CargoAdapter {
             .and_then(|p| p.get("version"))
             .and_then(|v| v.as_str())
         {
-            return Ok(Version::parse(v)?);
+            return Ok(parse_manifest_version(v, &cargo_toml, "version", None)?);
         }
 
         if let Some(v) = workspace_version(&doc) {
-            return Ok(Version::parse(v)?);
+            return Ok(parse_manifest_version(
+                v,
+                &cargo_toml,
+                "workspace.package.version",
+                None,
+            )?);
         }
         if inherits_version(&doc) {
             return Err(inherited_elsewhere(&cargo_toml));

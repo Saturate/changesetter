@@ -10,7 +10,7 @@ use crate::package::godot::GodotAdapter;
 use crate::package::helm::HelmAdapter;
 use crate::package::npm::NpmAdapter;
 use crate::package::python::PythonAdapter;
-use crate::package::types::Package;
+use crate::package::types::{ManifestVersionError, Package, PackageType};
 
 const EXCLUDED_DIRS: &[&str] = &["node_modules", "target", ".git", "vendor", "dist", "build"];
 
@@ -33,13 +33,21 @@ pub fn detect_with_ignore_report(
     repo_root: &Path,
     config: &Config,
 ) -> anyhow::Result<(Vec<Package>, Vec<UnmatchedIgnore>)> {
-    let packages = detect_all(repo_root, config)?;
+    let Detected {
+        packages,
+        skipped,
+        ignored_unreadable,
+    } = detect_all(repo_root, config)?;
+    for warning in &skipped {
+        eprintln!("{warning}");
+    }
     let unmatched = config
         .ignore
         .iter()
         .filter(|entry| {
             !packages
                 .keys()
+                .chain(&ignored_unreadable)
                 .any(|name| crate::config::glob_match(entry, name))
         })
         .map(|entry| {
@@ -63,7 +71,94 @@ pub fn detect_with_ignore_report(
     Ok((packages, unmatched))
 }
 
-fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<BTreeMap<String, Package>> {
+/// Every package found, ignored ones included, a warning for each manifest
+/// auto-detection skipped because it couldn't be read, and the names of
+/// skipped manifests that `ignore` excludes anyway.
+struct Detected {
+    packages: BTreeMap<String, Package>,
+    skipped: Vec<String>,
+    ignored_unreadable: Vec<String>,
+}
+
+/// The package name in a version error, when `ignore` excludes it. Such a
+/// manifest is skipped without a warning, since it would never be released.
+fn ignored_unreadable(err: &anyhow::Error, config: &Config) -> Option<String> {
+    let name = err
+        .downcast_ref::<ManifestVersionError>()?
+        .name
+        .clone()
+        .unwrap_or_default();
+    config.is_ignored(&name).then_some(name)
+}
+
+/// The warning for an auto-detected manifest that can't be read. One such
+/// manifest, like a test fixture or a tool with a PEP 440 version, would
+/// otherwise stop every command.
+fn skip_warning(repo_root: &Path, dir: &Path, err: &anyhow::Error) -> String {
+    let Some(version_err) = err.downcast_ref::<ManifestVersionError>() else {
+        let dir = crate::cli::status::repo_relative(repo_root, dir);
+        return format!("warning: skipping a manifest in {dir}: {err:#}");
+    };
+    let manifest = crate::cli::status::repo_relative(repo_root, &version_err.manifest);
+    let silence = match version_err.name.as_deref() {
+        Some(name) if !name.is_empty() => {
+            format!("; add \"{name}\" to ignore in changesetter.toml to silence this")
+        }
+        _ => String::default(),
+    };
+    format!(
+        "warning: skipping {manifest}: {} \"{}\" is not a semver version (expected x.y.z){silence}",
+        version_err.key, version_err.value
+    )
+}
+
+/// Fails when two packages that aren't ignored share a name: changesets
+/// name packages, so one of them could never be released. Nameless
+/// manifests, like private workspace roots, are never released and may
+/// repeat.
+fn check_unique_names(
+    repo_root: &Path,
+    packages: &[Package],
+    config: &Config,
+) -> anyhow::Result<()> {
+    let mut by_name: BTreeMap<&str, Vec<&Package>> = BTreeMap::new();
+    for pkg in packages
+        .iter()
+        .filter(|p| !p.name.is_empty() && !config.is_ignored(&p.name))
+    {
+        by_name.entry(&pkg.name).or_default().push(pkg);
+    }
+    let Some((name, same)) = by_name.into_iter().find(|(_, same)| same.len() > 1) else {
+        return Ok(());
+    };
+    let places: Vec<String> = same
+        .iter()
+        .map(
+            |p| match crate::cli::status::repo_relative(repo_root, &p.path).as_str() {
+                "." => manifest_file(p).to_string(),
+                dir => format!("{dir}/{}", manifest_file(p)),
+            },
+        )
+        .collect();
+    anyhow::bail!(
+        "{} packages are named \"{name}\": {}. Give all but one a different name with a [[package]] entry in changesetter.toml (name, path and type), which replaces the manifest's name",
+        same.len(),
+        places.join(", ")
+    )
+}
+
+fn manifest_file(pkg: &Package) -> &'static str {
+    match pkg.package_type {
+        PackageType::Cargo | PackageType::CargoWorkspace => "Cargo.toml",
+        PackageType::Npm => "package.json",
+        PackageType::Python => "pyproject.toml",
+        PackageType::Helm => "Chart.yaml",
+        PackageType::Dotnet => "*.csproj",
+        PackageType::Godot => "project.godot",
+    }
+}
+
+fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<Detected> {
     let manifest_dirs = find_manifest_dirs(repo_root)?;
 
     let adapters: Vec<(&[&str], Box<dyn Adapter>)> = vec![
@@ -75,12 +170,19 @@ fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<BTreeMap<Stri
         (&["godot"], Box::new(GodotAdapter)),
     ];
 
-    let mut packages: BTreeMap<String, Package> = BTreeMap::new();
+    let mut packages: Vec<Package> = Vec::new();
+    let mut skipped = Vec::new();
+    let mut ignored = Vec::new();
 
     for dir in manifest_dirs {
         for (_, adapter) in &adapters {
-            if let Some(pkg) = adapter.detect(&dir)? {
-                packages.entry(pkg.name.clone()).or_insert(pkg);
+            match adapter.detect(&dir) {
+                Ok(Some(pkg)) => packages.push(pkg),
+                Ok(None) => {}
+                Err(err) => match ignored_unreadable(&err, config) {
+                    Some(name) => ignored.push(name),
+                    None => skipped.push(skip_warning(repo_root, &dir, &err)),
+                },
             }
         }
     }
@@ -105,19 +207,35 @@ fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<BTreeMap<Stri
         };
 
         for adapter in candidates {
-            if let Some(mut pkg) = adapter.detect_configured(&pkg_path)? {
+            let detected = adapter.detect_configured(&pkg_path).map_err(|e| {
+                e.context(format!(
+                    "[[package]] \"{}\" in changesetter.toml",
+                    pkg_config.name
+                ))
+            })?;
+            if let Some(mut pkg) = detected {
                 // The configured name replaces the manifest's, so drop the
                 // auto-detected entry for the same manifest instead of
                 // keeping it under its old name.
-                packages.retain(|_, p| !(p.path == pkg.path && p.package_type == pkg.package_type));
+                packages.retain(|p| !(p.path == pkg.path && p.package_type == pkg.package_type));
                 pkg.name.clone_from(&pkg_config.name);
-                packages.insert(pkg.name.clone(), pkg);
+                packages.push(pkg);
                 break;
             }
         }
     }
 
-    Ok(packages)
+    check_unique_names(repo_root, &packages, config)?;
+
+    let mut by_name = BTreeMap::new();
+    for pkg in packages {
+        by_name.entry(pkg.name.clone()).or_insert(pkg);
+    }
+    Ok(Detected {
+        packages: by_name,
+        skipped,
+        ignored_unreadable: ignored,
+    })
 }
 
 fn find_manifest_dirs(repo_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
@@ -204,7 +322,6 @@ pub(crate) fn is_manifest(filename: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::package::types::PackageType;
 
     fn init_git(dir: &Path) {
         Command::new("git")
@@ -500,6 +617,135 @@ type = \"gradle\"
         .unwrap();
         let err = detect_packages(dir.path(), &config).unwrap_err();
         assert!(err.to_string().contains("gradle"));
+    }
+
+    fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        init_git(dir.path());
+        for (path, content) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        git_add_all(dir.path());
+        dir
+    }
+
+    const MYLIB: (&str, &str) = (
+        "Cargo.toml",
+        "[package]\nname = \"mylib\"\nversion = \"1.0.0\"\n",
+    );
+
+    #[test]
+    fn an_unparseable_version_skips_that_manifest_with_a_warning() {
+        let dir = repo(&[
+            MYLIB,
+            (
+                "tools/pyproject.toml",
+                "[project]\nname = \"helper\"\nversion = \"0.1\"\n",
+            ),
+            (
+                "fixtures/package.json",
+                r#"{"name": "fixture", "version": "1.0.0+build"}"#,
+            ),
+        ]);
+
+        let detected = detect_all(dir.path(), &Config::default()).unwrap();
+        let names: Vec<&str> = detected.packages.keys().map(String::as_str).collect();
+        assert_eq!(names, ["mylib"]);
+        assert_eq!(detected.skipped.len(), 2, "{:?}", detected.skipped);
+        assert!(
+            detected
+                .skipped
+                .iter()
+                .any(|w| w.contains("tools/pyproject.toml") && w.contains("\"0.1\"")),
+            "{:?}",
+            detected.skipped
+        );
+        assert!(
+            detected
+                .skipped
+                .iter()
+                .any(|w| w.contains("fixtures/package.json")),
+            "{:?}",
+            detected.skipped
+        );
+    }
+
+    #[test]
+    fn an_ignored_package_with_an_unparseable_version_is_skipped_quietly() {
+        let dir = repo(&[
+            MYLIB,
+            (
+                "tools/pyproject.toml",
+                "[project]\nname = \"helper\"\nversion = \"1.0.0rc1\"\n",
+            ),
+        ]);
+        let config = Config {
+            ignore: vec!["helper".to_string()],
+            ..Default::default()
+        };
+
+        let detected = detect_all(dir.path(), &config).unwrap();
+        assert!(detected.skipped.is_empty(), "{:?}", detected.skipped);
+        let (pkgs, unmatched) = detect_with_ignore_report(dir.path(), &config).unwrap();
+        assert_eq!(pkgs.len(), 1);
+        assert!(unmatched.is_empty(), "{unmatched:?}");
+    }
+
+    #[test]
+    fn a_configured_package_with_an_unparseable_version_fails_naming_the_file() {
+        let dir = repo(&[
+            MYLIB,
+            (
+                "tools/pyproject.toml",
+                "[project]\nname = \"helper\"\nversion = \"0.1\"\n",
+            ),
+        ]);
+        let config: Config =
+            toml_edit::de::from_str("[[package]]\nname = \"helper\"\npath = \"tools\"\n").unwrap();
+
+        let err = format!("{:#}", detect_packages(dir.path(), &config).unwrap_err());
+        assert!(err.contains("pyproject.toml"), "{err}");
+        assert!(err.contains("\"0.1\""), "{err}");
+    }
+
+    #[test]
+    fn two_packages_with_one_name_fail_naming_both_manifests() {
+        let files = [
+            ("package.json", r#"{"name": "web", "version": "1.0.0"}"#),
+            (
+                "chart/Chart.yaml",
+                "apiVersion: v2\nname: web\nversion: 0.3.0\n",
+            ),
+        ];
+        let dir = repo(&files);
+
+        let err = detect_packages(dir.path(), &Config::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("\"web\""), "{err}");
+        assert!(err.contains("package.json"), "{err}");
+        assert!(err.contains("chart/Chart.yaml"), "{err}");
+        assert!(err.contains("[[package]]"), "{err}");
+
+        let renamed: Config = toml_edit::de::from_str(
+            "[[package]]\nname = \"web-chart\"\npath = \"chart\"\ntype = \"helm\"\n",
+        )
+        .unwrap();
+        let pkgs = detect_packages(dir.path(), &renamed).unwrap();
+        let names: Vec<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["web", "web-chart"]);
+    }
+
+    #[test]
+    fn several_nameless_manifests_are_not_duplicates() {
+        let dir = repo(&[
+            MYLIB,
+            ("package.json", r#"{"private": true}"#),
+            ("docs/package.json", r#"{"private": true}"#),
+        ]);
+        assert!(detect_packages(dir.path(), &Config::default()).is_ok());
     }
 
     #[test]
