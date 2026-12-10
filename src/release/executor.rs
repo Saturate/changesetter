@@ -205,7 +205,7 @@ fn consume_empty_changesets(
     let empty = changesets.iter().filter(|c| c.packages.is_empty()).count();
     // Leaving pre mode with nothing left on a pre-release still has to end
     // pre mode, or the next run plans the same empty exit again.
-    let leave_pre = crate::release::pre::exit_pending(&changeset_dir);
+    let leave_pre = release_plan.leaves_pre;
     if (empty == 0 && !leave_pre) || opts.snapshot.is_some() {
         eprintln!("No pending changesets, nothing to release.");
         return Ok(());
@@ -770,7 +770,9 @@ fn commit_version_changes(
 
     // A run with only none-bump changesets releases nothing, and the
     // "{versions}" template would leave "chore: release " with nothing after it.
-    let message = if plan.releases.is_empty() && plan.none_entries.is_empty() {
+    let message = if plan.releases.is_empty() && plan.leaves_pre {
+        "chore: leave pre mode".to_string()
+    } else if plan.releases.is_empty() && plan.none_entries.is_empty() {
         "chore: remove empty changesets".to_string()
     } else if plan.releases.is_empty() && changelogs.is_empty() {
         "chore: remove none-bump changesets".to_string()

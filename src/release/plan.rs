@@ -18,6 +18,9 @@ pub struct ReleasePlan {
     /// Dependency ranges in dependents' manifests that move with this
     /// release.
     pub range_updates: Vec<RangeUpdate>,
+    /// Whether the release leaves pre mode, which it does even with
+    /// nothing to release.
+    pub leaves_pre: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -468,6 +471,7 @@ pub fn assemble(
         releases,
         none_entries,
         range_updates: cascade.range_updates,
+        leaves_pre: pre_state.is_some_and(|s| s.mode == "exit"),
     }
 }
 

@@ -90,6 +90,7 @@ pub struct Context {
     pub notes: Vec<NoteContext>,
     /// Names of packages whose details were cut to fit the limit.
     pub omitted: Vec<String>,
+    pub leaves_pre: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -356,6 +357,7 @@ pub fn context(plan: &ReleasePlan, body: &Body, cut: &BTreeSet<usize>) -> Contex
         details,
         notes,
         omitted,
+        leaves_pre: plan.leaves_pre,
     }
 }
 
@@ -1129,7 +1131,18 @@ mod tests {
     #[test]
     fn nothing_released() {
         let body = render(&plan(vec![], &[]), AZURE_LIMIT);
-        assert!(body.contains("Nothing is released"));
+        assert!(body.contains("Nothing is released; merging only removes changesets"));
+    }
+
+    #[test]
+    fn nothing_released_when_leaving_pre_mode() {
+        let mut p = plan(vec![], &[]);
+        p.leaves_pre = true;
+        let body = render(&p, AZURE_LIMIT);
+        assert!(
+            body.contains("Nothing is released; merging only leaves pre mode."),
+            "{body}"
+        );
     }
 
     #[test]

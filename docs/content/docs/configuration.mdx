@@ -508,6 +508,7 @@ A template sees these variables:
 | `details` | Details sections still shown, in plan order. Each has `names`, `labels`, `entries` (every member's entries, each changeset once and without dependency lists, with the fields of `releases[].entries`) and `body`. `body` is the changelog text without its "Updated dependencies" list, since the new versions are already in the description; packages whose `body` is identical share one section. `releases[].changelog` keeps the list |
 | `omitted` | Display names of packages whose details were dropped |
 | `notes` | None-bump changesets with a title: `title`, `summary`, `pr` |
+| `leaves_pre` | True when merging leaves pre mode, which it does even with nothing to release |
 | `forge` | `github` or `azure_devops` |
 | `limit` | The forge's description limit |
 

@@ -574,5 +574,9 @@ fn leaving_pre_mode_with_nothing_on_a_pre_release_removes_pre_json() {
 
     assert!(!dir.path().join(".changeset/pre.json").exists());
     assert_eq!(git(dir.path(), &["status", "--porcelain"]), "");
+    assert_eq!(
+        git(dir.path(), &["log", "-1", "--format=%s"]),
+        "chore: leave pre mode\n"
+    );
     assert_eq!(npm_version(dir.path(), "packages/a"), "1.0.0");
 }
