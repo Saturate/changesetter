@@ -370,6 +370,74 @@ fn version_of(item: &toml_edit::Item) -> Option<String> {
     .map(str::to_string)
 }
 
+/// The member crates of the workspace rooted at the directory `root` whose
+/// `[package]` has `version.workspace = true`, by name and directory. They
+/// share the workspace version, so they're released with the workspace's
+/// package and ranges pinning them move with it.
+pub fn inheriting_members(root: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let Ok(doc) = CargoAdapter::read_document(&root.join("Cargo.toml")) else {
+        return Vec::new();
+    };
+    let list = |key: &str| -> Vec<String> {
+        doc.get("workspace")
+            .and_then(|w| w.get(key))
+            .and_then(|m| m.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let excluded: Vec<std::path::PathBuf> = list("exclude").iter().map(|e| root.join(e)).collect();
+    let mut members = Vec::new();
+    for pattern in list("members") {
+        for dir in member_dirs(root, &pattern) {
+            if dir == root || excluded.contains(&dir) {
+                continue;
+            }
+            let Ok(member) = CargoAdapter::read_document(&dir.join("Cargo.toml")) else {
+                continue;
+            };
+            let name = member
+                .get("package")
+                .and_then(|p| p.get("name"))
+                .and_then(|n| n.as_str());
+            if let Some(name) = name
+                && inherits_version(&member)
+            {
+                members.push((name.to_string(), dir));
+            }
+        }
+    }
+    members
+}
+
+/// The directories a `[workspace] members` entry names, with `*` and `?`
+/// matched one path segment at a time, as Cargo does.
+fn member_dirs(root: &Path, pattern: &str) -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![root.to_path_buf()];
+    for segment in pattern.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if segment.contains(['*', '?']) {
+            dirs = dirs
+                .iter()
+                .filter_map(|d| std::fs::read_dir(d).ok())
+                .flat_map(|entries| entries.flatten())
+                .filter(|e| {
+                    e.path().is_dir()
+                        && crate::config::glob_match(segment, &e.file_name().to_string_lossy())
+                })
+                .map(|e| e.path())
+                .collect();
+        } else {
+            dirs = dirs.into_iter().map(|d| d.join(segment)).collect();
+        }
+    }
+    dirs.sort();
+    dirs
+}
+
 /// The nearest manifest at or above `manifest` with a `[workspace]` table.
 fn workspace_root(
     manifest: &Path,

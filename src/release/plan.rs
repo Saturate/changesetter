@@ -707,11 +707,14 @@ fn apply_dependency_cascading(
         }
     }
 
-    // Ranges once every version is final, each declaration once.
+    // Ranges once every version is final, each declaration once. A package
+    // releasing a workspace version also moves the ranges its own crates
+    // declare on each other, but never bumps itself for them.
     let mut seen = BTreeSet::new();
     for (name, bump, version) in bumped(bumps) {
         for edge in dependents_map.get(&name).into_iter().flatten() {
-            if edge.dependent == name || !needs_update(edge, bump, &version, threshold, packages) {
+            let on_itself = edge.dependent == name && edge.dependency.name == name;
+            if on_itself || !needs_update(edge, bump, &version, threshold, packages) {
                 continue;
             }
             let Some(current) = &edge.dependency.range else {

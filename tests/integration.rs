@@ -2183,6 +2183,51 @@ fn rust_and_release_notes_agree_on_section_ends() {
 }
 
 #[test]
+fn a_shared_workspace_version_moves_the_ranges_pinning_its_members() {
+    let dir = setup_repo();
+    let root = dir.path();
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion.workspace = true\n\n[dependencies]\ncore-lib.workspace = true\n\n[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"0.2.0\"\n\n[workspace.dependencies]\ncore-lib = { path = \"crates/core\", version = \"0.2.0\" }\n",
+        ),
+        (
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"core-lib\"\nversion.workspace = true\n",
+        ),
+        (
+            "crates/cli/Cargo.toml",
+            "[package]\nname = \"cli\"\nversion.workspace = true\n\n[dependencies]\ncore-lib = { path = \"../core\", version = \"0.2\" }\n",
+        ),
+        (
+            "tools/gen/Cargo.toml",
+            "[package]\nname = \"gen\"\nversion = \"1.0.0\"\n\n[dependencies]\ncore-lib = { path = \"../../crates/core\", version = \"0.2.0\" }\n",
+        ),
+    ];
+    for (path, content) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    write_changeset(root, "a", "---\napp: minor\n---\n\nA change\n");
+    git_add_commit(root, "setup");
+
+    release_no_commit(root);
+
+    let root_toml = read(&root.join("Cargo.toml"));
+    assert!(root_toml.contains("version = \"0.3.0\"\n"), "{root_toml}");
+    assert!(
+        root_toml.contains("core-lib = { path = \"crates/core\", version = \"0.3.0\" }"),
+        "{root_toml}"
+    );
+    let cli = read(&root.join("crates/cli/Cargo.toml"));
+    assert!(cli.contains("version = \"0.3.0\" }"), "{cli}");
+    let tool = read(&root.join("tools/gen/Cargo.toml"));
+    assert!(tool.contains("version = \"0.3.0\" }"), "{tool}");
+    assert!(tool.contains("version = \"1.0.1\"\n"), "{tool}");
+}
+
+#[test]
 fn status_lists_members_but_not_an_unversioned_workspace_root() {
     let dir = setup_repo();
     let root = dir.path();
