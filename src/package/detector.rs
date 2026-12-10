@@ -102,9 +102,9 @@ fn skip_warning(repo_root: &Path, dir: &Path, err: &anyhow::Error) -> String {
     let manifest = crate::cli::status::repo_relative(repo_root, &version_err.manifest);
     let silence = match version_err.name.as_deref() {
         Some(name) if !name.is_empty() => {
-            format!("; add \"{name}\" to ignore in changesetter.toml to silence this")
+            format!("; \"{name}\" can't be released until the version is fixed, or add it to ignore in changesetter.toml to silence this")
         }
-        _ => String::default(),
+        _ => "; it has no name, so add ignore = [\"\"] to changesetter.toml to silence this, which also excludes any other nameless package".to_string(),
     };
     format!(
         "warning: skipping {manifest}: {} \"{}\" is not a semver version (expected x.y.z){silence}",
@@ -689,6 +689,25 @@ type = \"gradle\"
             "{:?}",
             detected.skipped
         );
+    }
+
+    #[test]
+    fn a_nameless_manifest_with_an_unparseable_version_says_how_to_silence_it() {
+        let dir = repo(&[MYLIB, ("site/package.json", r#"{"version": "1.0"}"#)]);
+
+        let detected = detect_all(dir.path(), &Config::default()).unwrap();
+        assert_eq!(detected.skipped.len(), 1, "{:?}", detected.skipped);
+        assert!(
+            detected.skipped[0].contains("ignore = [\"\"]"),
+            "{:?}",
+            detected.skipped
+        );
+
+        let config = Config {
+            ignore: vec![String::default()],
+            ..Default::default()
+        };
+        assert!(detect_all(dir.path(), &config).unwrap().skipped.is_empty());
     }
 
     #[test]
