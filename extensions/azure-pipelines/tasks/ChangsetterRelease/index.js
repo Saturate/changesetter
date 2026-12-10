@@ -159,6 +159,11 @@ function runVersionPr(bin, prTitle) {
     BUILD_SOURCEBRANCH: tl.getVariable("Build.SourceBranch") || "",
   };
   const args = ["version-pr", "--provider", "azure", "--title", prTitle, "--output", "json"];
+  // The version PR targets the branch this pipeline releases from, so a
+  // pipeline on release/1.x doesn't open its PR against main.
+  const built = tl.getVariable("Build.SourceBranch") || "";
+  const base = tl.getInput("base", false) || (built.startsWith("refs/heads/") ? built.slice("refs/heads/".length) : "");
+  if (base) args.push("--base", base);
   // Async, not execFileSync: a blocked event loop would hold up anything
   // else in this process while the CLI runs.
   return new Promise((resolve, reject) => {

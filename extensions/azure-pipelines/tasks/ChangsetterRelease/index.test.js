@@ -11,7 +11,7 @@ const assert = require("assert");
 
 const taskPath = path.join(__dirname, "index.js");
 
-const state = { vars: {}, out: {}, warnings: [], result: null, calls: [], handler: null, binDir: "", versionPr: true };
+const state = { vars: {}, inputs: {}, out: {}, warnings: [], result: null, calls: [], handler: null, binDir: "", versionPr: true };
 // Shaped like System.AccessToken, a JWT, which the CLI sends as a bearer token.
 const JOB_TOKEN = "eyJ0eXAiOiJKV1QifQ.eyJzdWIiOiJidWlsZCJ9.c2ln";
 
@@ -19,7 +19,7 @@ const tlStub = {
   getVariable: (k) => state.vars[k],
   setVariable: (k, v) => { state.out[k] = v; },
   warning: (m) => { state.warnings.push(m); console.log(`##[warning]${m}`); },
-  getInput: () => undefined,
+  getInput: (k) => state.inputs[k],
   getBoolInput: (k) => (k === "versionPr" ? state.versionPr : true),
   prependPath: () => {},
   setResult: (r, m) => { state.result = { r, m }; },
@@ -137,7 +137,7 @@ function handlerFor(head, { merged, prStatus, openPr = null, queryData, target }
 }
 
 async function scenario(name, setup, check, binDir = path.dirname(REAL_CLI)) {
-  Object.assign(state, { vars: {}, out: {}, warnings: [], result: null, calls: [], handlerError: null, versionPr: true });
+  Object.assign(state, { vars: {}, inputs: {}, out: {}, warnings: [], result: null, calls: [], handlerError: null, versionPr: true });
   state.binDir = binDir;
   console.log(`\n=== ${name}`);
   const repo = setup();
@@ -210,6 +210,29 @@ const methods = () => state.calls.map((c) => `${c.method} ${new URL(c.url).pathn
     assert.strictEqual(state.out.released, "false");
     assert.strictEqual(remoteTags(r), "");
     assert.deepStrictEqual(methods(), ["POST pullrequestquery"]);
+  });
+
+  await scenario("version PR targets the branch being built", () => {
+    const r = makeRepo("base-built", { version: "1.1.0", changesets: ["feat-x"] });
+    state.handler = handlerFor(r.head, { merged: false });
+    return { ...r, vars: { "Build.SourceBranch": "refs/heads/release/1.x" } };
+  }, () => {
+    assert.strictEqual(state.result.r, 0, state.result.m);
+    const searches = state.calls.filter((c) => c.method === "GET");
+    assert.ok(searches.every((c) => c.url.includes("searchCriteria.targetRefName=refs%2Fheads%2Frelease%2F1.x")), searches.map((c) => c.url).join("\n"));
+    const created = state.calls.find((c) => c.method === "POST" && c.url.includes("/pullrequests?"));
+    assert.strictEqual(created.body.targetRefName, "refs/heads/release/1.x");
+  });
+
+  await scenario("base input overrides the branch being built", () => {
+    const r = makeRepo("base-input", { version: "1.1.0", changesets: ["feat-x"] });
+    state.handler = handlerFor(r.head, { merged: false });
+    state.inputs.base = "develop";
+    return { ...r, vars: { "Build.SourceBranch": "refs/heads/main" } };
+  }, () => {
+    assert.strictEqual(state.result.r, 0, state.result.m);
+    const created = state.calls.find((c) => c.method === "POST" && c.url.includes("/pullrequests?"));
+    assert.strictEqual(created.body.targetRefName, "refs/heads/develop");
   });
 
   await scenario("no Build.SourceVersion, falls back to git rev-parse HEAD", () => {

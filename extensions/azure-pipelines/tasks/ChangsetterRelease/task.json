@@ -31,6 +31,14 @@
       "helpMarkDown": "Title for the version PR."
     },
     {
+      "name": "base",
+      "type": "string",
+      "label": "Version PR target branch",
+      "defaultValue": "",
+      "required": false,
+      "helpMarkDown": "Branch the version PR merges into. Defaults to the branch being built."
+    },
+    {
       "name": "version",
       "type": "string",
       "label": "Changesetter version",

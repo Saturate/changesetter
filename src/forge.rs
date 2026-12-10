@@ -361,6 +361,10 @@ impl Azure {
         format!("refs/heads/{VERSION_BRANCH}")
     }
 
+    fn target_ref(&self) -> String {
+        format!("refs/heads/{}", self.target_branch)
+    }
+
     fn open(&self, id: u64) -> OpenPr {
         OpenPr {
             id,
@@ -443,11 +447,13 @@ impl Forge for Azure {
         }))
     }
 
+    // By target branch too: a pipeline for another base has its own PR.
     fn open_version_pr(&self) -> anyhow::Result<Option<OpenPr>> {
         let url = format!(
-            "{}pullrequests?searchCriteria.status=active&searchCriteria.sourceRefName={}&$top=1&api-version=7.1",
+            "{}pullrequests?searchCriteria.status=active&searchCriteria.sourceRefName={}&searchCriteria.targetRefName={}&$top=1&api-version=7.1",
             self.api,
-            encode(&Self::source_ref())
+            encode(&Self::source_ref()),
+            encode(&self.target_ref())
         );
         let data = self
             .http
@@ -462,7 +468,7 @@ impl Forge for Azure {
     fn create_version_pr(&self, title: &str, body: &str) -> anyhow::Result<OpenPr> {
         let payload = serde_json::json!({
             "sourceRefName": Self::source_ref(),
-            "targetRefName": format!("refs/heads/{}", self.target_branch),
+            "targetRefName": self.target_ref(),
             "title": title,
             "description": body,
         });
@@ -1199,7 +1205,7 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(
             seen[0].path,
-            "/My%20Project/_apis/git/repositories/repo-id/pullrequests?searchCriteria.status=active&searchCriteria.sourceRefName=refs%2Fheads%2Fchangesetter%2Fversion-packages&$top=1&api-version=7.1"
+            "/My%20Project/_apis/git/repositories/repo-id/pullrequests?searchCriteria.status=active&searchCriteria.sourceRefName=refs%2Fheads%2Fchangesetter%2Fversion-packages&searchCriteria.targetRefName=refs%2Fheads%2Fmain&$top=1&api-version=7.1"
         );
         assert_eq!(seen[1].body["targetRefName"], "refs/heads/main");
         assert!(
