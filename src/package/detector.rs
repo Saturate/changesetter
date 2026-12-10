@@ -247,7 +247,7 @@ fn find_manifest_dirs(repo_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
 
 fn find_via_git(repo_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let output = Command::new("git")
-        .args(["ls-files", "--full-name"])
+        .args(["ls-files", "-z", "--full-name"])
         .current_dir(repo_root)
         .output()?;
 
@@ -259,7 +259,8 @@ fn find_via_git(repo_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    for line in stdout.lines() {
+    // -z: without it git quotes paths with non-ASCII characters.
+    for line in stdout.split('\0').filter(|l| !l.is_empty()) {
         let filename = Path::new(line)
             .file_name()
             .and_then(|f| f.to_str())
@@ -375,6 +376,24 @@ mod tests {
         assert_eq!(pkgs.len(), 1);
         assert_eq!(pkgs[0].name, "mylib");
         assert_eq!(pkgs[0].package_type, PackageType::Cargo);
+    }
+
+    #[test]
+    fn detect_a_package_under_a_non_ascii_path() {
+        let dir = tempfile::tempdir().unwrap();
+        init_git(dir.path());
+        let pkg = dir.path().join("pakker").join("bøger");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            r#"{"name": "boger", "version": "1.0.0"}"#,
+        )
+        .unwrap();
+        git_add_all(dir.path());
+
+        let pkgs = detect_packages(dir.path(), &Config::default()).unwrap();
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].name, "boger");
     }
 
     #[test]
