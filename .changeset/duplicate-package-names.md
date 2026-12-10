@@ -3,4 +3,4 @@ changesetter: patch
 type: fix
 ---
 
-Two packages with the same name fail detection with an error naming both manifests, instead of one of them being dropped silently
+Packages sharing a name are reported with a warning naming every manifest, and fail detection when a pending changeset, a group or a dependency uses the name, instead of the bump silently going to whichever was found first

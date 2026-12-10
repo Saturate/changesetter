@@ -35,10 +35,10 @@ pub fn detect_with_ignore_report(
 ) -> anyhow::Result<(Vec<Package>, Vec<UnmatchedIgnore>)> {
     let Detected {
         packages,
-        skipped,
+        warnings,
         ignored_unreadable,
     } = detect_all(repo_root, config)?;
-    for warning in &skipped {
+    for warning in &warnings {
         eprintln!("{warning}");
     }
     let unmatched = config
@@ -71,12 +71,12 @@ pub fn detect_with_ignore_report(
     Ok((packages, unmatched))
 }
 
-/// Every package found, ignored ones included, a warning for each manifest
-/// auto-detection skipped because it couldn't be read, and the names of
-/// skipped manifests that `ignore` excludes anyway.
+/// Every package kept, ignored ones included, warnings (manifests skipped
+/// because they couldn't be read, names shared by several packages), and
+/// the names of skipped manifests that `ignore` excludes anyway.
 struct Detected {
     packages: BTreeMap<String, Package>,
-    skipped: Vec<String>,
+    warnings: Vec<String>,
     ignored_unreadable: Vec<String>,
 }
 
@@ -112,39 +112,102 @@ fn skip_warning(repo_root: &Path, dir: &Path, err: &anyhow::Error) -> String {
     )
 }
 
-/// Fails when two packages that aren't ignored share a name: changesets
-/// name packages, so one of them could never be released. Nameless
-/// manifests, like private workspace roots, are never released and may
-/// repeat.
-fn check_unique_names(
+/// Checks packages that share a name. Only one of them can be versioned
+/// under it, and which one is the first found, as it always was. That's a
+/// warning while nothing uses the name. Once a pending changeset, a fixed
+/// or linked group or another package's dependency uses it, it's an error:
+/// the bump would silently go to whichever was found first. Two manifests
+/// in one directory are one project shipped twice (napi-rs, maturin) and
+/// only warn. Nameless manifests, like private workspace roots, are never
+/// released and may repeat.
+fn check_duplicate_names(
     repo_root: &Path,
-    packages: &[Package],
+    found: &[Package],
+    kept: &BTreeMap<String, Package>,
     config: &Config,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<String>> {
     let mut by_name: BTreeMap<&str, Vec<&Package>> = BTreeMap::new();
-    for pkg in packages
+    for pkg in found
         .iter()
         .filter(|p| !p.name.is_empty() && !config.is_ignored(&p.name))
     {
         by_name.entry(&pkg.name).or_default().push(pkg);
     }
-    let Some((name, same)) = by_name.into_iter().find(|(_, same)| same.len() > 1) else {
-        return Ok(());
-    };
-    let places: Vec<String> = same
+    let rename = "give all but one a different name with a [[package]] entry in changesetter.toml (name, path and type), which replaces the manifest's name";
+    let mut warnings = Vec::new();
+    for (name, same) in by_name.into_iter().filter(|(_, same)| same.len() > 1) {
+        let places: Vec<String> = same.iter().map(|p| place(repo_root, p)).collect();
+        let places = places.join(", ");
+        let one_dir = same.iter().all(|p| p.path == same[0].path);
+        let users = if one_dir {
+            Vec::new()
+        } else {
+            name_users(repo_root, name, found, config)
+        };
+        if !users.is_empty() {
+            anyhow::bail!(
+                "{} packages are named \"{name}\": {places}, and the name is used by {}, which can't say which one it means; {rename}",
+                same.len(),
+                users.join(", ")
+            );
+        }
+        let kept = kept
+            .get(name)
+            .map(|p| place(repo_root, p))
+            .unwrap_or_default();
+        warnings.push(format!(
+            "warning: {} packages are named \"{name}\": {places}. Only {kept} is versioned; to version the others, {rename}",
+            same.len()
+        ));
+    }
+    Ok(warnings)
+}
+
+/// The manifest of `pkg` relative to the repo root, like `chart/Chart.yaml`.
+fn place(repo_root: &Path, pkg: &Package) -> String {
+    match crate::cli::status::repo_relative(repo_root, &pkg.path).as_str() {
+        "." => manifest_file(pkg).to_string(),
+        dir => format!("{dir}/{}", manifest_file(pkg)),
+    }
+}
+
+/// What uses the package name `name`: pending changesets, fixed or linked
+/// groups, and packages that depend on it.
+fn name_users(repo_root: &Path, name: &str, found: &[Package], config: &Config) -> Vec<String> {
+    let mut users = Vec::new();
+    let changeset_dir = config.changeset_dir(repo_root);
+    let dir = crate::cli::status::repo_relative(repo_root, &changeset_dir);
+    // A changeset that can't be read fails the command later with its own
+    // error, so here it just doesn't count.
+    let changesets = crate::changeset::reader::read_changesets(&changeset_dir).unwrap_or_default();
+    for cs in changesets
         .iter()
-        .map(
-            |p| match crate::cli::status::repo_relative(repo_root, &p.path).as_str() {
-                "." => manifest_file(p).to_string(),
-                dir => format!("{dir}/{}", manifest_file(p)),
-            },
-        )
-        .collect();
-    anyhow::bail!(
-        "{} packages are named \"{name}\": {}. Give all but one a different name with a [[package]] entry in changesetter.toml (name, path and type), which replaces the manifest's name",
-        same.len(),
-        places.join(", ")
-    )
+        .filter(|cs| cs.packages.contains_key(name))
+    {
+        users.push(format!(
+            "{dir}/{}.md",
+            cs.filename.as_deref().unwrap_or_default()
+        ));
+    }
+    for (group, members) in &config.groups {
+        if members
+            .fixed
+            .iter()
+            .chain(&members.linked)
+            .any(|m| crate::config::glob_match(m, name))
+        {
+            users.push(format!("[groups.{group}]"));
+        }
+    }
+    for pkg in found.iter().filter(|p| p.name != name) {
+        let deps = crate::release::deps::adapter_for(&pkg.package_type)
+            .dependencies(&pkg.path)
+            .unwrap_or_default();
+        if deps.iter().any(|d| d.name == name) {
+            users.push(format!("a dependency of \"{}\"", pkg.name));
+        }
+    }
+    users
 }
 
 fn manifest_file(pkg: &Package) -> &'static str {
@@ -170,18 +233,20 @@ fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<Detected> {
         (&["godot"], Box::new(GodotAdapter)),
     ];
 
-    let mut packages: Vec<Package> = Vec::new();
-    let mut skipped = Vec::new();
+    // Every package found, auto-detected ones first, then configured ones.
+    let mut found: Vec<Package> = Vec::new();
+    let mut configured: Vec<Package> = Vec::new();
+    let mut warnings = Vec::new();
     let mut ignored = Vec::new();
 
     for dir in manifest_dirs {
         for (_, adapter) in &adapters {
             match adapter.detect(&dir) {
-                Ok(Some(pkg)) => packages.push(pkg),
+                Ok(Some(pkg)) => found.push(pkg),
                 Ok(None) => {}
                 Err(err) => match ignored_unreadable(&err, config) {
                     Some(name) => ignored.push(name),
-                    None => skipped.push(skip_warning(repo_root, &dir, &err)),
+                    None => warnings.push(skip_warning(repo_root, &dir, &err)),
                 },
             }
         }
@@ -217,23 +282,34 @@ fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<Detected> {
                 // The configured name replaces the manifest's, so drop the
                 // auto-detected entry for the same manifest instead of
                 // keeping it under its old name.
-                packages.retain(|p| !(p.path == pkg.path && p.package_type == pkg.package_type));
+                let same_manifest =
+                    |p: &Package| p.path == pkg.path && p.package_type == pkg.package_type;
+                found.retain(|p| !same_manifest(p));
+                configured.retain(|p| !same_manifest(p));
                 pkg.name.clone_from(&pkg_config.name);
-                packages.push(pkg);
+                configured.push(pkg);
                 break;
             }
         }
     }
 
-    check_unique_names(repo_root, &packages, config)?;
-
-    let mut by_name = BTreeMap::new();
-    for pkg in packages {
-        by_name.entry(pkg.name.clone()).or_insert(pkg);
+    // Under a shared name the first auto-detected package is kept, unless a
+    // configured one has the name.
+    let mut packages: BTreeMap<String, Package> = BTreeMap::new();
+    for pkg in &found {
+        packages
+            .entry(pkg.name.clone())
+            .or_insert_with(|| pkg.clone());
     }
+    for pkg in &configured {
+        packages.insert(pkg.name.clone(), pkg.clone());
+    }
+    found.extend(configured);
+    warnings.extend(check_duplicate_names(repo_root, &found, &packages, config)?);
+
     Ok(Detected {
-        packages: by_name,
-        skipped,
+        packages,
+        warnings,
         ignored_unreadable: ignored,
     })
 }
@@ -672,22 +748,22 @@ type = \"gradle\"
         let detected = detect_all(dir.path(), &Config::default()).unwrap();
         let names: Vec<&str> = detected.packages.keys().map(String::as_str).collect();
         assert_eq!(names, ["mylib"]);
-        assert_eq!(detected.skipped.len(), 2, "{:?}", detected.skipped);
+        assert_eq!(detected.warnings.len(), 2, "{:?}", detected.warnings);
         assert!(
             detected
-                .skipped
+                .warnings
                 .iter()
                 .any(|w| w.contains("tools/pyproject.toml") && w.contains("\"0.1\"")),
             "{:?}",
-            detected.skipped
+            detected.warnings
         );
         assert!(
             detected
-                .skipped
+                .warnings
                 .iter()
                 .any(|w| w.contains("fixtures/package.json")),
             "{:?}",
-            detected.skipped
+            detected.warnings
         );
     }
 
@@ -696,18 +772,18 @@ type = \"gradle\"
         let dir = repo(&[MYLIB, ("site/package.json", r#"{"version": "1.0"}"#)]);
 
         let detected = detect_all(dir.path(), &Config::default()).unwrap();
-        assert_eq!(detected.skipped.len(), 1, "{:?}", detected.skipped);
+        assert_eq!(detected.warnings.len(), 1, "{:?}", detected.warnings);
         assert!(
-            detected.skipped[0].contains("ignore = [\"\"]"),
+            detected.warnings[0].contains("ignore = [\"\"]"),
             "{:?}",
-            detected.skipped
+            detected.warnings
         );
 
         let config = Config {
             ignore: vec![String::default()],
             ..Default::default()
         };
-        assert!(detect_all(dir.path(), &config).unwrap().skipped.is_empty());
+        assert!(detect_all(dir.path(), &config).unwrap().warnings.is_empty());
     }
 
     #[test]
@@ -725,7 +801,7 @@ type = \"gradle\"
         };
 
         let detected = detect_all(dir.path(), &config).unwrap();
-        assert!(detected.skipped.is_empty(), "{:?}", detected.skipped);
+        assert!(detected.warnings.is_empty(), "{:?}", detected.warnings);
         let (pkgs, unmatched) = detect_with_ignore_report(dir.path(), &config).unwrap();
         assert_eq!(pkgs.len(), 1);
         assert!(unmatched.is_empty(), "{unmatched:?}");
@@ -748,15 +824,40 @@ type = \"gradle\"
         assert!(err.contains("\"0.1\""), "{err}");
     }
 
+    const WEB_TWICE: [(&str, &str); 2] = [
+        ("package.json", r#"{"name": "web", "version": "1.0.0"}"#),
+        (
+            "chart/Chart.yaml",
+            "apiVersion: v2\nname: web\nversion: 0.3.0\n",
+        ),
+    ];
+
+    fn names(detected: &Detected) -> Vec<&str> {
+        detected.packages.keys().map(String::as_str).collect()
+    }
+
     #[test]
-    fn two_packages_with_one_name_fail_naming_both_manifests() {
-        let files = [
-            ("package.json", r#"{"name": "web", "version": "1.0.0"}"#),
-            (
-                "chart/Chart.yaml",
-                "apiVersion: v2\nname: web\nversion: 0.3.0\n",
-            ),
-        ];
+    fn an_unreferenced_duplicate_name_warns_and_keeps_the_first_found() {
+        let dir = repo(&WEB_TWICE);
+
+        let detected = detect_all(dir.path(), &Config::default()).unwrap();
+        assert_eq!(names(&detected), ["web"]);
+        assert_eq!(
+            detected.packages["web"].package_type,
+            PackageType::Helm,
+            "chart/ sorts before package.json in git ls-files"
+        );
+        let warning = detected.warnings.join("\n");
+        assert!(warning.contains("\"web\""), "{warning}");
+        assert!(warning.contains("package.json"), "{warning}");
+        assert!(warning.contains("chart/Chart.yaml"), "{warning}");
+        assert!(warning.contains("[[package]]"), "{warning}");
+    }
+
+    #[test]
+    fn a_duplicate_name_a_changeset_uses_fails_naming_both_manifests() {
+        let mut files = WEB_TWICE.to_vec();
+        files.push((".changeset/a.md", "---\nweb: patch\n---\n\nFix\n"));
         let dir = repo(&files);
 
         let err = detect_packages(dir.path(), &Config::default())
@@ -765,6 +866,7 @@ type = \"gradle\"
         assert!(err.contains("\"web\""), "{err}");
         assert!(err.contains("package.json"), "{err}");
         assert!(err.contains("chart/Chart.yaml"), "{err}");
+        assert!(err.contains(".changeset/a.md"), "{err}");
         assert!(err.contains("[[package]]"), "{err}");
 
         let renamed: Config = toml_edit::de::from_str(
@@ -774,6 +876,72 @@ type = \"gradle\"
         let pkgs = detect_packages(dir.path(), &renamed).unwrap();
         let names: Vec<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["web", "web-chart"]);
+    }
+
+    #[test]
+    fn a_duplicate_name_in_a_group_or_a_dependency_fails() {
+        let dir = repo(&WEB_TWICE);
+        let grouped: Config =
+            toml_edit::de::from_str("[groups.ui]\nfixed = [\"web\", \"docs\"]\n").unwrap();
+        let err = detect_packages(dir.path(), &grouped)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("groups.ui"), "{err}");
+
+        let mut files = WEB_TWICE.to_vec();
+        files.push((
+            "app/package.json",
+            r#"{"name": "app", "version": "1.0.0", "dependencies": {"web": "^1.0.0"}}"#,
+        ));
+        let dir = repo(&files);
+        let err = detect_packages(dir.path(), &Config::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("\"app\""), "{err}");
+    }
+
+    #[test]
+    fn a_private_workspace_root_sharing_a_package_name_is_caught() {
+        let dir = repo(&[
+            (
+                "package.json",
+                r#"{"name":"acme","private":true,"workspaces":["packages/*"],"version":"0.0.0"}"#,
+            ),
+            (
+                "packages/acme/package.json",
+                r#"{"name":"acme","version":"1.0.0"}"#,
+            ),
+            (".changeset/c.md", "---\nacme: minor\n---\n\nA change\n"),
+        ]);
+        let err = detect_packages(dir.path(), &Config::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("packages/acme/package.json"), "{err}");
+    }
+
+    #[test]
+    fn one_project_in_two_manifests_in_one_directory_only_warns() {
+        // napi-rs and maturin projects ship one crate through two
+        // ecosystems from one directory, under one name.
+        let dir = repo(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"fastlib\"\nversion = \"1.0.0\"\n",
+            ),
+            ("package.json", r#"{"name": "fastlib", "version": "1.0.0"}"#),
+            (".changeset/a.md", "---\nfastlib: minor\n---\n\nA change\n"),
+        ]);
+
+        let detected = detect_all(dir.path(), &Config::default()).unwrap();
+        assert_eq!(
+            detected.packages["fastlib"].package_type,
+            PackageType::Cargo
+        );
+        assert!(
+            detected.warnings.iter().any(|w| w.contains("\"fastlib\"")),
+            "{:?}",
+            detected.warnings
+        );
     }
 
     #[test]
