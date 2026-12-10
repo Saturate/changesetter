@@ -365,6 +365,31 @@ impl Azure {
         format!("refs/heads/{}", self.target_branch)
     }
 
+    /// Whether `merge` is in the history of `commit`, asked of the API
+    /// rather than local history, which a shallow checkout doesn't have.
+    /// With `merge` as the base, `behindCount` counts its commits that
+    /// `commit` lacks. A 404 is the answer for a commit the server can't
+    /// relate, as after a history rewrite: the merge isn't in it either.
+    fn contains(&self, commit: &str, merge: &str) -> anyhow::Result<bool> {
+        let what = "Version PR merge ancestry check";
+        // $top=1: only the counts are read, not the changed files.
+        let url = format!(
+            "{}diffs/commits?baseVersion={merge}&baseVersionType=commit&targetVersion={}&targetVersionType=commit&$top=1&api-version=7.1",
+            self.api,
+            encode(commit)
+        );
+        match self.http.send(what, "GET", &url, None)? {
+            (404, _, _) => Ok(false),
+            (status, Some(diff), _) if (200..300).contains(&status) && diff.is_object() => {
+                let common = diff["commonCommit"]
+                    .as_str()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(merge));
+                Ok(common && diff["behindCount"].as_u64() == Some(0))
+            }
+            (status, _, text) => Err(http_error(what, status, &text)),
+        }
+    }
+
     fn open(&self, id: u64) -> OpenPr {
         OpenPr {
             id,
@@ -508,6 +533,54 @@ impl Forge for Azure {
             Some(&serde_json::json!({ "description": body })),
         )?;
         Ok(())
+    }
+
+    fn recover_merged_version_pr(&self, commit: &str) -> anyhow::Result<Option<MergedPr>> {
+        let source = Self::source_ref();
+        let url = format!(
+            "{}pullrequests?searchCriteria.status=completed&searchCriteria.sourceRefName={}&searchCriteria.targetRefName={}&$top=20&api-version=7.1",
+            self.api,
+            encode(&source),
+            encode(&self.target_ref())
+        );
+        let data = self
+            .http
+            .json("Merged version PR lookup", "GET", &url, None)?;
+        let last = data["value"].as_array().and_then(|prs| {
+            prs.iter()
+                .filter(|pr| pr["status"] == "completed" && pr["sourceRefName"] == source.as_str())
+                // The API documents no order, so the newest is picked here.
+                // closedDate is UTC with a varying number of fractional
+                // digits, so only its whole seconds sort as text; the id
+                // breaks a tie.
+                .max_by_key(|pr| {
+                    let closed = pr["closedDate"].as_str().unwrap_or_default();
+                    (
+                        closed.get(..19).unwrap_or(closed).to_string(),
+                        id_of(pr, "pullRequestId"),
+                    )
+                })
+        });
+        let Some(pr) = last else { return Ok(None) };
+        let (Some(id), Some(merged_as)) = (
+            id_of(pr, "pullRequestId"),
+            pr["lastMergeCommit"]["commitId"].as_str(),
+        ) else {
+            return Ok(None);
+        };
+        let merge = sha(merged_as, "lastMergeCommit")?;
+        if !self.contains(commit, &merge)? {
+            return Ok(None);
+        }
+        let target_commit = pr["lastMergeTargetCommit"]["commitId"]
+            .as_str()
+            .map(|c| sha(c, "lastMergeTargetCommit"))
+            .transpose()?;
+        Ok(Some(MergedPr {
+            id,
+            commit: merge,
+            target_commit,
+        }))
     }
 
     fn prs_merged_as(&self, commits: &[String]) -> anyhow::Result<HashMap<String, u64>> {
@@ -875,22 +948,22 @@ impl Forge for GitHub {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::sync::{Arc, Mutex};
 
     #[derive(Debug, Clone)]
-    struct Seen {
-        method: String,
-        path: String,
-        auth: String,
-        body: serde_json::Value,
+    pub(crate) struct Seen {
+        pub method: String,
+        pub path: String,
+        pub auth: String,
+        pub body: serde_json::Value,
     }
 
     /// A one-request-per-connection HTTP server on localhost. A 429 says
     /// `Retry-After: 0`, so retries don't slow the tests down.
-    fn serve(
+    pub(crate) fn serve(
         reply: impl Fn(&Seen) -> (u16, String) + Send + 'static,
     ) -> (String, Arc<Mutex<Vec<Seen>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -946,10 +1019,135 @@ mod tests {
     }
 
     /// Shaped like the job's `System.AccessToken`, a JWT.
-    const JOB_TOKEN: &str = "eyJ0eXAiOiJKV1QifQ.eyJzdWIiOiJidWlsZCJ9.c2ln";
+    pub(crate) const JOB_TOKEN: &str = "eyJ0eXAiOiJKV1QifQ.eyJzdWIiOiJidWlsZCJ9.c2ln";
 
     fn azure(url: &str) -> Azure {
         Azure::new(url, "My Project", "repo-id", Some("web"), JOB_TOKEN, "main").unwrap()
+    }
+
+    const MERGE: &str = "abababababababababababababababababababab";
+    const TARGET: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
+    fn completed(id: u64, closed: &str, merge: &str) -> serde_json::Value {
+        serde_json::json!({
+            "pullRequestId": id,
+            "status": "completed",
+            "sourceRefName": "refs/heads/changesetter/version-packages",
+            "targetRefName": "refs/heads/main",
+            "closedDate": closed,
+            "lastMergeCommit": {"commitId": merge},
+            "lastMergeTargetCommit": {"commitId": TARGET},
+        })
+    }
+
+    #[test]
+    fn azure_recovery_takes_the_newest_completed_version_pr_in_history() {
+        let (url, seen) = serve(|s| {
+            if s.path.contains("/diffs/commits?") {
+                return (
+                    200,
+                    serde_json::json!({"commonCommit": MERGE, "aheadCount": 3, "behindCount": 0})
+                        .to_string(),
+                );
+            }
+            let value = [
+                completed(1, "2026-01-01T00:00:00.1234567Z", &"1".repeat(40)),
+                completed(2, "2026-02-01T00:00:00.5Z", &MERGE.to_uppercase()),
+                completed(3, "2026-01-15T00:00:00Z", &"3".repeat(40)),
+            ];
+            (
+                200,
+                serde_json::json!({"value": value, "count": 3}).to_string(),
+            )
+        });
+        assert_eq!(
+            azure(&url).recover_merged_version_pr("head").unwrap(),
+            Some(MergedPr {
+                id: 2,
+                commit: MERGE.into(),
+                target_commit: Some(TARGET.into()),
+            })
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].method, "GET");
+        assert_eq!(
+            seen[0].path,
+            "/My%20Project/_apis/git/repositories/repo-id/pullrequests?searchCriteria.status=completed&searchCriteria.sourceRefName=refs%2Fheads%2Fchangesetter%2Fversion-packages&searchCriteria.targetRefName=refs%2Fheads%2Fmain&$top=20&api-version=7.1"
+        );
+        assert_eq!(
+            seen[1].path,
+            format!(
+                "/My%20Project/_apis/git/repositories/repo-id/diffs/commits?baseVersion={MERGE}&baseVersionType=commit&targetVersion=head&targetVersionType=commit&$top=1&api-version=7.1"
+            )
+        );
+    }
+
+    #[test]
+    fn azure_recovery_skips_a_merge_outside_history() {
+        let (url, _) = serve(|s| {
+            if s.path.contains("/diffs/commits?") {
+                return (
+                    200,
+                    serde_json::json!({"commonCommit": TARGET, "aheadCount": 1, "behindCount": 1})
+                        .to_string(),
+                );
+            }
+            let value = [completed(2, "2026-02-01T00:00:00Z", MERGE)];
+            (200, serde_json::json!({ "value": value }).to_string())
+        });
+        assert_eq!(azure(&url).recover_merged_version_pr("head").unwrap(), None);
+    }
+
+    #[test]
+    fn azure_recovery_treats_unrelated_history_as_not_contained() {
+        let (url, _) = serve(|s| {
+            if s.path.contains("/diffs/commits?") {
+                return (404, r#"{"message":"TF401175: not found"}"#.into());
+            }
+            let value = [completed(2, "2026-02-01T00:00:00Z", MERGE)];
+            (200, serde_json::json!({ "value": value }).to_string())
+        });
+        assert_eq!(azure(&url).recover_merged_version_pr("head").unwrap(), None);
+    }
+
+    #[test]
+    fn azure_recovery_without_a_completed_version_pr_asks_nothing_more() {
+        let (url, seen) = serve(|_| (200, r#"{"value":[],"count":0}"#.into()));
+        assert_eq!(azure(&url).recover_merged_version_pr("head").unwrap(), None);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn azure_recovery_failures_are_errors_not_misses() {
+        let (url, _) = serve(|_| (203, "<html>Sign in</html>".into()));
+        let err = azure(&url)
+            .recover_merged_version_pr("head")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTTP 203"), "{err}");
+
+        let (url, _) = serve(|s| {
+            if s.path.contains("/diffs/commits?") {
+                return (203, "<html>Sign in</html>".into());
+            }
+            let value = [completed(2, "2026-02-01T00:00:00Z", MERGE)];
+            (200, serde_json::json!({ "value": value }).to_string())
+        });
+        let err = azure(&url)
+            .recover_merged_version_pr("head")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ancestry check failed: HTTP 203"), "{err}");
+
+        let (url, _) = serve(|_| {
+            let value = [completed(2, "2026-02-01T00:00:00Z", "--upload-pack=x")];
+            (200, serde_json::json!({ "value": value }).to_string())
+        });
+        let err = azure(&url)
+            .recover_merged_version_pr("head")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lastMergeCommit is not a commit id"), "{err}");
     }
 
     #[test]

@@ -1162,6 +1162,62 @@ mod tests {
     }
 
     #[test]
+    fn azure_recovers_a_merge_whose_run_was_cancelled() {
+        let r = repo(false);
+        sh(
+            &r.work,
+            &["commit", "-q", "--allow-empty", "-m", "unrelated"],
+        );
+        sh(&r.work, &["push", "-q", "origin", "main"]);
+        let (merge, target) = (r.head.clone(), r.base.clone());
+        let (url, seen) = crate::forge::tests::serve(move |s| {
+            if s.path.contains("/pullrequestquery?") {
+                return (200, r#"{"results":[{}]}"#.into());
+            }
+            if s.path.contains("/diffs/commits?") {
+                let diff = serde_json::json!({"commonCommit": merge, "behindCount": 0});
+                return (200, diff.to_string());
+            }
+            let pr = serde_json::json!({
+                "pullRequestId": 7,
+                "status": "completed",
+                "sourceRefName": "refs/heads/changesetter/version-packages",
+                "closedDate": "2026-02-01T00:00:00Z",
+                "lastMergeCommit": {"commitId": merge},
+                "lastMergeTargetCommit": {"commitId": target},
+            });
+            (200, serde_json::json!({ "value": [pr] }).to_string())
+        });
+        let azure = forge::Azure::new(
+            &url,
+            "proj",
+            "repo-id",
+            None,
+            crate::forge::tests::JOB_TOKEN,
+            "main",
+        )
+        .unwrap();
+        let out = run_with(&r.work, &args(), &azure).unwrap();
+        assert_eq!(out.merged_pr, Some(7));
+        assert!(out.recovered);
+        let tagged = sh(
+            &r.work,
+            &[
+                "ls-remote",
+                r.origin.to_str().unwrap(),
+                "refs/tags/@d/web@v1.0.1^{}",
+            ],
+        );
+        assert!(tagged.starts_with(&r.head), "{tagged}");
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.path.contains("searchCriteria.status=completed")),
+        );
+    }
+
+    #[test]
     fn github_prerelease_and_draft_flags() {
         let r = repo(false);
         let mut a = github();
