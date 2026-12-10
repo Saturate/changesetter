@@ -2303,6 +2303,153 @@ fn tag_works_without_a_git_identity() {
     assert_eq!(tagger, "changesetter");
 }
 
+fn git_ok(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// `release` on a repository with no git identity: no global or system
+/// config, no identity in the repo, and no guessing one from the host.
+fn release_without_identity(p: &Path, extra: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_changesetter"));
+    cmd.arg("release")
+        .current_dir(p)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_COUNT", (2 + extra.len()).to_string())
+        .env("GIT_CONFIG_KEY_0", "user.useConfigOnly")
+        .env("GIT_CONFIG_VALUE_0", "true")
+        .env("GIT_CONFIG_KEY_1", "tag.gpgSign")
+        .env("GIT_CONFIG_VALUE_1", "false")
+        .env_remove("GIT_AUTHOR_NAME")
+        .env_remove("GIT_AUTHOR_EMAIL")
+        .env_remove("GIT_COMMITTER_NAME")
+        .env_remove("GIT_COMMITTER_EMAIL")
+        .env_remove("EMAIL");
+    for (i, (k, v)) in extra.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{}", i + 2), k)
+            .env(format!("GIT_CONFIG_VALUE_{}", i + 2), v);
+    }
+    cmd.output().unwrap()
+}
+
+fn cargo_repo_without_identity() -> tempfile::TempDir {
+    let dir = setup_cargo_repo();
+    for key in ["user.name", "user.email"] {
+        git_ok(dir.path(), &["config", "--unset", key]);
+    }
+    write_changeset(dir.path(), "feat", "---\ntestpkg: minor\n---\n\nFeat\n");
+    git_ok(dir.path(), &["add", "-A"]);
+    git_ok(
+        dir.path(),
+        &[
+            "-c",
+            "user.name=s",
+            "-c",
+            "user.email=s@s",
+            "commit",
+            "-q",
+            "-m",
+            "cs",
+        ],
+    );
+    dir
+}
+
+#[test]
+fn release_commits_and_tags_without_a_git_identity() {
+    let dir = cargo_repo_without_identity();
+    let out = release_without_identity(dir.path(), &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let p = dir.path();
+    assert_eq!(git_ok(p, &["log", "-1", "--format=%cn"]), "changesetter");
+    assert_eq!(
+        git_ok(p, &["tag", "-l", "--format=%(taggername)", "v1.1.0"]),
+        "changesetter"
+    );
+}
+
+/// The changesets are deleted before the commit, so a failed commit that
+/// left them deleted would make a rerun find nothing to release.
+#[test]
+fn a_failed_release_commit_leaves_the_changesets_for_a_rerun() {
+    let dir = cargo_repo_without_identity();
+    let p = dir.path();
+    let out = release_without_identity(p, &[("commit.gpgSign", "true"), ("gpg.program", "false")]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Nothing was released"), "{stderr}");
+    assert_clean(p);
+    assert_eq!(count_changeset_files(p), 1);
+    assert!(git_ok(p, &["tag", "-l"]).is_empty());
+
+    let out = release_without_identity(p, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(git_ok(p, &["tag", "-l"]), "v1.1.0");
+}
+
+#[test]
+fn a_failing_pre_commit_hook_leaves_the_tree_as_it_was() {
+    let dir = setup_cargo_repo();
+    let p = dir.path();
+    write_changeset(p, "feat", "---\ntestpkg: minor\n---\n\nFeat\n");
+    git_add_commit(p, "cs");
+    let hook = p.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let args = ReleaseArgs {
+        dry_run: false,
+        no_commit: false,
+        output: None,
+    };
+    let err = changesetter::cli::release::run_in(p, &args).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("Nothing was released"),
+        "{err:#}"
+    );
+    assert_clean(p);
+    assert_eq!(count_changeset_files(p), 1);
+    assert!(!p.join("CHANGELOG.md").exists());
+
+    std::fs::remove_file(&hook).unwrap();
+    release_commit(p);
+    assert_eq!(git_ok(p, &["tag", "-l"]), "v1.1.0");
+}
+
+#[test]
+fn a_release_with_notes_too_long_for_a_command_line_still_tags() {
+    let dir = setup_cargo_repo();
+    let p = dir.path();
+    let notes = "A long line of release notes for this feature.\n\n".repeat(50_000);
+    write_changeset(p, "feat", &format!("---\ntestpkg: minor\n---\n\n{notes}"));
+    git_add_commit(p, "cs");
+    release_commit(p);
+    let message = git_ok(p, &["tag", "-l", "--format=%(contents)", "v1.1.0"]);
+    assert!(message.len() > 2_000_000, "{}", message.len());
+}
+
 // ---------- post_bump hooks ----------
 
 /// A hook printing to stdout must not corrupt `--output json`, and repo
