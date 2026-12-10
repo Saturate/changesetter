@@ -580,3 +580,27 @@ fn leaving_pre_mode_with_nothing_on_a_pre_release_removes_pre_json() {
     );
     assert_eq!(npm_version(dir.path(), "packages/a"), "1.0.0");
 }
+
+#[test]
+fn leaving_pre_mode_with_only_a_changelog_note_is_titled_for_the_note() {
+    let dir = npm_workspace("", &[("a", A)]);
+    let pre = |command| changesetter::cli::pre::run_in(dir.path(), &PreArgs { command }).unwrap();
+    pre(PreCommand::Enter {
+        tag: "beta".to_string(),
+    });
+    pre(PreCommand::Exit);
+    std::fs::write(
+        dir.path().join(".changeset/note.md"),
+        "---\n\"@s/a\": none\n---\n\nA note title\n\nbody\n",
+    )
+    .unwrap();
+    commit_all(dir.path());
+
+    release(dir.path(), false).unwrap();
+
+    assert_eq!(
+        git(dir.path(), &["log", "-1", "--format=%s"]),
+        "chore: add unreleased changelog notes\n"
+    );
+    assert!(!dir.path().join(".changeset/pre.json").exists());
+}

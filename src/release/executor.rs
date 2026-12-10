@@ -770,7 +770,7 @@ fn commit_version_changes(
 
     // A run with only none-bump changesets releases nothing, and the
     // "{versions}" template would leave "chore: release " with nothing after it.
-    let message = if plan.releases.is_empty() && plan.leaves_pre {
+    let message = if plan.releases.is_empty() && plan.none_entries.is_empty() && plan.leaves_pre {
         "chore: leave pre mode".to_string()
     } else if plan.releases.is_empty() && plan.none_entries.is_empty() {
         "chore: remove empty changesets".to_string()

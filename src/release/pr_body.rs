@@ -90,6 +90,7 @@ pub struct Context {
     pub notes: Vec<NoteContext>,
     /// Names of packages whose details were cut to fit the limit.
     pub omitted: Vec<String>,
+    /// Whether merging leaves pre mode, even with nothing to release.
     pub leaves_pre: bool,
 }
 
@@ -1140,7 +1141,7 @@ mod tests {
         p.leaves_pre = true;
         let body = render(&p, AZURE_LIMIT);
         assert!(
-            body.contains("Nothing is released; merging only leaves pre mode."),
+            body.contains("Nothing is released; merging leaves pre mode."),
             "{body}"
         );
     }
