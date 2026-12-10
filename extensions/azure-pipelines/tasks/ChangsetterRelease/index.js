@@ -159,11 +159,7 @@ function runVersionPr(bin, prTitle) {
     BUILD_SOURCEBRANCH: tl.getVariable("Build.SourceBranch") || "",
   };
   const args = ["version-pr", "--provider", "azure", "--title", prTitle, "--output", "json"];
-  // The version PR targets the branch this pipeline releases from, so a
-  // pipeline on release/1.x doesn't open its PR against main.
-  const built = tl.getVariable("Build.SourceBranch") || "";
-  const base = tl.getInput("base", false) || (built.startsWith("refs/heads/") ? built.slice("refs/heads/".length) : "");
-  if (base) args.push("--base", base);
+  args.push("--base", versionPrBase());
   // Async, not execFileSync: a blocked event loop would hold up anything
   // else in this process while the CLI runs.
   return new Promise((resolve, reject) => {
@@ -192,8 +188,11 @@ function runVersionPr(bin, prTitle) {
   });
 }
 
-// The branch the CLI's version PR targets, its --base default.
-const VERSION_PR_BASE = "main";
+// Not the branch being built: a pipeline that also runs on feature branches
+// would open a version PR against each of them.
+function versionPrBase() {
+  return tl.getInput("base", false) || "main";
+}
 
 async function versionPrRelease(binDir, prTitle) {
   const bin = path.join(binDir, "changesetter");
@@ -207,9 +206,10 @@ async function versionPrRelease(binDir, prTitle) {
   // checking here also covers a pinned CLI from before it did.
   const reason = tl.getVariable("Build.Reason") || "";
   const branch = tl.getVariable("Build.SourceBranch") || "";
-  if (reason === "PullRequest" || (branch && branch !== `refs/heads/${VERSION_PR_BASE}`)) {
+  const base = versionPrBase();
+  if (reason === "PullRequest" || (branch && branch !== `refs/heads/${base}`)) {
     const what = reason === "PullRequest" ? "a pull request build" : `a build of ${branch}`;
-    console.log(`Version PR mode runs only for pushes to ${VERSION_PR_BASE}; this is ${what}, so it does nothing`);
+    console.log(`Version PR mode runs only for pushes to ${base}; this is ${what}, so it does nothing`);
     return;
   }
 

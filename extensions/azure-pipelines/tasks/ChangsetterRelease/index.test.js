@@ -219,9 +219,10 @@ const methods = () => state.calls.map((c) => `${c.method} ${new URL(c.url).pathn
     assert.deepStrictEqual(methods(), ["POST pullrequestquery", "GET pullrequests"]);
   });
 
-  await scenario("version PR targets the branch being built", () => {
+  await scenario("base input: the version PR targets that branch", () => {
     const r = makeRepo("base-built", { version: "1.1.0", changesets: ["feat-x"] });
     state.handler = handlerFor(r.head, { merged: false });
+    state.inputs.base = "release/1.x";
     return { ...r, vars: { "Build.SourceBranch": "refs/heads/release/1.x" } };
   }, () => {
     assert.strictEqual(state.result.r, 0, state.result.m);
@@ -231,15 +232,15 @@ const methods = () => state.calls.map((c) => `${c.method} ${new URL(c.url).pathn
     assert.strictEqual(created.body.targetRefName, "refs/heads/release/1.x");
   });
 
-  await scenario("base input overrides the branch being built", () => {
+  await scenario("base input: a build of main does nothing", () => {
     const r = makeRepo("base-input", { version: "1.1.0", changesets: ["feat-x"] });
     state.handler = handlerFor(r.head, { merged: false });
     state.inputs.base = "develop";
     return { ...r, vars: { "Build.SourceBranch": "refs/heads/main" } };
-  }, () => {
+  }, (r) => {
     assert.strictEqual(state.result.r, 0, state.result.m);
-    const created = state.calls.find((c) => c.method === "POST" && c.url.includes("/pullrequests?"));
-    assert.strictEqual(created.body.targetRefName, "refs/heads/develop");
+    assert.deepStrictEqual(methods(), []);
+    assert.doesNotMatch(remoteBranches(r), /version-packages/);
   });
 
   await scenario("a later push finishes a version PR merge whose run was cancelled", () => {

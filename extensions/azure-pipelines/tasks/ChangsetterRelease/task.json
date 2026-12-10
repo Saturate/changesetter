@@ -34,9 +34,9 @@
       "name": "base",
       "type": "string",
       "label": "Version PR target branch",
-      "defaultValue": "",
+      "defaultValue": "main",
       "required": false,
-      "helpMarkDown": "Branch the version PR merges into. Defaults to the branch being built."
+      "helpMarkDown": "Branch the version PR merges into. Version PR mode does nothing in builds of any other branch."
     },
     {
       "name": "version",
