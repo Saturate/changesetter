@@ -485,9 +485,22 @@ const methods = () => state.calls.map((c) => `${c.method} ${new URL(c.url).pathn
     assert.strictEqual(sh("git ls-remote origin refs/heads/main", r.work).split("\t")[0], r.head);
   });
 
+  await scenario("direct release, stale local tag a failed push left behind: dropped, release pushed", () => {
+    const r = makeRepo("direct-stale", { version: "1.1.0", changesets: ["feat-z"] });
+    sh(`git tag v1.2.0 ${r.base}`, r.work);
+    state.versionPr = false;
+    state.handler = () => { throw new Error("direct mode calls no API"); };
+    return { ...r, vars: { "Build.SourceBranch": "refs/heads/main" } };
+  }, (r) => {
+    assert.strictEqual(state.result.r, 0, state.result.m);
+    assert.strictEqual(state.out.released, "true");
+    const peeled = sh(`git ls-remote "${r.origin}" "refs/tags/v1.2.0^{}"`, r.work).split(/\s+/)[0];
+    assert.strictEqual(peeled, sh("git rev-parse HEAD", r.work));
+  });
+
   await scenario("direct release fails: task fails with the CLI's error", () => {
     const r = makeRepo("direct-local-clash", { version: "1.1.0", changesets: ["feat-z"] });
-    sh("git tag v1.2.0", r.work);
+    sh("git tag v1.2.0 && git push -q origin v1.2.0", r.work);
     state.versionPr = false;
     state.handler = () => { throw new Error("direct mode calls no API"); };
     return { ...r, vars: { "Build.SourceBranch": "refs/heads/main" } };

@@ -58,6 +58,23 @@ function pushRelease(branchRef, refs) {
   }
 }
 
+// A self-hosted agent keeps its clone, and with it the tags of a run whose
+// push was rejected. `release` refuses a tag that exists locally, so such a
+// tag would block every later release. Only names are asked for: fetching
+// origin's tags would download every tagged commit into a shallow clone.
+function dropLocalOnlyTags() {
+  const remote = git(["ls-remote", "--tags", "--refs", "origin"]);
+  check(remote, "git ls-remote");
+  const onOrigin = new Set(remote.stdout.split("\n").map((l) => l.split("\t")[1]).filter(Boolean));
+  const local = git(["for-each-ref", "--format=%(refname)", "refs/tags"]);
+  check(local, "git for-each-ref");
+  for (const ref of local.stdout.split("\n").filter(Boolean)) {
+    if (onOrigin.has(ref)) continue;
+    console.log(`Dropping local tag ${ref.slice("refs/tags/".length)}, which origin doesn't have`);
+    check(git(["update-ref", "-d", ref]), "git update-ref");
+  }
+}
+
 async function directRelease(binDir) {
   const bin = path.join(binDir, "changesetter");
   // Checked before `release` commits anything: on a PR or tag build there is
@@ -69,6 +86,7 @@ async function directRelease(binDir) {
 
   exec(`git config user.name "Azure Pipelines"`);
   exec(`git config user.email "azuredevops@users.noreply.dev.azure.com"`);
+  dropLocalOnlyTags();
 
   // "Nothing to release" exits 0, so a failure here is real (an existing
   // tag, a dirty tree, a bad changeset, a failing hook) and fails the task.

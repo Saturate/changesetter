@@ -428,7 +428,7 @@ fn check_planned_tags(
     }
     if !existing.is_empty() {
         anyhow::bail!(
-            "Tag already exists: {}. Nothing was changed. If that version was already released, add a changeset that bumps past it; if the tag is wrong, delete it.",
+            "Tag already exists: {}. Nothing was changed. If that version was already released, add a changeset that bumps past it; if the tag is wrong, or a run whose push failed left it here and the remote doesn't have it, delete the local tag (`git tag -d`).",
             existing.join(", ")
         );
     }
