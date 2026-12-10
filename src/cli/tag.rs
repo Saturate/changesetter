@@ -62,6 +62,7 @@ pub fn to_json(results: &[TagResult]) -> serde_json::Value {
                 "version": r.version,
                 "tag": r.tag,
                 "created": r.created,
+                "changelog": r.notes.clone().unwrap_or_default(),
             })
         })
         .collect();

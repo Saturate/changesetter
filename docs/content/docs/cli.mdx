@@ -203,13 +203,13 @@ Create the git tags missing for the current package versions, on HEAD. CI runs i
 | `--push` | Look up existing tags on the remote instead of locally, and push the new tags to it in one atomic push, or a plain push where the remote has no atomic push (Azure Repos) |
 | `--remote <name>` | Remote for `--push` (default `origin`) |
 | `--dry-run` | Report the tags without creating them |
-| `--output json` | Print `{"tags": [{"name", "version", "tag", "created"}]}` ([stable](#stable-json)) |
+| `--output json` | Print `{"tags": [{"name", "version", "tag", "created", "changelog"}]}`, where `changelog` is the version's changelog section, empty when it has none ([stable](#stable-json)) |
 
 Tag names follow `[tag] format`, and packages in `[tag] skip` get none. A tag that already points at HEAD is reported with `created: false`. Without `--since` every package is a candidate, and a tag that already exists on an older commit just means that version was released earlier, so it's left alone. With `--since`, the versions changed since `<rev>` are the ones being released, so such a tag is a version collision: the command fails and creates no tags. The versions at `<rev>` are read from a temporary worktree, so the commit has to be in the local repository (`git fetch --depth=1 origin <sha>` in a shallow checkout).
 
 Tags are annotated with the version's section from the package's changelog, like `release` writes them; in a shared monorepo changelog, only that package's `### <name>` part of it. Without such a section the message is `Release <name>@<version>` (`Release <version>` in a single-package repo). `[release] tag_annotated = false` makes them lightweight.
 
-A nameless package in a monorepo, such as a `{"private": true}` workspace root, gets no tag. If two packages would get the same tag name (a `[tag] format` without `{name}`), the command fails before creating any. Temporary worktrees for `--since` run without git hooks.
+A nameless package in a monorepo, such as a `{"private": true}` workspace root, gets no tag. If two packages would get the same tag name (a `[tag] format` without `{name}`), the command fails before creating any. Temporary worktrees for `--since` run without git hooks and without downloading Git LFS files.
 
 ```sh
 changesetter tag --since HEAD^1 --push --output json

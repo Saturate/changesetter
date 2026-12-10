@@ -68,6 +68,47 @@ runs:
           *) echo "::error::Direct release runs only on branch pushes; GITHUB_REF is ${GITHUB_REF}"; exit 1 ;;
         esac
 
+        # A self-hosted runner keeps its clone, and with it the tags of a run
+        # whose push was rejected. `release` refuses a version whose tag
+        # exists locally, so such a tag would block every later release. Only
+        # names are asked for: fetching origin's tags would download every
+        # tagged commit into a shallow clone.
+        ORIGIN_TAGS=$(git ls-remote --tags --refs origin | cut -f2 | LC_ALL=C sort)
+        while IFS= read -r ref; do
+          echo "Dropping local tag ${ref#refs/tags/}, which origin doesn't have"
+          git update-ref -d "$ref"
+        done < <(LC_ALL=C comm -23 <(git for-each-ref --format='%(refname)' refs/tags | LC_ALL=C sort) <(echo "$ORIGIN_TAGS"))
+
+        # A re-run after this commit's release was pushed, when a later step
+        # failed: origin's branch is the release commit made on top of
+        # GITHUB_SHA, with its tags. `release` would make the same release
+        # again and its push would be rejected, so the steps after it could
+        # never run again. Report the landed release instead.
+        LANDED=$(git ls-remote origin "refs/heads/${GITHUB_REF_NAME}" | cut -f1)
+        if [ -n "$LANDED" ] && [ "$LANDED" != "$GITHUB_SHA" ]; then
+          DEPTH=()
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then DEPTH=(--depth=1); fi
+          git fetch --quiet --no-tags "${DEPTH[@]}" origin "$LANDED"
+          # The raw object: in a shallow clone the commit's parents are hidden.
+          PARENT=$(git cat-file -p "$LANDED" | sed -n 's/^parent //p' | head -n 1)
+          if [ "$PARENT" = "$GITHUB_SHA" ] && git ls-remote --tags origin | cut -f1 | grep -qx "$LANDED"; then
+            git checkout --quiet --detach "$LANDED"
+            RELEASES=$(changesetter tag --since "$GITHUB_SHA" --dry-run --output json | jq -c '[.tags[] | {name, version, tag, changelog}]')
+            echo "::notice::The release of ${GITHUB_SHA} already landed as ${LANDED}; reporting its tags and checking it out for the steps after this one."
+            {
+              echo "committed=false"
+              if [ "$RELEASES" = "[]" ]; then
+                echo "released=false"
+                echo "releases=[]"
+              else
+                echo "released=true"
+                echo "releases=$RELEASES"
+              fi
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        fi
+
         # "Nothing to release" exits 0, so a failure here is real (a dirty
         # tree, a bad changeset, a failing hook) and must fail the job.
         BEFORE=$(git rev-parse HEAD)

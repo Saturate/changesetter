@@ -16,7 +16,7 @@ STEPS="$ROOT/steps"
 mkdir -p "$STEPS"
 ruby -ryaml -e '
   steps = YAML.load_file(ARGV[0])["runs"]["steps"]
-  %w[version-pr push-direct].each do |id|
+  %w[version-pr direct-release push-direct].each do |id|
     File.write(File.join(ARGV[1], "#{id}.sh"), steps.find { |s| s["id"] == id }.fetch("run"))
   end' "$REPO/actions/release/action.yml" "$STEPS"
 BIN="$ROOT/bin"
@@ -266,6 +266,47 @@ check "release made the tag locally" 'git rev-parse -q --verify refs/tags/v1.0.1
 GITHUB_REF_NAME=main bash -eo pipefail "$STEPS/push-direct.sh" > "$FX/log-push" 2>&1 || echo "push-direct failed" >> "$FX/log-push"
 check "push fails" 'grep -q "push-direct failed" "$FX/log-push"'
 check "tag v1.0.1 not on origin" '[ -z "$(remote_tag_at v1.0.1)" ]'
+
+# run_direct <n> <sha>: the action's direct-release step for a push of <sha>, outputs in $FX/out-<n>
+run_direct() {
+  OUT="$FX/out-$1"; : > "$OUT"
+  GITHUB_OUTPUT="$OUT" GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main GITHUB_SHA="$2" \
+    bash -eo pipefail "$STEPS/direct-release.sh" > "$FX/log-$1" 2>&1 || echo "direct-release failed" >> "$FX/log-$1"
+}
+push_direct() {
+  RELEASES="$(out "$1" releases)" GITHUB_REF_NAME=main \
+    bash -eo pipefail "$STEPS/push-direct.sh" > "$FX/log-push-$1" 2>&1 || echo "push-direct failed" >> "$FX/log-push-$1"
+}
+add_fix_changeset() {
+  mkdir -p .changeset; printf -- '---\npkg: patch\n---\n\nFix.\n' > .changeset/fix.md
+  git add -A; git commit -qm "add changeset"; git push -q origin main
+}
+
+echo "S: direct release with a local tag a rejected push left behind"
+new_repo s; add_fix_changeset; SHA=$(git rev-parse HEAD)
+git tag v1.0.1 HEAD~1
+run_direct 1 "$SHA"
+check "release succeeds" '! grep -q "direct-release failed" "$FX/log-1"'
+check "released=true" '[ "$(out 1 released)" = true ]'
+push_direct 1
+check "tag v1.0.1 on origin at the release commit" '[ "$(remote_tag_at v1.0.1)" = "$(git rev-parse HEAD)" ]'
+
+echo "T: direct release job re-run after its push landed"
+new_repo t; add_fix_changeset; SHA=$(git rev-parse HEAD)
+run_direct 1 "$SHA"; push_direct 1
+RELEASED=$(git rev-parse HEAD)
+check "run 1 pushed the release" '[ "$(remote_tag_at v1.0.1)" = "$RELEASED" ] && ! grep -q failed "$FX/log-push-1"'
+# A re-run checks out the same commit, as actions/checkout does: shallow, no tags.
+RR="$ROOT/t-rerun"; git init -q "$RR"; cd "$RR" || exit 1
+git remote add origin "file://$O"
+git fetch -q --depth=1 --no-tags origin "+$SHA:refs/remotes/origin/main"; git checkout -q -B main "$SHA"
+run_direct 2 "$SHA"
+check "re-run succeeds" '! grep -q "direct-release failed" "$FX/log-2"'
+check "re-run reports the landed release" '[ "$(out 2 released)" = true ] && [ "$(out 2 releases | jq -c "map([.tag, .changelog])")" = "$(out 1 releases | jq -c "map([.tag, .changelog])")" ]'
+check "nothing to push, and the release commit is checked out" '[ "$(out 2 committed)" = false ] && [ "$(git rev-parse HEAD)" = "$RELEASED" ]'
+RF="$ROOT/t-rerun-full"; git clone -q "$O" "$RF" 2>/dev/null; cd "$RF" || exit 1; git checkout -q -B main "$SHA"
+run_direct 3 "$SHA"
+check "re-run with full history and tags reports it too" '[ "$(out 3 released)" = true ] && [ "$(out 3 committed)" = false ]'
 
 echo
 echo "passed $PASS, failed $FAIL (logs in $ROOT)"
