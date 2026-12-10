@@ -69,6 +69,7 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         pre_state.as_ref()
     };
     let mut release_plan = plan::assemble(&changesets, &packages, &config, pre_ref);
+    plan::check_packages(&release_plan, &changesets, &packages, &config)?;
     for warning in release_plan.breaking_warnings() {
         eprintln!("{warning}");
     }

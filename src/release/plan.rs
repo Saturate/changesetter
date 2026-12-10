@@ -463,6 +463,65 @@ pub fn assemble(
     }
 }
 
+/// Fails when a changeset or a group names a package that wasn't detected,
+/// with the message `check` gives, so a typo stops `version` before any
+/// manifest is written and `status` never plans a release from 0.0.0.
+pub fn check_packages(
+    plan: &ReleasePlan,
+    changesets: &[Changeset],
+    packages: &[Package],
+    config: &Config,
+) -> anyhow::Result<()> {
+    let known: BTreeSet<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+    // `default: none` in a monorepo is a repo-wide note, not a package.
+    let resolves = |name: &str, bump: BumpLevel| {
+        known.contains(name)
+            || (name == "default" && (packages.len() == 1 || bump == BumpLevel::None))
+    };
+    let unknown: Vec<(String, &str)> = changesets
+        .iter()
+        .flat_map(|cs| {
+            let file = format!(
+                "{}/{}.md",
+                config.changeset_dir_relative(),
+                cs.filename.as_deref().unwrap_or_default()
+            );
+            cs.packages
+                .iter()
+                .filter(|(name, bump)| !resolves(name, **bump))
+                .map(move |(name, _)| (file.clone(), name.as_str()))
+        })
+        .collect();
+    if let Some((file, name)) = unknown.first() {
+        for (file, name) in &unknown {
+            eprintln!("{file}: unknown package \"{name}\"");
+        }
+        eprintln!(
+            "Known packages: {}",
+            known.iter().copied().collect::<Vec<_>>().join(", ")
+        );
+        anyhow::bail!(crate::errors::ChangesetterError::UnknownPackage {
+            name: (*name).to_string(),
+            path: file.into(),
+        });
+    }
+    for release in &plan.releases {
+        if known.contains(release.name.as_str()) {
+            continue;
+        }
+        let group = config
+            .groups
+            .iter()
+            .find(|(_, g)| g.fixed.contains(&release.name) || g.linked.contains(&release.name))
+            .map_or_else(String::new, |(name, _)| format!(" in [groups.{name}]"));
+        anyhow::bail!(
+            "unknown package \"{}\"{group} in changesetter.toml",
+            release.name
+        );
+    }
+    Ok(())
+}
+
 fn apply_fixed_groups(bumps: &mut BumpMap, packages: &[Package], config: &Config) {
     for group in config.groups.values() {
         if group.fixed.is_empty() {

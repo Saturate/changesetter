@@ -1796,6 +1796,95 @@ fn pre_releases_keep_their_base_version_and_exit_without_another_bump() {
     assert_eq!(release_with(dir.path(), "five", patch).to_string(), "1.1.1");
 }
 
+fn two_npm_packages(config: &str) -> tempfile::TempDir {
+    let dir = setup_repo();
+    for name in ["a", "b"] {
+        std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        std::fs::write(
+            dir.path().join(name).join("package.json"),
+            format!("{{\n  \"name\": \"{name}\",\n  \"version\": \"1.0.0\"\n}}\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(dir.path().join("changesetter.toml"), config).unwrap();
+    git_add_commit(dir.path(), "add packages");
+    dir
+}
+
+fn assert_nothing_written(dir: &Path) {
+    for name in ["a", "b"] {
+        assert_eq!(
+            NpmAdapter.read_version(&dir.join(name)).unwrap(),
+            Version::new(1, 0, 0),
+            "{name} was rewritten"
+        );
+    }
+}
+
+#[test]
+fn unknown_package_in_changeset_fails_before_any_manifest_is_written() {
+    let dir = two_npm_packages("");
+    let changeset_dir = dir.path().join(".changeset");
+    std::fs::create_dir_all(&changeset_dir).unwrap();
+    std::fs::write(
+        changeset_dir.join("typo.md"),
+        "---\na: patch\nb: patch\nnope: patch\n---\n\nTypo\n",
+    )
+    .unwrap();
+
+    for dry_run in [true, false] {
+        let err = changesetter::cli::release::run_in(
+            dir.path(),
+            &ReleaseArgs {
+                dry_run,
+                no_commit: true,
+                output: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "unknown package \"nope\" in changeset .changeset/typo.md"
+        );
+    }
+    assert_nothing_written(dir.path());
+    assert!(changeset_dir.join("typo.md").exists());
+
+    let err = changesetter::cli::status::run_in(dir.path()).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown package \"nope\""),
+        "{err}"
+    );
+    let err = changesetter::cli::status::json_status(dir.path()).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown package \"nope\""),
+        "{err}"
+    );
+}
+
+#[test]
+fn unknown_fixed_group_member_fails_before_any_manifest_is_written() {
+    let dir = two_npm_packages("[groups.core]\nfixed = [\"a\", \"b\", \"nope\"]\n");
+    let changeset_dir = dir.path().join(".changeset");
+    std::fs::create_dir_all(&changeset_dir).unwrap();
+    std::fs::write(changeset_dir.join("fix.md"), "---\na: patch\n---\n\nFix\n").unwrap();
+
+    let err = changesetter::cli::release::run_in(
+        dir.path(),
+        &ReleaseArgs {
+            dry_run: false,
+            no_commit: true,
+            output: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "unknown package \"nope\" in [groups.core] in changesetter.toml"
+    );
+    assert_nothing_written(dir.path());
+}
+
 // ---------- Dependency cascading ----------
 
 #[test]
