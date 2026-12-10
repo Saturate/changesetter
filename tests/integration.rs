@@ -2150,6 +2150,26 @@ fn rust_and_release_notes_agree_on_section_ends() {
         ("[docs]: https://x", false),
         (" [1.0.0]: https://x", false),
         ("[1.0.0]:https://x", false),
+        // Other tools write releases at other levels, like standard-version's
+        // patch releases at `###`. Level 4 and below are changeset headings.
+        (
+            "### [1.0.1](https://x/compare/v1.0.0...v1.0.1) (2024-01-02)",
+            true,
+        ),
+        ("### [1.0.1]", true),
+        ("### 1.0.1", true),
+        ("### v1.0.1 - 2024-01-02", true),
+        ("### 1.0.1, 2.0.0 - 2024-01-02", true),
+        ("### 1.0.1 - d", false),
+        ("### 1.0.1 (2024-01-02)", true),
+        ("# 1.0.1", true),
+        ("# [1.0.1](https://x)", true),
+        ("### 1.0.0 migration notes", false),
+        ("### 1.0.0 - migration notes", false),
+        ("### [1.0.0] notes", false),
+        ("### Bug Fixes", false),
+        ("#### 1.0.1", false),
+        ("#### [1.0.1](https://x) (2024-01-02)", false),
     ] {
         let changelog = format!("## 0.2.0 - d\n\n- a\n\n{line}\n\n- b\n");
         let awk_ends = release_notes("0.2.0", &changelog) == "- a\n\n";

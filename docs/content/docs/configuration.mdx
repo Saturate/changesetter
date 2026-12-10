@@ -336,7 +336,7 @@ None-bump entries normally go under the `none_bump_heading` inside the version s
 ...
 ```
 
-Later runs add to the same section: new entries go under its none-bump heading, next to any hand-written subsections like `### Added`. A Keep a Changelog style `## [Unreleased]` heading is kept as spelled, and a new one uses brackets when the file's version headings do. New sections always go at the top, above every existing version, including a version heading of another level such as standard-version's `### [1.0.1](...)` patch releases.
+Later runs add to the same section: new entries go under its none-bump heading, next to any hand-written subsections like `### Added`. A Keep a Changelog style `## [Unreleased]` heading is kept as spelled, and a new one uses brackets when the file's version headings do. New sections always go at the top, above every existing version, including a release another tool wrote at level 1 or 3, such as standard-version's `### [1.0.1](...) (2024-01-02)` patch releases. Such a heading also ends the notes above it in tag messages and release notes. It counts only when the whole line is a release: a version list, bare or in brackets with an optional link, then optionally a date in parentheses or after ` - `, so `### 1.0.0 migration notes` is not one.
 
 The next release written to that changelog moves the section's contents into its new version section and removes the Unreleased heading. They then reach every place the release's notes go, exactly once: the changelog, the annotated tag message, the `changelog` field of `release --output json` and the GitHub release the release action creates. The release action's notes extraction never treats an Unreleased heading as a version.
 

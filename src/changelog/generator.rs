@@ -246,6 +246,61 @@ fn is_any_version_heading(line: &str) -> bool {
     is_version_heading(&format!("## {rest}"))
 }
 
+/// A release heading another tool wrote at level 1 or 3, such as
+/// standard-version's patch releases, "### [1.0.1](...) (2024-01-02)".
+/// Changeset bodies are written at level 4 and below, and a heading of
+/// their own at these levels could be anything, so the whole line must be
+/// a release: a version list (each with an optional `v`), bare or in
+/// brackets with an optional link, then optionally a date in parentheses
+/// or after " - ". "### 1.0.0 migration notes" isn't one. The same rule as
+/// actions/release/release-notes.sh.
+fn is_other_level_version_heading(line: &str) -> bool {
+    let rest = line.trim_start_matches('#');
+    if !matches!(line.len() - rest.len(), 1 | 3) {
+        return false;
+    }
+    let Some(rest) = rest.strip_prefix(' ') else {
+        return false;
+    };
+    let (label, after) = match rest.strip_prefix('[') {
+        Some(inner) => {
+            let Some((label, after)) = inner.split_once(']') else {
+                return false;
+            };
+            let after = match after.strip_prefix('(') {
+                Some(link) => match link.split_once(')') {
+                    Some((_, after)) => after,
+                    None => return false,
+                },
+                None => after,
+            };
+            (label, after)
+        }
+        None => {
+            let end = [rest.find(" ("), rest.find(" - ")]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(rest.len());
+            rest.split_at(end)
+        }
+    };
+    let is_version = |v: &str| {
+        let v = v.strip_prefix(['v', 'V']).unwrap_or(v);
+        v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+            && is_version_heading(&format!("## {v}"))
+    };
+    let starts_with_digit = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
+    let date_ok = after.is_empty()
+        || after.strip_prefix(" - ").is_some_and(starts_with_digit)
+        || after
+            .strip_prefix(" (")
+            .and_then(|d| d.strip_suffix(')'))
+            .is_some_and(|d| starts_with_digit(d) && !d.contains(')'));
+    date_ok && label.split(", ").all(is_version)
+}
+
 fn is_unreleased_heading(line: &str) -> bool {
     line == UNRELEASED_HEADING || line == UNRELEASED_HEADING_BRACKETED
 }
@@ -271,9 +326,13 @@ pub(crate) fn is_link_reference(line: &str) -> bool {
 
 /// Whether a line ends a version's notes, the same set release-notes.sh stops
 /// at (besides the plain "## <semver>" heading it also starts at): any version
-/// heading, an Unreleased heading, or a version or Unreleased link reference.
+/// heading, including another tool's at level 1 or 3, an Unreleased heading, or
+/// a version or Unreleased link reference.
 pub fn is_section_end(line: &str) -> bool {
-    is_any_version_heading(line) || is_unreleased_heading(line) || is_link_reference(line)
+    is_any_version_heading(line)
+        || is_other_level_version_heading(line)
+        || is_unreleased_heading(line)
+        || is_link_reference(line)
 }
 
 /// The body of `version`'s section in a changelog: everything after its
@@ -334,9 +393,7 @@ pub fn fenced_boundary_lines(body: &str) -> Vec<&str> {
         .zip(crate::changelog::markdown::fenced_lines(body))
         .filter(|(_, code)| *code)
         .map(|(line, _)| line.trim_end_matches(WS))
-        .filter(|line| {
-            line.starts_with("## ") || line.starts_with("### ") || is_link_reference(line)
-        })
+        .filter(|line| line.starts_with("## ") || line.starts_with("### ") || is_section_end(line))
         .collect()
 }
 
@@ -373,7 +430,7 @@ fn take_unreleased(content: &str) -> Split {
     for line in content.split_inclusive('\n') {
         let trimmed = line.trim_end_matches(WS);
         if !done {
-            if is_any_version_heading(trimmed) {
+            if is_any_version_heading(trimmed) || is_other_level_version_heading(trimmed) {
                 bodies.extend(current.take());
                 bracketed_versions = trimmed.starts_with("## [");
                 done = true;
@@ -451,17 +508,6 @@ pub fn write_changelog(
     Ok(Some(extra))
 }
 
-/// A version heading at any level, like standard-version's patch releases
-/// written as "### [1.0.1](...) (date)".
-fn is_version_heading_at_any_level(line: &str) -> bool {
-    let rest = line.trim_start_matches('#');
-    let level = line.len() - rest.len();
-    (1..=6).contains(&level)
-        && rest
-            .strip_prefix(' ')
-            .is_some_and(|rest| is_any_version_heading(&format!("## {rest}")))
-}
-
 /// Puts a new section at the top: below the header (everything before the
 /// first "## " heading or version heading of any level, which may be nothing)
 /// and above every existing section. A file with no sections yet keeps its
@@ -472,7 +518,7 @@ fn insert_after_header(existing: &str, new_entry: &str) -> String {
     for line in existing.split_inclusive('\n') {
         let trimmed = line.trim_end_matches(WS);
         if trimmed.starts_with("## ")
-            || is_version_heading_at_any_level(trimmed)
+            || is_other_level_version_heading(trimmed)
             || is_link_reference(trimmed)
         {
             split_at = Some(offset);
@@ -1252,6 +1298,16 @@ mod tests {
             insert_after_header("# C\n\n### Notes\n\nx\n", "## 1.0.0 - d\n"),
             "# C\n\n### Notes\n\nx\n\n## 1.0.0 - d\n"
         );
+        assert_eq!(
+            insert_after_header("# C\n\n### 1.0.0 migration notes\n", "## 1.0.0 - d\n"),
+            "# C\n\n### 1.0.0 migration notes\n\n## 1.0.0 - d\n"
+        );
+    }
+
+    #[test]
+    fn notes_stop_at_a_release_heading_of_another_level() {
+        let log = "# Changelog\n\n## 1.1.0 - d\n\nNew\n\n### [1.0.1](https://x/compare/v1.0.0...v1.0.1) (2024-01-02)\n\n### Bug Fixes\n\n* old fix\n\n## [1.0.0](https://x) (2024-01-01)\n";
+        assert_eq!(version_notes(log, "1.1.0").as_deref(), Some("New"));
     }
 
     #[test]

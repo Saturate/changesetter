@@ -3,4 +3,4 @@ changesetter: patch
 type: fix
 ---
 
-A new changelog section goes above the newest version even when that version's heading is `### [1.0.1]`, as standard-version writes patch releases, and `pre.json` ends with a newline
+A release heading another tool wrote at level 1 or 3, such as standard-version's `### [1.0.1](...)` patch releases, now gets new changelog sections above it and ends the notes above it in tag messages and release notes; `pre.json` ends with a newline
