@@ -84,11 +84,14 @@ impl Repo {
             return None;
         }
         let host_l = host.to_lowercase();
-        let forge = if host_l.contains("gitlab") {
-            Forge::GitLab
-        } else if host_l.ends_with("dev.azure.com") || host_l.ends_with("visualstudio.com") {
+        let hosted_azure =
+            host_l.ends_with("dev.azure.com") || host_l.ends_with("visualstudio.com");
+        // Azure DevOps Server runs on any host, but its repository URLs
+        // all have a `/_git/` segment followed by the repository name; a
+        // repository that is itself named `_git` has nothing after it.
+        let forge = if hosted_azure || format!("/{path}").contains("/_git/") {
             // ssh.dev.azure.com:v3/org/project/repo -> dev.azure.com/org/project/_git/repo
-            if let Some(rest) = path.strip_prefix("v3/") {
+            if hosted_azure && let Some(rest) = path.strip_prefix("v3/") {
                 let parts: Vec<&str> = rest.splitn(3, '/').collect();
                 if let [org, project, repo] = parts[..] {
                     return Some(Self {
@@ -98,6 +101,8 @@ impl Repo {
                 }
             }
             Forge::AzureDevOps
+        } else if host_l.contains("gitlab") {
+            Forge::GitLab
         } else {
             Forge::GitHub
         };
@@ -138,8 +143,9 @@ impl Repo {
         }
     }
 
-    /// `https://dev.azure.com/{org}` or `https://{org}.visualstudio.com`:
-    /// the URL before the project.
+    /// `https://dev.azure.com/{org}`, `https://{org}.visualstudio.com` or
+    /// an Azure DevOps Server collection such as
+    /// `https://{server}/tfs/{collection}`: the URL before the project.
     fn organization_url(&self) -> Option<String> {
         let (project, _) = self.url.split_once("/_git/")?;
         let (scheme, rest) = project.split_once("://")?;
@@ -283,6 +289,7 @@ impl Linker {
         let mut out = String::with_capacity(line.len());
         let mut state = Inline::default();
         let mut i = 0;
+        let mut last_link_end = None;
         while i < line.len() {
             let rest = &line[i..];
             // A run to copy as it is: a bare URL, or a link's "](".
@@ -298,13 +305,17 @@ impl Linker {
                 i += verbatim;
                 continue;
             }
+            // A range ("AB#18-AB#19"): a hyphen right after a reference
+            // starts the next one, where it otherwise joins words.
+            let after_range = i > 0 && last_link_end == Some(i - 1) && bytes[i - 1] == b'-';
             if state.free()
-                && starts_token(line, i)
+                && (after_range || starts_token(line, i))
                 && let Some(link) = self.link_at(rest)
             {
                 found(&link);
                 out.push_str(&link.markdown);
                 i += link.len;
+                last_link_end = Some(i);
                 continue;
             }
             let c = rest.chars().next().unwrap_or(' ');
@@ -338,7 +349,10 @@ impl Linker {
                 [b'_', b, ..] => b.is_ascii_alphanumeric() || *b == b'_',
                 _ => false,
             };
-            (digits > 0 && !joined).then_some((prefix.as_str(), url.as_str(), digits))
+            // No issue or work item is number 0, and one too large for a
+            // u64 isn't a number anything would be filed under.
+            let number = after[..digits].parse::<u64>().is_ok_and(|n| n > 0);
+            (number && !joined).then_some((prefix.as_str(), url.as_str(), digits))
         })
     }
 }
@@ -674,6 +688,105 @@ mod tests {
             page("https://org.visualstudio.com/proj/_git/repo"),
             Some("https://org.visualstudio.com/_workitems/edit/5".into())
         );
+    }
+
+    #[test]
+    fn azure_devops_server_remotes_link_through_their_collection() {
+        let l = linker(
+            Some("https://tfs.corp.example/tfs/DefaultCollection/Integration%20Platform/_git/Repo"),
+            &[],
+        );
+        assert_eq!(l.repo().unwrap().forge, Forge::AzureDevOps);
+        assert_eq!(
+            l.linkify("Fix #77"),
+            "Fix [#77](https://tfs.corp.example/tfs/DefaultCollection/_workitems/edit/77)"
+        );
+        assert_eq!(
+            l.repo().unwrap().pr_url(12),
+            "https://tfs.corp.example/tfs/DefaultCollection/Integration%20Platform/_git/Repo/pullrequest/12"
+        );
+
+        let port = Repo::parse("http://ado.corp.example:8080/tfs/Main/Proj/_git/Repo.git").unwrap();
+        assert_eq!(
+            port,
+            Repo {
+                url: "http://ado.corp.example:8080/tfs/Main/Proj/_git/Repo".into(),
+                forge: Forge::AzureDevOps
+            }
+        );
+        assert_eq!(
+            linker(Some(&port.url), &[]).work_item_url(5),
+            Some("http://ado.corp.example:8080/tfs/Main/_workitems/edit/5".into())
+        );
+
+        assert_eq!(
+            Repo::parse("ssh://ado.corp.example:22/Main/Proj/_git/Repo").unwrap(),
+            Repo {
+                url: "https://ado.corp.example/Main/Proj/_git/Repo".into(),
+                forge: Forge::AzureDevOps
+            }
+        );
+    }
+
+    #[test]
+    fn a_server_url_without_a_project_needs_the_work_item_url_set() {
+        let repo = "https://ado.corp.example/tfs/Main/_git/Repo";
+        assert_eq!(
+            linker(Some(repo), &[]).work_item_url(5),
+            Some("https://ado.corp.example/tfs/_workitems/edit/5".into())
+        );
+        let set = linker(
+            Some(repo),
+            &[(
+                "AB#",
+                "https://ado.corp.example/tfs/Main/_workitems/edit/{id}",
+            )],
+        );
+        assert_eq!(
+            set.work_item_url(5),
+            Some("https://ado.corp.example/tfs/Main/_workitems/edit/5".into())
+        );
+    }
+
+    #[test]
+    fn a_repository_named_git_is_not_azure_devops() {
+        for remote in [
+            "https://github.com/owner/_git",
+            "git@github.com:owner/_git.git",
+        ] {
+            assert_eq!(
+                Repo::parse(remote).unwrap(),
+                Repo {
+                    url: "https://github.com/owner/_git".into(),
+                    forge: Forge::GitHub
+                },
+                "{remote}"
+            );
+        }
+        assert_eq!(
+            Repo::parse("https://gitlab.example.com/group/_git")
+                .unwrap()
+                .forge,
+            Forge::GitLab
+        );
+    }
+
+    #[test]
+    fn work_item_mentions_in_a_range_and_out_of_range() {
+        assert_eq!(
+            mentions(
+                "AB#18-AB#19, AB#0 and AB#99999999999999999999",
+                &[WORK_ITEM_PREFIX]
+            ),
+            BTreeSet::from([18, 19])
+        );
+        let l = linker(Some("https://dev.azure.com/o/p/_git/r"), &[]);
+        let wi = |n: u32| format!("[AB#{n}](https://dev.azure.com/o/_workitems/edit/{n})");
+        assert_eq!(
+            l.linkify("AB#18-AB#19, AB#0 and AB#99999999999999999999"),
+            format!("{}-{}, AB#0 and AB#99999999999999999999", wi(18), wi(19))
+        );
+        assert_eq!(gh().linkify("x-#4 a/b-#5"), "x-#4 a/b-#5");
     }
 
     #[test]

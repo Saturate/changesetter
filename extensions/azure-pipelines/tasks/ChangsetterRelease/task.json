@@ -31,6 +31,14 @@
       "helpMarkDown": "Title for the version PR."
     },
     {
+      "name": "base",
+      "type": "string",
+      "label": "Version PR target branch",
+      "defaultValue": "main",
+      "required": false,
+      "helpMarkDown": "Branch the version PR merges into. Version PR mode does nothing in builds of any other branch."
+    },
+    {
       "name": "version",
       "type": "string",
       "label": "Changesetter version",
