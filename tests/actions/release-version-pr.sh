@@ -320,7 +320,7 @@ check "tag v1.0.1 on origin at the release commit" '[ "$(remote_tag_at v1.0.1)" 
 echo "T: direct release job re-run after its push landed"
 new_repo t; add_fix_changeset; SHA=$(git rev-parse HEAD)
 run_direct 1 "$SHA"; push_direct 1
-RELEASED=$(git rev-parse HEAD)
+export RELEASED; RELEASED=$(git rev-parse HEAD)
 check "run 1 pushed the release" '[ "$(remote_tag_at v1.0.1)" = "$RELEASED" ] && ! grep -q failed "$FX/log-push-1"'
 # Thousands of tags listed after the release's: a check that stops reading
 # ls-remote early kills it with SIGPIPE, which pipefail turns into "no tag".
