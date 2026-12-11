@@ -4,6 +4,7 @@ use crate::changeset::types::{BumpLevel, Changeset};
 use crate::errors::ChangesetterError;
 
 pub fn parse(input: &str, filename: Option<String>) -> Result<Changeset, ChangesetterError> {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let input = input.replace("\r\n", "\n");
     let err_path = || filename.clone().unwrap_or_default().into();
 
@@ -35,14 +36,23 @@ pub fn parse(input: &str, filename: Option<String>) -> Result<Changeset, Changes
     };
 
     // An empty YAML document isn't a map to serde_yaml.
-    let entries: BTreeMap<String, serde_yaml::Value> = if frontmatter.trim().is_empty() {
-        BTreeMap::new()
+    let entries: Vec<(String, serde_yaml::Value)> = if frontmatter.trim().is_empty() {
+        Vec::new()
     } else {
-        serde_yaml::from_str(frontmatter).map_err(|e| ChangesetterError::InvalidFrontmatter {
-            path: err_path(),
-            reason: e.to_string(),
-        })?
+        serde_yaml::from_str::<Entries>(frontmatter)
+            .map_err(|e| ChangesetterError::InvalidFrontmatter {
+                path: err_path(),
+                reason: e.to_string(),
+            })?
+            .0
     };
+    let mut seen = std::collections::HashSet::new();
+    if let Some((key, _)) = entries.iter().find(|(key, _)| !seen.insert(key)) {
+        return Err(ChangesetterError::InvalidFrontmatter {
+            path: err_path(),
+            reason: format!("{key} is listed more than once; keep one line for it"),
+        });
+    }
 
     // `type:` and `scope:` are metadata unless their value is a bump level,
     // which keeps a package that happens to be called "type" working.
@@ -125,6 +135,33 @@ pub fn parse(input: &str, filename: Option<String>) -> Result<Changeset, Changes
         scope,
         origin: None,
     })
+}
+
+/// The front matter's keys and values in file order, duplicates kept, so a
+/// key written twice is reported instead of the last one silently winning.
+struct Entries(Vec<(String, serde_yaml::Value)>);
+
+impl<'de> serde::Deserialize<'de> for Entries {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Entries;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("`package: bump` lines")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Entries, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(Entries(entries))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 /// `name: patch`, `"@s/a": minor`: a line that would be a package entry in
@@ -337,6 +374,26 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("mylib:"), "got: {err}");
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_the_front_matter_is_skipped() {
+        let cs = parse("\u{feff}---\r\nmylib: patch\r\n---\r\n\r\nFix\r\n", None).unwrap();
+        assert_eq!(cs.packages["mylib"], BumpLevel::Patch);
+        assert_eq!(cs.body, "Fix");
+    }
+
+    #[test]
+    fn a_package_listed_twice_is_rejected() {
+        let err = parse(
+            "---\nmylib: patch\n\"mylib\": major\n---\n",
+            Some("brave-cats".to_string()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("brave-cats"), "got: {err}");
+        assert!(err.contains("mylib"), "got: {err}");
+        assert!(err.contains("more than once"), "got: {err}");
     }
 
     #[test]

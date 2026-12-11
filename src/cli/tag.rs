@@ -520,9 +520,11 @@ const TEMP_WORKTREE_PREFIX: &str = "changesetter-since-";
 /// `git worktree prune`: that would also drop a user's worktree whose
 /// directory is only missing for now, such as one on an unmounted disk.
 fn remove_stale_worktrees(repo_root: &Path) -> anyhow::Result<()> {
-    let list = run_checked(repo_root, &["worktree", "list", "--porcelain", "-z"])?;
+    // Newline-separated, not `-z`, which needs git 2.36: only our own
+    // directories are removed, and their names never hold a newline.
+    let list = run_checked(repo_root, &["worktree", "list", "--porcelain"])?;
     let missing: Vec<&str> = list
-        .split('\0')
+        .lines()
         .filter_map(|field| field.strip_prefix("worktree "))
         .filter(|path| !Path::new(path).exists())
         .collect();

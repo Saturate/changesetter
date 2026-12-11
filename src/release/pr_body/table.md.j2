@@ -1,7 +1,7 @@
 This PR was opened by [changesetter](https://github.com/Saturate/changesetter). Merging it releases the packages below.
 {% if not releases and not notes %}
 
-Nothing is released; merging only removes changesets that bump nothing.
+Nothing is released; merging {% if leaves_pre %}leaves pre mode{% else %}only removes changesets that bump nothing{% endif %}.
 {% endif %}
 {% if releases %}
 

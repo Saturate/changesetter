@@ -336,7 +336,7 @@ None-bump entries normally go under the `none_bump_heading` inside the version s
 ...
 ```
 
-Later runs add to the same section: new entries go under its none-bump heading, next to any hand-written subsections like `### Added`. A Keep a Changelog style `## [Unreleased]` heading is kept as spelled, and a new one uses brackets when the file's version headings do. New sections always go at the top, above every existing version.
+Later runs add to the same section: new entries go under its none-bump heading, next to any hand-written subsections like `### Added`. A Keep a Changelog style `## [Unreleased]` heading is kept as spelled, and a new one uses brackets when the file's version headings do. New sections always go at the top, above every existing version, including a release another tool wrote at level 1 or 3, such as standard-version's `### [1.0.1](...) (2024-01-02)` patch releases. Such a heading also ends the notes above it in tag messages and release notes. It counts only when the whole line is a release: a version list, bare or in brackets with an optional link, then optionally a date in parentheses or after ` - `, so `### 1.0.0 migration notes` is not one.
 
 The next release written to that changelog moves the section's contents into its new version section and removes the Unreleased heading. They then reach every place the release's notes go, exactly once: the changelog, the annotated tag message, the `changelog` field of `release --output json` and the GitHub release the release action creates. The release action's notes extraction never treats an Unreleased heading as a version.
 
@@ -495,7 +495,7 @@ Azure DevOps rejects a description over 4000 characters, and GitHub one over 655
 1. Packages that match no `priority` glob, last package first.
 2. Then the groups in `priority`, from the last glob to the first, last package first within each.
 
-Packages bumped only by a dependency cascade, and `concise` packages, have no details section, so nothing of theirs is dropped. The `table` preset keeps every package's row; only details are dropped, and a line under them names whose. When the rest is too long even without any details, such as a table of 150 packages on Azure DevOps, nothing is dropped: the description is cut, at the end of a line where it can be, any code block the cut leaves open is closed, and a note says it was truncated.
+Packages bumped only by a dependency cascade, and `concise` packages, have no details section, so nothing of theirs is dropped. The `table` preset keeps every package's row; only details are dropped, and a line under them names whose. When the rest is too long even without any details, such as a table of 150 packages on Azure DevOps, nothing is dropped: the description is cut, at the end of a line where it can be, any code block or HTML comment the cut leaves open is closed, and a note says it was truncated.
 
 ### Writing a template
 
@@ -508,6 +508,7 @@ A template sees these variables:
 | `details` | Details sections still shown, in plan order. Each has `names`, `labels`, `entries` (every member's entries, each changeset once and without dependency lists, with the fields of `releases[].entries`) and `body`. `body` is the changelog text without its "Updated dependencies" list, since the new versions are already in the description; packages whose `body` is identical share one section. `releases[].changelog` keeps the list |
 | `omitted` | Display names of packages whose details were dropped |
 | `notes` | None-bump changesets with a title: `title`, `summary`, `pr` |
+| `leaves_pre` | True when merging leaves pre mode, which it does even with nothing to release |
 | `forge` | `github` or `azure_devops` |
 | `limit` | The forge's description limit |
 

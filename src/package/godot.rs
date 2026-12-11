@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::errors::ChangesetterError;
 use crate::package::adapter::Adapter;
-use crate::package::types::{Package, PackageType, Version};
+use crate::package::types::{Package, PackageType, Version, parse_manifest_version};
 
 /// Reads and writes `project.godot`, Godot's INI-like ConfigFile.
 ///
@@ -157,17 +157,22 @@ impl GodotAdapter {
         let content = read_manifest(&manifest)?;
         let found = scan(&content);
 
-        let version = match &found.version {
-            Some(e) => parse_version(&entry_value(e, VERSION_KEY), &manifest)?,
-            None if allow_missing_version => Version::new(0, 0, 0),
-            None => return Ok(None),
-        };
-
         let name = found
             .name
             .as_ref()
             .map(|e| entry_value(e, NAME_KEY))
             .unwrap_or_default();
+
+        let version = match &found.version {
+            Some(e) => parse_manifest_version(
+                &entry_value(e, VERSION_KEY),
+                &manifest,
+                VERSION_KEY,
+                Some(&name),
+            )?,
+            None if allow_missing_version => Version::new(0, 0, 0),
+            None => return Ok(None),
+        };
 
         Ok(Some(Package {
             name,
@@ -176,15 +181,6 @@ impl GodotAdapter {
             version,
         }))
     }
-}
-
-fn parse_version(value: &str, manifest: &Path) -> anyhow::Result<Version> {
-    Version::parse(value).map_err(|_| {
-        anyhow::anyhow!(
-            "{VERSION_KEY}=\"{value}\" in {} is not a semver version (expected x.y.z, e.g. \"1.0.0\")",
-            manifest.display()
-        )
-    })
 }
 
 impl Adapter for GodotAdapter {
@@ -205,7 +201,12 @@ impl Adapter for GodotAdapter {
                 manifest.display()
             )
         })?;
-        parse_version(&entry_value(&entry, VERSION_KEY), &manifest)
+        Ok(parse_manifest_version(
+            &entry_value(&entry, VERSION_KEY),
+            &manifest,
+            VERSION_KEY,
+            None,
+        )?)
     }
 
     fn write_version(&self, path: &Path, version: &Version) -> anyhow::Result<()> {

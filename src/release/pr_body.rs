@@ -90,6 +90,8 @@ pub struct Context {
     pub notes: Vec<NoteContext>,
     /// Names of packages whose details were cut to fit the limit.
     pub omitted: Vec<String>,
+    /// Whether merging leaves pre mode, even with nothing to release.
+    pub leaves_pre: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -356,6 +358,7 @@ pub fn context(plan: &ReleasePlan, body: &Body, cut: &BTreeSet<usize>) -> Contex
         details,
         notes,
         omitted,
+        leaves_pre: plan.leaves_pre,
     }
 }
 
@@ -407,9 +410,9 @@ pub fn render(plan: &ReleasePlan, body: &Body) -> anyhow::Result<String> {
 const TRUNCATED: &str = "\n\n_Truncated to fit the description limit. The changelog files in this PR have every entry._";
 
 /// Cuts `text` to `limit` units, at the end of a line where there is one,
-/// closes a code block the cut leaves open, and says it was truncated. Used
-/// when the parts no cut can shorten, like the list of releases, are over
-/// the limit.
+/// closes a code block or HTML comment the cut leaves open, and says it was
+/// truncated. Used when the parts no cut can shorten, like the list of
+/// releases, are over the limit.
 fn truncate(text: &str, limit: usize) -> String {
     let mut reserved = 0;
     loop {
@@ -419,8 +422,13 @@ fn truncate(text: &str, limit: usize) -> String {
         }
         let taken = take_units(text, room);
         let kept = whole_lines(text, &taken);
-        let close = crate::changelog::markdown::unclosed_fence(kept)
+        let mut close = crate::changelog::markdown::unclosed_fence(kept)
             .map(|(c, run)| format!("\n{}", c.to_string().repeat(run)));
+        if let Some(closer) = crate::changelog::markdown::unclosed_html_comment(kept) {
+            close
+                .get_or_insert_default()
+                .push_str(&format!("\n{closer}"));
+        }
         if kept.is_empty() {
             return take_units(TRUNCATED.trim_start(), limit);
         }
@@ -538,6 +546,34 @@ mod tests {
             body.contains("## @d/web 1.0.0 → 1.0.1\n\n#### Updated dependencies"),
             "{body}"
         );
+    }
+
+    #[test]
+    fn an_unclosed_html_comment_does_not_hide_the_next_package() {
+        let pkg = |name: &str| crate::package::types::Package {
+            name: name.to_string(),
+            path: std::path::PathBuf::from(format!("/r/{name}")),
+            package_type: crate::package::types::PackageType::Npm,
+            version: Version::new(1, 0, 0),
+        };
+        let parse = |text: &str, id: &str| {
+            crate::changeset::parser::parse(text, Some(id.to_string())).unwrap()
+        };
+        let changesets = [
+            parse("---\na: minor\n---\n\nA change\n\n<!-- TODO: notes\n", "c1"),
+            parse("---\nb: minor\n---\n\nB change\n", "c2"),
+        ];
+        let p = crate::release::plan::assemble(
+            &changesets,
+            &[pkg("a"), pkg("b")],
+            &crate::config::Config::default(),
+            None,
+        );
+        let body = super::render(&p, &Body::sections(Forge::GitHub, GITHUB_LIMIT)).unwrap();
+        let comment = body.find("<!-- TODO").unwrap();
+        let closed = body[comment..].find("-->").map(|i| comment + i);
+        let next = body.find("B change").unwrap();
+        assert!(closed.is_some_and(|c| c < next), "{body}");
     }
 
     #[test]
@@ -940,6 +976,14 @@ mod tests {
     }
 
     #[test]
+    fn truncation_inside_an_html_comment_closes_it() {
+        let text = format!("intro\n<!--\n{}-->\n", "a hidden line\n".repeat(50));
+        let out = truncate(&text, 200);
+        assert!(len(&out) <= 200, "{}", len(&out));
+        assert!(out.contains("\n-->\n\n_Truncated"), "{out}");
+    }
+
+    #[test]
     fn inline_triple_backticks_do_not_open_a_code_block() {
         let text = format!(
             "intro\n```npm i x``` now works\n{}",
@@ -1088,7 +1132,18 @@ mod tests {
     #[test]
     fn nothing_released() {
         let body = render(&plan(vec![], &[]), AZURE_LIMIT);
-        assert!(body.contains("Nothing is released"));
+        assert!(body.contains("Nothing is released; merging only removes changesets"));
+    }
+
+    #[test]
+    fn nothing_released_when_leaving_pre_mode() {
+        let mut p = plan(vec![], &[]);
+        p.leaves_pre = true;
+        let body = render(&p, AZURE_LIMIT);
+        assert!(
+            body.contains("Nothing is released; merging leaves pre mode."),
+            "{body}"
+        );
     }
 
     #[test]

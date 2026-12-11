@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::errors::ChangesetterError;
@@ -70,20 +70,53 @@ fn ecosystem(package_type: &PackageType) -> &'static str {
 }
 
 /// Every in-repo dependency, keyed by the package depended on.
+///
+/// Member crates with `version.workspace = true` aren't packages of their
+/// own: they're released with the workspace package that owns the version.
+/// A dependency on one counts as a dependency on that package, and their
+/// own dependency tables count as its.
 pub fn dependents(packages: &[Package]) -> BTreeMap<String, Vec<Edge>> {
-    let in_repo: BTreeSet<(&str, &str)> = packages
+    let members: BTreeMap<&str, Vec<(String, std::path::PathBuf)>> = packages
         .iter()
-        .map(|p| (ecosystem(&p.package_type), p.name.as_str()))
+        .filter(|p| p.package_type == PackageType::CargoWorkspace)
+        .map(|p| {
+            let members = crate::package::cargo::inheriting_members(&p.path)
+                .into_iter()
+                .filter(|(name, _)| *name != p.name)
+                .collect();
+            (p.name.as_str(), members)
+        })
         .collect();
+    let mut released_as: BTreeMap<(&str, &str), &str> = packages
+        .iter()
+        .map(|p| {
+            (
+                (ecosystem(&p.package_type), p.name.as_str()),
+                p.name.as_str(),
+            )
+        })
+        .collect();
+    for (owner, crates) in &members {
+        for (name, _) in crates {
+            released_as.entry(("cargo", name.as_str())).or_insert(owner);
+        }
+    }
     let mut dependents: BTreeMap<String, Vec<Edge>> = BTreeMap::new();
 
     let mut cache = ManifestCache::default();
     for pkg in packages {
         let adapter = adapter_for(&pkg.package_type);
         let eco = ecosystem(&pkg.package_type);
-        let declared = adapter
+        let mut declared = adapter
             .dependencies_cached(&pkg.path, &mut cache)
             .unwrap_or_default();
+        for (_, dir) in members.get(pkg.name.as_str()).into_iter().flatten() {
+            declared.extend(
+                adapter
+                    .dependencies_cached(dir, &mut cache)
+                    .unwrap_or_default(),
+            );
+        }
         for mut dependency in declared {
             // `*` takes every release, so there's nothing to keep current.
             if dependency
@@ -93,9 +126,9 @@ pub fn dependents(packages: &[Package]) -> BTreeMap<String, Vec<Edge>> {
             {
                 dependency.range = None;
             }
-            if in_repo.contains(&(eco, dependency.name.as_str())) {
+            if let Some(owner) = released_as.get(&(eco, dependency.name.as_str())) {
                 dependents
-                    .entry(dependency.name.clone())
+                    .entry((*owner).to_string())
                     .or_default()
                     .push(Edge {
                         dependent: pkg.name.clone(),

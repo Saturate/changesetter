@@ -4,7 +4,8 @@ use serde::Serialize;
 
 use crate::errors::ChangesetterError;
 use crate::package::adapter::{Adapter, Dependency, DependencyKind};
-use crate::package::types::{Package, PackageType, Version};
+use crate::package::text::{uses_crlf, with_line_endings};
+use crate::package::types::{Package, PackageType, Version, parse_manifest_version};
 
 pub struct NpmAdapter;
 
@@ -38,7 +39,7 @@ impl Adapter for NpmAdapter {
             .and_then(|v| v.as_str())
             .unwrap_or("0.0.0");
 
-        let version = Version::parse(version_str)?;
+        let version = parse_manifest_version(version_str, &pkg_json, "version", Some(&name))?;
 
         Ok(Some(Package {
             name,
@@ -72,7 +73,12 @@ impl Adapter for NpmAdapter {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("no version field in {}", pkg_json.display()))?;
 
-        Ok(Version::parse(version_str)?)
+        Ok(parse_manifest_version(
+            version_str,
+            &pkg_json,
+            "version",
+            None,
+        )?)
     }
 
     fn write_version(&self, path: &Path, version: &Version) -> anyhow::Result<()> {
@@ -88,15 +94,40 @@ impl Adapter for NpmAdapter {
                 reason: e.to_string(),
             })?;
 
-        // Detect indent style from the file
-        let indent = detect_indent(&content);
-        let had_trailing_newline = content.ends_with('\n');
-
         let mut json: serde_json::Value =
             serde_json::from_str(&content).map_err(|e| ChangesetterError::ManifestRead {
                 path: pkg_json.clone(),
                 reason: e.to_string(),
             })?;
+
+        // Replacing just the value keeps everything else byte for byte:
+        // escapes like `é` or `\/`, inline arrays, line endings. With the
+        // key written twice the scanner finds the first and serde keeps the
+        // last, so the result is read back before it's kept.
+        let new_version = version.to_string();
+        let spliced = json_string_span(&content, &["version"]).map(|span| {
+            format!(
+                "{}\"{new_version}\"{}",
+                &content[..span.start],
+                &content[span.end..]
+            )
+        });
+        if let Some(output) = spliced
+            && serde_json::from_str::<serde_json::Value>(&output)
+                .ok()
+                .and_then(|v| v.get("version").and_then(|v| v.as_str()).map(str::to_owned))
+                .as_deref()
+                == Some(new_version.as_str())
+        {
+            std::fs::write(&pkg_json, output).map_err(|e| ChangesetterError::ManifestWrite {
+                path: pkg_json,
+                reason: e.to_string(),
+            })?;
+            return Ok(());
+        }
+
+        let indent = detect_indent(&content);
+        let had_trailing_newline = content.ends_with('\n');
 
         json["version"] = serde_json::Value::String(version.to_string());
 
@@ -118,6 +149,7 @@ impl Adapter for NpmAdapter {
         if had_trailing_newline && !output.ends_with('\n') {
             output.push('\n');
         }
+        let output = with_line_endings(&output, uses_crlf(&content));
 
         std::fs::write(&pkg_json, &output).map_err(|e| ChangesetterError::ManifestWrite {
             path: pkg_json,
@@ -452,6 +484,77 @@ mod tests {
 
         let content = std::fs::read_to_string(&pkg_json).unwrap();
         assert!(content.contains("\n  \""));
+    }
+
+    #[test]
+    fn write_changes_only_the_version_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_json = dir.path().join("package.json");
+        let before = "{\r\n  \"name\": \"caf\\u00e9\",\r\n  \"config\": {\"version\": \"9.9.9\"},\r\n  \"version\" : \"1.0.0\",\r\n  \"homepage\": \"https:\\/\\/x\",\r\n  \"keywords\": [ \"a\",\"b\" ]\r\n}\r\n";
+        std::fs::write(&pkg_json, before).unwrap();
+
+        NpmAdapter
+            .write_version(dir.path(), &Version::new(1, 0, 1))
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&pkg_json).unwrap(),
+            before.replace("\"version\" : \"1.0.0\"", "\"version\" : \"1.0.1\"")
+        );
+    }
+
+    #[test]
+    fn write_with_a_duplicated_version_key_changes_the_one_that_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name": "w", "version": "1.0.1", "x": 1, "version": "1.0.0"}"#,
+        )
+        .unwrap();
+
+        NpmAdapter
+            .write_version(dir.path(), &Version::new(1, 0, 1))
+            .unwrap();
+
+        assert_eq!(
+            NpmAdapter.read_version(dir.path()).unwrap(),
+            Version::new(1, 0, 1)
+        );
+    }
+
+    #[test]
+    fn write_with_the_version_key_repeated_at_the_same_value_changes_the_one_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name": "w", "version": "1.0.0", "x": 1, "version": "1.0.0"}"#,
+        )
+        .unwrap();
+
+        NpmAdapter
+            .write_version(dir.path(), &Version::new(1, 0, 1))
+            .unwrap();
+
+        assert_eq!(
+            NpmAdapter.read_version(dir.path()).unwrap(),
+            Version::new(1, 0, 1)
+        );
+    }
+
+    #[test]
+    fn write_adds_a_missing_version_in_the_file_line_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_json = dir.path().join("package.json");
+        std::fs::write(&pkg_json, "{\r\n  \"name\": \"x\"\r\n}\r\n").unwrap();
+
+        NpmAdapter
+            .write_version(dir.path(), &Version::new(0, 1, 0))
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&pkg_json).unwrap(),
+            "{\r\n  \"name\": \"x\",\r\n  \"version\": \"0.1.0\"\r\n}\r\n"
+        );
     }
 
     #[test]

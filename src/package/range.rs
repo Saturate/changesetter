@@ -79,14 +79,22 @@ pub fn rewrite(range: &str, version: &Version, bump: BumpLevel, flavor: Flavor) 
                     return None;
                 }
             }
+            // The stable release, not the pre-release: `<2.0.0` doesn't admit
+            // `1.1.0-beta.0` under the pre-release rule, and a bound computed
+            // from `2.0.0-beta.0` would be `<2.0.0`, which the exit release
+            // then narrows to one patch.
+            let stable = Version {
+                pre: None,
+                ..version.clone()
+            };
             let upper =
-                if comparator_set(upper, flavor).is_some_and(|set| set_matches(&set, version)) {
+                if comparator_set(upper, flavor).is_some_and(|set| set_matches(&set, &stable)) {
                     upper.clone()
                 } else {
                     let next = match bump {
-                        BumpLevel::Major => version.bump_major(),
-                        BumpLevel::Minor => version.bump_minor(),
-                        _ => version.bump_patch(),
+                        BumpLevel::Major => stable.bump_major(),
+                        BumpLevel::Minor => stable.bump_minor(),
+                        _ => stable.bump_patch(),
                     };
                     format!("<{next}")
                 };
@@ -486,6 +494,52 @@ mod tests {
         assert_eq!(
             rewrite("^1.0.0", &v("1.0.1-beta.0"), BumpLevel::Patch, Flavor::Npm).as_deref(),
             Some("^1.0.1-beta.0")
+        );
+    }
+
+    #[test]
+    fn rewrite_keeps_an_upper_bound_the_stable_release_still_meets() {
+        let r =
+            |range: &str, version: &str, bump, flavor| rewrite(range, &v(version), bump, flavor);
+        assert_eq!(
+            r(
+                ">=1.0.0 <2.0.0",
+                "1.1.0-beta.0",
+                BumpLevel::Minor,
+                Flavor::Npm
+            )
+            .as_deref(),
+            Some(">=1.1.0-beta.0 <2.0.0")
+        );
+        assert_eq!(
+            r(
+                ">=1.0.0, <2.0.0",
+                "1.1.0-beta.0",
+                BumpLevel::Minor,
+                Flavor::Cargo
+            )
+            .as_deref(),
+            Some(">=1.1.0-beta.0, <2.0.0")
+        );
+        assert_eq!(
+            r(
+                ">=1.0.0 <2.0.0",
+                "2.0.0-beta.0",
+                BumpLevel::Major,
+                Flavor::Npm
+            )
+            .as_deref(),
+            Some(">=2.0.0-beta.0 <3.0.0")
+        );
+        assert_eq!(
+            r(
+                ">=1.0.0 <1.1.0",
+                "1.1.0-beta.0",
+                BumpLevel::Minor,
+                Flavor::Npm
+            )
+            .as_deref(),
+            Some(">=1.1.0-beta.0 <1.2.0")
         );
     }
 

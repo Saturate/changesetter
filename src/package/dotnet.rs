@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::errors::ChangesetterError;
 use crate::package::adapter::Adapter;
-use crate::package::types::{Package, PackageType, Version};
+use crate::package::types::{Package, PackageType, Version, parse_manifest_version};
 
 pub struct DotnetAdapter;
 
@@ -24,23 +24,19 @@ impl DotnetAdapter {
     }
 
     fn extract_xml_element(content: &str, tag: &str) -> Option<String> {
-        let open = format!("<{tag}>");
-        let close = format!("</{tag}>");
-        let start = content.find(&open)? + open.len();
-        let end = content[start..].find(&close)? + start;
+        let (start, end) = property_span(content, tag)?;
         Some(content[start..end].trim().to_string())
     }
 
+    /// `AssemblyName` comes first so a project that sets both keeps the
+    /// name changesets and tags already use.
     fn package_name_from_csproj(content: &str, csproj_path: &Path) -> String {
-        if let Some(name) = Self::extract_xml_element(content, "PackageName")
-            && !name.is_empty()
-        {
-            return name;
-        }
-        if let Some(name) = Self::extract_xml_element(content, "AssemblyName")
-            && !name.is_empty()
-        {
-            return name;
+        for property in ["AssemblyName", "PackageId"] {
+            if let Some(name) = Self::extract_xml_element(content, property)
+                && !name.is_empty()
+            {
+                return name;
+            }
         }
         csproj_path
             .file_stem()
@@ -48,6 +44,60 @@ impl DotnetAdapter {
             .unwrap_or_default()
             .to_string()
     }
+}
+
+/// `content` with each `<!-- ... -->` comment blanked out with spaces, so
+/// byte offsets still match `content` and markup inside a comment isn't
+/// found. An unclosed comment runs to the end, as XML reads it.
+fn without_comments(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut from = 0;
+    while let Some(open) = content[from..].find("<!--") {
+        let start = from + open;
+        let end = content[start + 4..]
+            .find("-->")
+            .map_or(content.len(), |e| start + 4 + e + 3);
+        out.push_str(&content[from..start]);
+        out.push_str(&" ".repeat(end - start));
+        from = end;
+    }
+    out.push_str(&content[from..]);
+    out
+}
+
+/// The byte range of the text of the first `<tag>` element inside a
+/// `<PropertyGroup>`, outside comments. Elements elsewhere, like a
+/// `<Version>` under a `<PackageReference>`, aren't project properties.
+fn property_span(content: &str, tag: &str) -> Option<(usize, usize)> {
+    const GROUP: &str = "<PropertyGroup";
+    const GROUP_END: &str = "</PropertyGroup>";
+    let masked = without_comments(content);
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut from = 0;
+    while let Some(found) = masked[from..].find(GROUP) {
+        let tag_start = from + found + GROUP.len();
+        from = tag_start;
+        if !masked[tag_start..].starts_with(|c: char| c == '>' || c.is_whitespace()) {
+            continue;
+        }
+        let tag_end = tag_start + masked[tag_start..].find('>')?;
+        if masked[..tag_end].ends_with('/') {
+            continue;
+        }
+        let body_start = tag_end + 1;
+        let body_end = masked[body_start..]
+            .find(GROUP_END)
+            .map_or(masked.len(), |i| body_start + i);
+        let body = &masked[body_start..body_end];
+        if let Some(i) = body.find(&open) {
+            let start = body_start + i + open.len();
+            let end = body[i + open.len()..].find(&close)? + start;
+            return Some((start, end));
+        }
+        from = body_end;
+    }
+    None
 }
 
 impl Adapter for DotnetAdapter {
@@ -73,8 +123,8 @@ impl Adapter for DotnetAdapter {
             _ => return Ok(None),
         };
 
-        let version = Version::parse(&version_str)?;
         let name = Self::package_name_from_csproj(&content, &csproj_path);
+        let version = parse_manifest_version(&version_str, &csproj_path, "<Version>", Some(&name))?;
         let dir = csproj_path.parent().unwrap_or(Path::new("."));
 
         Ok(Some(Package {
@@ -102,7 +152,12 @@ impl Adapter for DotnetAdapter {
         let version_str = Self::extract_xml_element(&content, "Version")
             .ok_or_else(|| anyhow::anyhow!("no <Version> found in {}", csproj_path.display()))?;
 
-        Ok(Version::parse(&version_str)?)
+        Ok(parse_manifest_version(
+            &version_str,
+            &csproj_path,
+            "<Version>",
+            None,
+        )?)
     }
 
     fn write_version(&self, path: &Path, version: &Version) -> anyhow::Result<()> {
@@ -119,22 +174,13 @@ impl Adapter for DotnetAdapter {
                 reason: e.to_string(),
             })?;
 
-        let open_tag = "<Version>";
-        let close_tag = "</Version>";
-
-        let Some(start) = content.find(open_tag) else {
-            anyhow::bail!("no <Version> element found in {}", csproj_path.display());
+        let Some((start, end)) = property_span(&content, "Version") else {
+            anyhow::bail!(
+                "no <Version> element in a <PropertyGroup> in {}",
+                csproj_path.display()
+            );
         };
-
-        let after_open = start + open_tag.len();
-        let Some(end_offset) = content[after_open..].find(close_tag) else {
-            anyhow::bail!("malformed <Version> element in {}", csproj_path.display());
-        };
-
-        let mut output = String::with_capacity(content.len());
-        output.push_str(&content[..after_open]);
-        output.push_str(&version.to_string());
-        output.push_str(&content[after_open + end_offset..]);
+        let output = format!("{}{version}{}", &content[..start], &content[end..]);
 
         std::fs::write(&csproj_path, &output).map_err(|e| ChangesetterError::ManifestWrite {
             path: csproj_path,
@@ -168,7 +214,7 @@ mod tests {
     <TargetFramework>net8.0</TargetFramework>
     <!-- Package metadata -->
     <Version>2.0.0</Version>
-    <PackageName>My.Cool.Package</PackageName>
+    <PackageId>My.Cool.Package</PackageId>
     <Authors>Test Author</Authors>
   </PropertyGroup>
 
@@ -198,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn detect_with_package_name() {
+    fn detect_with_package_id() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("MyLib.csproj"), WITH_COMMENTS_CSPROJ).unwrap();
 
@@ -275,7 +321,7 @@ mod tests {
         assert!(content.contains("<Version>3.0.0</Version>"));
         assert!(content.contains("<!-- Build configuration -->"));
         assert!(content.contains("<!-- Package metadata -->"));
-        assert!(content.contains("<PackageName>My.Cool.Package</PackageName>"));
+        assert!(content.contains("<PackageId>My.Cool.Package</PackageId>"));
         assert!(content.contains("Condition=\"'$(Configuration)' == 'Debug'\""));
         assert!(content.contains("<PackageReference Include=\"Newtonsoft.Json\""));
     }
@@ -289,5 +335,52 @@ mod tests {
         let adapter = DotnetAdapter;
         let v = adapter.read_version(&csproj).unwrap();
         assert_eq!(v, Version::new(1, 2, 3));
+    }
+
+    const VERSIONS_OUTSIDE_PROPERTY_GROUP: &str = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Old scheme: <Version>0.0.2</Version> <PackageId>Old.Id</PackageId> -->
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json">
+      <Version>13.0.1</Version>
+    </PackageReference>
+  </ItemGroup>
+  <PropertyGroup Label="Package">
+    <PackageId>Acme.App</PackageId>
+    <Version>2.3.4</Version>
+  </PropertyGroup>
+</Project>
+"#;
+
+    #[test]
+    fn versions_in_comments_and_item_groups_are_not_the_package_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let csproj = dir.path().join("App.csproj");
+        std::fs::write(&csproj, VERSIONS_OUTSIDE_PROPERTY_GROUP).unwrap();
+
+        let pkg = DotnetAdapter.detect(dir.path()).unwrap().unwrap();
+        assert_eq!(pkg.name, "Acme.App");
+        assert_eq!(pkg.version, Version::new(2, 3, 4));
+
+        DotnetAdapter
+            .write_version(dir.path(), &Version::new(2, 4, 0))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&csproj).unwrap(),
+            VERSIONS_OUTSIDE_PROPERTY_GROUP.replace("<Version>2.3.4<", "<Version>2.4.0<")
+        );
+    }
+
+    #[test]
+    fn assembly_name_wins_over_package_id() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("App.csproj"),
+            "<Project>\n  <PropertyGroup>\n    <AssemblyName>Asm</AssemblyName>\n    <PackageId>Pkg</PackageId>\n    <Version>1.0.0</Version>\n  </PropertyGroup>\n</Project>\n",
+        )
+        .unwrap();
+        assert_eq!(
+            DotnetAdapter.detect(dir.path()).unwrap().unwrap().name,
+            "Asm"
+        );
     }
 }
