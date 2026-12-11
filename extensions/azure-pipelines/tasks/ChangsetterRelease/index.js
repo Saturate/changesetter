@@ -58,6 +58,23 @@ function pushRelease(branchRef, refs) {
   }
 }
 
+// A self-hosted agent keeps its clone, and with it the tags of a run whose
+// push was rejected. `release` refuses a tag that exists locally, so such a
+// tag would block every later release. Only names are asked for: fetching
+// origin's tags would download every tagged commit into a shallow clone.
+function dropLocalOnlyTags() {
+  const remote = git(["ls-remote", "--tags", "--refs", "origin"]);
+  check(remote, "git ls-remote");
+  const onOrigin = new Set(remote.stdout.split("\n").map((l) => l.split("\t")[1]).filter(Boolean));
+  const local = git(["for-each-ref", "--format=%(refname)", "refs/tags"]);
+  check(local, "git for-each-ref");
+  for (const ref of local.stdout.split("\n").filter(Boolean)) {
+    if (onOrigin.has(ref)) continue;
+    console.log(`Dropping local tag ${ref.slice("refs/tags/".length)}, which origin doesn't have`);
+    check(git(["update-ref", "-d", ref]), "git update-ref");
+  }
+}
+
 async function directRelease(binDir) {
   const bin = path.join(binDir, "changesetter");
   // Checked before `release` commits anything: on a PR or tag build there is
@@ -69,6 +86,7 @@ async function directRelease(binDir) {
 
   exec(`git config user.name "Azure Pipelines"`);
   exec(`git config user.email "azuredevops@users.noreply.dev.azure.com"`);
+  dropLocalOnlyTags();
 
   // "Nothing to release" exits 0, so a failure here is real (an existing
   // tag, a dirty tree, a bad changeset, a failing hook) and fails the task.
@@ -137,6 +155,8 @@ function runVersionPr(bin, prTitle) {
     BUILD_REPOSITORY_ID: tl.getVariable("Build.Repository.ID") || "",
     BUILD_REPOSITORY_NAME: tl.getVariable("Build.Repository.Name") || "",
     BUILD_SOURCEVERSION: tl.getVariable("Build.SourceVersion") || "",
+    BUILD_REASON: tl.getVariable("Build.Reason") || "",
+    BUILD_SOURCEBRANCH: tl.getVariable("Build.SourceBranch") || "",
   };
   const args = ["version-pr", "--provider", "azure", "--title", prTitle, "--output", "json"];
   // Async, not execFileSync: a blocked event loop would hold up anything
@@ -167,14 +187,29 @@ function runVersionPr(bin, prTitle) {
   });
 }
 
+// The branch the CLI's version PR targets, its --base default.
+const VERSION_PR_BASE = "main";
+
 async function versionPrRelease(binDir, prTitle) {
   const bin = path.join(binDir, "changesetter");
 
-  exec(`git config user.name "Azure Pipelines"`);
-  exec(`git config user.email "azuredevops@users.noreply.dev.azure.com"`);
-
   tl.setVariable("released", "false");
   tl.setVariable("releases", "[]");
+
+  // A PR validation build checks out the PR's unmerged code, and its
+  // changesets would go into the version PR as if they had merged. `pr: none`
+  // doesn't stop the builds a branch policy runs. The CLI checks this too;
+  // checking here also covers a pinned CLI from before it did.
+  const reason = tl.getVariable("Build.Reason") || "";
+  const branch = tl.getVariable("Build.SourceBranch") || "";
+  if (reason === "PullRequest" || (branch && branch !== `refs/heads/${VERSION_PR_BASE}`)) {
+    const what = reason === "PullRequest" ? "a pull request build" : `a build of ${branch}`;
+    console.log(`Version PR mode runs only for pushes to ${VERSION_PR_BASE}; this is ${what}, so it does nothing`);
+    return;
+  }
+
+  exec(`git config user.name "Azure Pipelines"`);
+  exec(`git config user.email "azuredevops@users.noreply.dev.azure.com"`);
 
   const result = await runVersionPr(bin, prTitle);
   const tags = result.tags || [];

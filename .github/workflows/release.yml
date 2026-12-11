@@ -39,6 +39,29 @@ jobs:
           # "Nothing to release" exits 0, so any failure here is real (a dirty
           # tree, a bad changeset, a failing hook) and must turn the run red.
           # Swallowing it is how 0.3.1's follow-up release went missing.
+
+          # A re-run after this commit's release was pushed, when a later step
+          # failed: main on origin is the release commit made on top of
+          # GITHUB_SHA, with its tags. Releasing again would be rejected on
+          # push, so report the landed release and let the steps after run.
+          LANDED=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ -n "$LANDED" ] && [ "$LANDED" != "$GITHUB_SHA" ]; then
+            git fetch --quiet --no-tags origin "$LANDED"
+            PARENT=$(git cat-file -p "$LANDED" | awk '/^parent / && !p { p = $2 } END { print p }')
+            if [ "$PARENT" = "$GITHUB_SHA" ] && [ -n "$(git ls-remote --tags origin | awk -v c="$LANDED" '$1 == c { found = 1 } END { if (found) print c }')" ]; then
+              git checkout --quiet --detach "$LANDED"
+              RELEASES=$(./target/release/changesetter tag --since "$GITHUB_SHA" --dry-run --output json | jq -c '[.tags[] | {name, version, tag, changelog}]')
+              echo "::notice::The release of ${GITHUB_SHA} already landed as ${LANDED}; reporting its tags."
+              {
+                echo "committed=false"
+                echo "released=$(jq 'length > 0' <<<"$RELEASES")"
+                echo "releases=$RELEASES"
+                echo "cli-tags=$(jq -c '[.[] | select(.name == "changesetter") | .tag]' <<<"$RELEASES")"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
           BEFORE=$(git rev-parse HEAD)
           OUTPUT=$(./target/release/changesetter release --output json)
           # Push whatever release committed: also notes from `none`-only
@@ -96,6 +119,12 @@ jobs:
             VERSION=$(echo "$release" | jq -r '.version')
             CHANGELOG=$(echo "$release" | jq -r '.changelog')
 
+            # Created by an earlier attempt of this run.
+            if gh release view "$TAG" > /dev/null 2>&1; then
+              echo "GitHub Release ${TAG} already exists"
+              continue
+            fi
+
             FLAGS=(--latest=false)
             # Pre mode versions (1.0.0-rc.1) must never become the latest
             # release, which the README's quick install downloads from.
@@ -104,7 +133,7 @@ jobs:
               --title "${NAME} v${VERSION}" \
               --notes "$CHANGELOG" \
               "${FLAGS[@]}" \
-              --verify-tag || true
+              --verify-tag
           done
 
   # The tags above are pushed with GITHUB_TOKEN, which never triggers

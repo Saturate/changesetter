@@ -16,7 +16,7 @@ STEPS="$ROOT/steps"
 mkdir -p "$STEPS"
 ruby -ryaml -e '
   steps = YAML.load_file(ARGV[0])["runs"]["steps"]
-  %w[version-pr push-direct].each do |id|
+  %w[version-pr direct-release push-direct].each do |id|
     File.write(File.join(ARGV[1], "#{id}.sh"), steps.find { |s| s["id"] == id }.fetch("run"))
   end' "$REPO/actions/release/action.yml" "$STEPS"
 BIN="$ROOT/bin"
@@ -28,8 +28,9 @@ export GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=t
 export GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1=t@t
 export GIT_CONFIG_KEY_2=commit.gpgsign GIT_CONFIG_VALUE_2=false
 export GIT_CONFIG_KEY_3=tag.gpgsign GIT_CONFIG_VALUE_3=false
-# The runner's own values would point the CLI at this repository's commit.
-unset GITHUB_SHA GITHUB_REPOSITORY GITHUB_API_URL GITHUB_TOKEN GH_TOKEN
+# The runner's own values would point the CLI at this repository's commit, or
+# make it skip a pull request run.
+unset GITHUB_SHA GITHUB_REPOSITORY GITHUB_API_URL GITHUB_TOKEN GH_TOKEN GITHUB_EVENT_NAME GITHUB_REF
 
 PASS=0; FAIL=0
 check() { if eval "$2"; then echo "  ok   $1"; PASS=$((PASS+1)); else echo "  FAIL $1"; FAIL=$((FAIL+1)); fi; }
@@ -85,7 +86,7 @@ run_steps() {
   OUT="$FX/out-$1"; : > "$OUT"
   start_mock
   GITHUB_OUTPUT="$OUT" GITHUB_TOKEN=x GITHUB_API_URL="$API" GITHUB_REPOSITORY=o/r \
-    GITHUB_SHA="$(git rev-parse HEAD)" GITHUB_REF_NAME=main PR_TITLE="Version Packages" \
+    GITHUB_SHA="$(git rev-parse HEAD)" GITHUB_REF_NAME="${REF_NAME:-main}" PR_TITLE="Version Packages" \
     GITHUB_RELEASE=true DRAFT=false \
     bash -eo pipefail "$STEPS/version-pr.sh" > "$FX/log-$1" 2>&1 || echo "version-pr failed" >> "$FX/log-$1"
   stop_mock
@@ -105,7 +106,7 @@ check "tag message is the 1.1.0 section" '[ "$(tag_notes v1.1.0)" = "- Notes for
 check "no version PR without pending changesets" '[ ! -f "$FX/pr-body.md" ] && [ -z "$(out 1 pr-url)" ]'
 
 echo "B: re-run of the same merge"
-run_steps 2; check "released=false (nothing new)" '[ "$(out 2 released)" = false ]'
+run_steps 2; check "released=true again, for publish steps a failed run never reached" '[ "$(out 2 released)" = true ] && [ "$(out 2 releases | jq -r ".[0].tag")" = v1.1.0 ]'
 check "no second GitHub Release" '[ "$(created)" -eq 1 ]'
 
 echo "C: run for the merge was cancelled, next push recovers"
@@ -157,7 +158,28 @@ run_draft() {
   stop_mock
 }
 run_draft 1; check "draft release created" '[ "$(jq -r .draft "$FX/created.log")" = true ] && [ "$(out 1 released)" = true ]'
-run_draft 2; check "re-run finds the draft: no second release, released=false" '[ "$(created)" -eq 1 ] && [ "$(out 2 released)" = false ]'
+run_draft 2; check "re-run finds the draft: no second release" '[ "$(created)" -eq 1 ]'
+
+echo "Q: pull request run of a version PR merge with a late changeset"
+new_repo q; M=$(version_pr_merge 1.1.0 late); label_merge "$M"
+GITHUB_EVENT_NAME=pull_request run_steps 1
+check "step succeeds with released=false" '! grep -q "version-pr failed" "$FX/log-1" && [ "$(out 1 released)" = false ]'
+check "nothing tagged, no version branch" '[ -z "$(remote_tag_at v1.1.0)" ] && [ -z "$(git ls-remote "$O" refs/heads/changesetter/version-packages)" ]'
+echo "Q2: the CLI also refuses a pull request ref"
+GITHUB_REF=refs/pull/3/merge run_steps 2
+check "nothing tagged" '! grep -q "version-pr failed" "$FX/log-2" && [ -z "$(remote_tag_at v1.1.0)" ] && [ "$(out 2 released)" = false ]'
+
+echo "U: workflow_dispatch on a feature branch with a version PR merge"
+new_repo u; M=$(version_pr_merge 1.1.0 late); label_merge "$M"
+GITHUB_REF=refs/heads/feature REF_NAME=feature run_steps 1
+check "step succeeds with released=false" '! grep -q "version-pr failed" "$FX/log-1" && [ "$(out 1 released)" = false ]'
+check "nothing tagged, no version branch" '[ -z "$(remote_tag_at v1.1.0)" ] && [ -z "$(git ls-remote "$O" refs/heads/changesetter/version-packages)" ]'
+echo "U2: push to the default branch, base read from origin's HEAD"
+GITHUB_REF=refs/heads/main run_steps 2
+check "released and version PR opened" '[ "$(out 2 released)" = true ] && [ "$(remote_tag_at v1.1.0)" = "$M" ] && [ "$(out 2 pr-url)" = https://github.test/pull/1 ]'
+echo "U3: a release branch names its base"
+BASE=feature GITHUB_REF=refs/heads/feature REF_NAME=feature run_steps 3
+check "the run for the base branch isn't skipped" '! grep -q "does nothing" "$FX/log-3" && ! grep -q "version-pr failed" "$FX/log-3"'
 
 echo "G: API failure fails the step"
 new_repo g; M=$(version_pr_merge 1.1.0); label_merge "$M"
@@ -256,6 +278,50 @@ check "release made the tag locally" 'git rev-parse -q --verify refs/tags/v1.0.1
 GITHUB_REF_NAME=main bash -eo pipefail "$STEPS/push-direct.sh" > "$FX/log-push" 2>&1 || echo "push-direct failed" >> "$FX/log-push"
 check "push fails" 'grep -q "push-direct failed" "$FX/log-push"'
 check "tag v1.0.1 not on origin" '[ -z "$(remote_tag_at v1.0.1)" ]'
+
+# run_direct <n> <sha>: the action's direct-release step for a push of <sha>, outputs in $FX/out-<n>
+run_direct() {
+  OUT="$FX/out-$1"; : > "$OUT"
+  GITHUB_OUTPUT="$OUT" GITHUB_REF=refs/heads/main GITHUB_REF_NAME=main GITHUB_SHA="$2" \
+    bash -eo pipefail "$STEPS/direct-release.sh" > "$FX/log-$1" 2>&1 || echo "direct-release failed" >> "$FX/log-$1"
+}
+push_direct() {
+  RELEASES="$(out "$1" releases)" GITHUB_REF_NAME=main \
+    bash -eo pipefail "$STEPS/push-direct.sh" > "$FX/log-push-$1" 2>&1 || echo "push-direct failed" >> "$FX/log-push-$1"
+}
+add_fix_changeset() {
+  mkdir -p .changeset; printf -- '---\npkg: patch\n---\n\nFix.\n' > .changeset/fix.md
+  git add -A; git commit -qm "add changeset"; git push -q origin main
+}
+
+echo "S: direct release with a local tag a rejected push left behind"
+new_repo s; add_fix_changeset; SHA=$(git rev-parse HEAD)
+git tag v1.0.1 HEAD~1
+run_direct 1 "$SHA"
+check "release succeeds" '! grep -q "direct-release failed" "$FX/log-1"'
+check "released=true" '[ "$(out 1 released)" = true ]'
+push_direct 1
+check "tag v1.0.1 on origin at the release commit" '[ "$(remote_tag_at v1.0.1)" = "$(git rev-parse HEAD)" ]'
+
+echo "T: direct release job re-run after its push landed"
+new_repo t; add_fix_changeset; SHA=$(git rev-parse HEAD)
+run_direct 1 "$SHA"; push_direct 1
+export RELEASED; RELEASED=$(git rev-parse HEAD)
+check "run 1 pushed the release" '[ "$(remote_tag_at v1.0.1)" = "$RELEASED" ] && ! grep -q failed "$FX/log-push-1"'
+# Thousands of tags listed after the release's: a check that stops reading
+# ls-remote early kills it with SIGPIPE, which pipefail turns into "no tag".
+for i in $(seq 1 3000); do echo "create refs/tags/zz-old@v0.0.$i $SHA"; done | git -C "$O" update-ref --stdin
+# A re-run checks out the same commit, as actions/checkout does: shallow, no tags.
+RR="$ROOT/t-rerun"; git init -q "$RR"; cd "$RR" || exit 1
+git remote add origin "file://$O"
+git fetch -q --depth=1 --no-tags origin "+$SHA:refs/remotes/origin/main"; git checkout -q -B main "$SHA"
+run_direct 2 "$SHA"
+check "re-run succeeds" '! grep -q "direct-release failed" "$FX/log-2"'
+check "re-run reports the landed release" '[ "$(out 2 released)" = true ] && [ "$(out 2 releases | jq -c "map([.tag, .changelog])")" = "$(out 1 releases | jq -c "map([.tag, .changelog])")" ]'
+check "nothing to push, and the release commit is checked out" '[ "$(out 2 committed)" = false ] && [ "$(git rev-parse HEAD)" = "$RELEASED" ]'
+RF="$ROOT/t-rerun-full"; git clone -q "$O" "$RF" 2>/dev/null; cd "$RF" || exit 1; git checkout -q -B main "$SHA"
+run_direct 3 "$SHA"
+check "re-run with full history and tags reports it too" '[ "$(out 3 released)" = true ] && [ "$(out 3 committed)" = false ]'
 
 echo
 echo "passed $PASS, failed $FAIL (logs in $ROOT)"

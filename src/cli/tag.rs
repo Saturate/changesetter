@@ -62,6 +62,7 @@ pub fn to_json(results: &[TagResult]) -> serde_json::Value {
                 "version": r.version,
                 "tag": r.tag,
                 "created": r.created,
+                "changelog": r.notes.clone().unwrap_or_default(),
             })
         })
         .collect();
@@ -233,9 +234,11 @@ pub fn run_in(repo_root: &Path, args: &TagArgs) -> anyhow::Result<Vec<TagResult>
 pub fn missing_since(repo_root: &Path, rev: &str) -> anyhow::Result<Vec<String>> {
     // Reading the versions at `rev` checks out a whole worktree, so only do
     // it when a manifest changed.
-    let changed =
-        crate::git::run_git(repo_root, &["diff", "--name-only", rev, "HEAD"])?.unwrap_or_default();
-    let manifest_changed = changed.lines().any(|line| {
+    // -z, because without it git quotes a path with non-ASCII in it, and
+    // the quoted name no longer ends in the manifest's file name.
+    let changed = crate::git::run_git(repo_root, &["diff", "--name-only", "-z", rev, "HEAD"])?
+        .unwrap_or_default();
+    let manifest_changed = changed.split('\0').any(|line| {
         Path::new(line)
             .file_name()
             .and_then(|f| f.to_str())
@@ -332,6 +335,16 @@ fn run_checked_with(
         .current_dir(repo_root)
         .output()
         .map_err(|_| crate::errors::ChangesetterError::GitNotFound)?;
+    checked_output(args, &output)
+}
+
+/// Runs git with `input` on stdin.
+fn run_checked_input(repo_root: &Path, args: &[&str], input: &str) -> anyhow::Result<String> {
+    let output = crate::git::output_with_input(repo_root, args, input)?;
+    checked_output(args, &output)
+}
+
+fn checked_output(args: &[&str], output: &std::process::Output) -> anyhow::Result<String> {
     if !output.status.success() {
         // The subcommand, not a leading `-c key=value`.
         let mut rest = args.iter().copied();
@@ -382,13 +395,15 @@ fn create_tag(
             format!("{m}\n")
         }
     });
+    // The message goes on stdin: a long changelog section passed as an
+    // argument overruns the command line limit, 32767 characters on Windows.
     match &message {
-        Some(msg) => args.extend(["-a", "-m", msg, "--cleanup=verbatim"]),
+        Some(_) => args.extend(["-a", "-F", "-", "--cleanup=verbatim"]),
         // tag.gpgSign would turn this into a signed tag that needs a message.
         None => args.push("--no-sign"),
     }
     args.extend([tag, commit]);
-    run_checked(repo_root, &args)?;
+    run_checked_input(repo_root, &args, message.as_deref().unwrap_or_default())?;
     Ok(())
 }
 
@@ -496,6 +511,40 @@ pub(crate) fn packages_at(repo_root: &Path, rev: &str) -> anyhow::Result<Snapsho
     })
 }
 
+/// How the temporary worktrees' directories are named, to tell them apart
+/// from the user's own.
+const TEMP_WORKTREE_PREFIX: &str = "changesetter-since-";
+
+/// Unregisters the temporary worktrees of runs cancelled before Drop, whose
+/// directory CI cleaned up while the registration stayed. Not a plain
+/// `git worktree prune`: that would also drop a user's worktree whose
+/// directory is only missing for now, such as one on an unmounted disk.
+fn remove_stale_worktrees(repo_root: &Path) -> anyhow::Result<()> {
+    let list = run_checked(repo_root, &["worktree", "list", "--porcelain", "-z"])?;
+    let missing: Vec<&str> = list
+        .split('\0')
+        .filter_map(|field| field.strip_prefix("worktree "))
+        .filter(|path| !Path::new(path).exists())
+        .collect();
+    let ours = |path: &str| {
+        Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(TEMP_WORKTREE_PREFIX))
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+    if missing.iter().all(|p| ours(p)) {
+        run_checked(repo_root, &["worktree", "prune"])?;
+        return Ok(());
+    }
+    for path in missing.iter().filter(|p| ours(p)) {
+        run_checked(repo_root, &["worktree", "remove", "--force", path])?;
+    }
+    Ok(())
+}
+
 pub(crate) struct TempWorktree {
     repo_root: PathBuf,
     pub path: PathBuf,
@@ -513,13 +562,17 @@ impl TempWorktree {
             .unwrap_or_default();
         let n = WORKTREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "changesetter-since-{}-{n}-{nanos}",
+            "{TEMP_WORKTREE_PREFIX}{}-{n}-{nanos}",
             std::process::id()
         ));
         let path_str = path.to_string_lossy().into_owned();
+        // Cleanup only, so a failure here doesn't stop the run.
+        let _ = remove_stale_worktrees(repo_root);
         // Hooks off: a post-checkout hook (husky, LFS) has no business in a
-        // throwaway checkout, and a failing one would fail the command.
-        let added = run_checked(
+        // throwaway checkout, and a failing one would fail the command. No
+        // LFS download either: manifests and changelogs aren't LFS files,
+        // and a checkout without LFS credentials or quota would fail.
+        let added = run_checked_with(
             repo_root,
             &[
                 "-c",
@@ -531,6 +584,7 @@ impl TempWorktree {
                 &path_str,
                 commit,
             ],
+            &[("GIT_LFS_SKIP_SMUDGE", "1")],
         );
         if let Err(e) = added {
             // A half-made worktree stays registered unless removed.
@@ -920,6 +974,112 @@ mod tests {
             "",
             "atomic push left a tag behind"
         );
+    }
+
+    #[test]
+    fn missing_since_finds_a_manifest_under_a_non_ascii_path() {
+        let (dir, ..) = monorepo();
+        let p = dir.path();
+        git(p, &["config", "core.quotepath", "true"]);
+        // Listed in the config: detection from `git ls-files` doesn't find
+        // non-ASCII paths yet.
+        std::fs::write(
+            p.join("changesetter.toml"),
+            "[tag]\nskip = [\"packages/*\"]\n[[package]]\nname = \"@s/aeble\"\npath = \"apps/æble\"\ntype = \"npm\"\n",
+        )
+        .unwrap();
+        write_pkg(p, "apps/æble", "@s/aeble", "1.0.0");
+        commit(p, "add æble");
+        write_pkg(p, "apps/æble", "@s/aeble", "1.0.1");
+        commit(p, "bump æble");
+        assert_eq!(missing_since(p, "HEAD^").unwrap(), ["@s/aeble@v1.0.1"]);
+    }
+
+    #[test]
+    fn temp_worktrees_skip_the_lfs_download() {
+        let (dir, ..) = monorepo();
+        let p = dir.path();
+        std::fs::write(p.join(".gitattributes"), "*.bin filter=fakelfs\n").unwrap();
+        std::fs::write(p.join("big.bin"), "pointer").unwrap();
+        commit(p, "lfs file");
+        // Stands in for git-lfs with an unreachable LFS server: the smudge
+        // fails unless the download is skipped, as git-lfs skips it. Named
+        // apart from `lfs`, whose global filter.lfs.process would win.
+        git(
+            p,
+            &[
+                "config",
+                "filter.fakelfs.smudge",
+                "test -n \"$GIT_LFS_SKIP_SMUDGE\" && cat",
+            ],
+        );
+        git(p, &["config", "filter.fakelfs.clean", "cat"]);
+        git(p, &["config", "filter.fakelfs.required", "true"]);
+        write_pkg(p, "apps/web", "@s/web", "1.0.2");
+        commit(p, "bump web");
+        let mut a = args(Some("HEAD^"));
+        a.dry_run = true;
+        assert_eq!(run_in(p, &a).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_tag_message_too_long_for_a_command_line_still_tags() {
+        let (dir, base, _) = monorepo();
+        let p = dir.path();
+        std::fs::write(
+            p.join("changesetter.toml"),
+            "[tag]\nskip = [\"packages/*\"]\n",
+        )
+        .unwrap();
+        let notes = "- a long line of release notes\n".repeat(80_000);
+        std::fs::write(
+            p.join("CHANGELOG.md"),
+            format!("## 1.0.1 - now\n\n### @s/web\n\n{notes}"),
+        )
+        .unwrap();
+        commit(p, "changelog");
+        run_in(p, &args(Some(&base))).unwrap();
+        let message = git(p, &["tag", "-l", "--format=%(contents)", "@s/web@v1.0.1"]);
+        assert_eq!(message.len(), notes.trim_end().len());
+    }
+
+    #[test]
+    fn a_worktree_left_by_a_cancelled_run_is_pruned() {
+        let (dir, base, _) = monorepo();
+        let p = dir.path();
+        let left = TempWorktree::add(p, &base).unwrap();
+        std::fs::remove_dir_all(&left.path).unwrap();
+        std::mem::forget(left);
+        let _next = TempWorktree::add(p, &base).unwrap();
+        let registered = std::fs::read_dir(p.join(".git/worktrees")).unwrap().count();
+        assert_eq!(registered, 1);
+    }
+
+    #[test]
+    fn a_users_worktree_whose_directory_is_missing_stays_registered() {
+        let (dir, base, _) = monorepo();
+        let p = dir.path();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let mine = elsewhere.path().join("on-a-usb-stick");
+        git(
+            p,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                mine.to_str().unwrap(),
+                &base,
+            ],
+        );
+        std::fs::remove_dir_all(&mine).unwrap();
+        let left = TempWorktree::add(p, &base).unwrap();
+        std::fs::remove_dir_all(&left.path).unwrap();
+        std::mem::forget(left);
+        let _next = TempWorktree::add(p, &base).unwrap();
+        assert!(p.join(".git/worktrees/on-a-usb-stick").exists());
+        let registered = std::fs::read_dir(p.join(".git/worktrees")).unwrap().count();
+        assert_eq!(registered, 2);
     }
 
     #[test]

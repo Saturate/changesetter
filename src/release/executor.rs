@@ -123,7 +123,13 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         date: &date,
         is_monorepo,
     };
-    write_release(repo_root, &mut release_plan, &config, &inputs, opts)?;
+    if opts.no_commit {
+        write_release(repo_root, &mut release_plan, &config, &inputs, opts)?;
+    } else {
+        restoring_on_error(repo_root, || {
+            write_release(repo_root, &mut release_plan, &config, &inputs, opts)
+        })?;
+    }
 
     Ok(ExecuteResult {
         plan: release_plan,
@@ -208,11 +214,61 @@ fn consume_empty_changesets(
     if !opts.no_commit && !crate::git::is_working_tree_clean(repo_root)? {
         anyhow::bail!(ChangesetterError::DirtyWorkingTree);
     }
-    remove_changesets(&config.changeset_dir(repo_root), changesets)?;
-    if !opts.no_commit {
-        commit_version_changes(repo_root, release_plan, config, &[])?;
+    if opts.no_commit {
+        remove_changesets(&config.changeset_dir(repo_root), changesets)?;
+    } else {
+        restoring_on_error(repo_root, || {
+            remove_changesets(&config.changeset_dir(repo_root), changesets)?;
+            commit_version_changes(repo_root, release_plan, config, &[])
+        })?;
     }
     eprintln!("Removed {empty} empty changeset(s); nothing to release.");
+    Ok(())
+}
+
+/// Runs `write` on a clean tree and puts the tree back if it fails. The
+/// changesets are deleted before the commit, so a failed commit (no
+/// identity, commit.gpgSign without a key, a failing pre-commit hook) that
+/// kept the deletions would make a rerun find nothing to release. Only
+/// files that weren't there before are removed: a tree that `status` calls
+/// clean can still hold untracked files under status.showUntrackedFiles=no.
+fn restoring_on_error<T>(
+    repo_root: &Path,
+    write: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let before = untracked_files(repo_root)?;
+    write().map_err(|e| {
+        let restored = restore_tree(repo_root, &before);
+        let what = match restored {
+            Ok(()) => "Nothing was released: the working tree is back as it was, so a rerun releases the same changesets.".to_string(),
+            Err(r) => format!("Nothing was released, but putting the working tree back failed ({r:#}); run `git reset --hard HEAD` before a rerun."),
+        };
+        anyhow::anyhow!("{}\n{what}", format!("{e:#}").trim_end())
+    })
+}
+
+fn untracked_files(repo_root: &Path) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    let out = crate::git::run_git(
+        repo_root,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )?
+    .ok_or_else(|| anyhow::anyhow!("git ls-files failed"))?;
+    Ok(out
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+fn restore_tree(
+    repo_root: &Path,
+    before: &std::collections::BTreeSet<String>,
+) -> anyhow::Result<()> {
+    crate::git::run_git(repo_root, &["reset", "-q", "--hard", "HEAD"])?
+        .ok_or_else(|| anyhow::anyhow!("git reset --hard failed"))?;
+    for path in untracked_files(repo_root)?.difference(before) {
+        std::fs::remove_file(repo_root.join(path))?;
+    }
     Ok(())
 }
 
@@ -372,7 +428,7 @@ fn check_planned_tags(
     }
     if !existing.is_empty() {
         anyhow::bail!(
-            "Tag already exists: {}. Nothing was changed. If that version was already released, add a changeset that bumps past it; if the tag is wrong, delete it.",
+            "Tag already exists: {}. Nothing was changed. If that version was already released, add a changeset that bumps past it; if the tag is wrong, or a run whose push failed left it here and the remote doesn't have it, delete the local tag (`git tag -d`).",
             existing.join(", ")
         );
     }
