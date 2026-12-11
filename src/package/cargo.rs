@@ -525,7 +525,7 @@ version = "0.5.0"
         )
         .unwrap();
         for member in ["a", "b"] {
-            std::fs::create_dir(dir.path().join(member)).unwrap();
+            std::fs::create_dir_all(dir.path().join(member)).unwrap();
             std::fs::write(
                 dir.path().join(member).join("Cargo.toml"),
                 format!("[package]\nname = \"{member}\"\nversion = \"1.0.0\"\n\n[dependencies]\nx.workspace = true\n"),

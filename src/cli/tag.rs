@@ -980,7 +980,7 @@ mod tests {
 
     #[test]
     fn missing_since_finds_a_manifest_under_a_non_ascii_path() {
-        let (dir, _, _) = monorepo();
+        let (dir, ..) = monorepo();
         let p = dir.path();
         git(p, &["config", "core.quotepath", "true"]);
         // Listed in the config: detection from `git ls-files` doesn't find
@@ -999,7 +999,7 @@ mod tests {
 
     #[test]
     fn temp_worktrees_skip_the_lfs_download() {
-        let (dir, _, _) = monorepo();
+        let (dir, ..) = monorepo();
         let p = dir.path();
         std::fs::write(p.join(".gitattributes"), "*.bin filter=fakelfs\n").unwrap();
         std::fs::write(p.join("big.bin"), "pointer").unwrap();
