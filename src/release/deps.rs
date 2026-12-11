@@ -192,10 +192,14 @@ fn apply_ranges(updates: &[RangeUpdate], repo_root: &Path, write: bool) -> anyho
 }
 
 fn relative(repo_root: &Path, path: &Path) -> String {
-    path.strip_prefix(repo_root)
-        .unwrap_or(path)
-        .display()
-        .to_string()
+    match path.strip_prefix(repo_root) {
+        Ok(rel) => rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+        Err(_) => path.display().to_string(),
+    }
 }
 
 fn unmovable(update: &RangeUpdate, repo_root: &Path) -> String {
