@@ -46,13 +46,10 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
     let changeset_dir = config.changeset_dir(repo_root);
     let changesets = read_changesets(repo_root, &config, opts)?;
 
-    if changesets.is_empty() {
+    if changesets.is_empty() && !crate::release::pre::exit_pending(&changeset_dir) {
         eprintln!("No pending changesets, nothing to release.");
         return Ok(ExecuteResult {
-            plan: ReleasePlan {
-                releases: vec![],
-                none_entries: vec![],
-            },
+            plan: ReleasePlan::default(),
             date: String::default(),
             is_monorepo: false,
             config,
@@ -69,6 +66,7 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         pre_state.as_ref()
     };
     let mut release_plan = plan::assemble(&changesets, &packages, &config, pre_ref);
+    plan::check(repo_root, &release_plan, &changesets, &packages, &config)?;
     for warning in release_plan.breaking_warnings() {
         eprintln!("{warning}");
     }
@@ -160,6 +158,7 @@ fn write_release(
     for release in &release_plan.releases {
         apply_version_bump(repo_root, &release.name, &release.version, inputs.packages)?;
     }
+    crate::release::deps::write_ranges(&release_plan.range_updates, repo_root)?;
     run_post_bump_hooks(repo_root, config)?;
 
     let writes = write_changelogs(
@@ -715,6 +714,12 @@ fn commit_version_changes(
                 }
             }
         }
+    }
+
+    for update in &plan.range_updates {
+        let manifest = &update.dependency.manifest;
+        let rel = manifest.strip_prefix(repo_root).unwrap_or(manifest);
+        paths_to_stage.push(rel.to_string_lossy().to_string());
     }
 
     // Only the changelogs that were written: a none-only run touches

@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::errors::ChangesetterError;
-use crate::package::adapter::Adapter;
+use crate::package::adapter::{Adapter, Dependency, DependencyKind, ManifestCache};
 use crate::package::types::{Package, PackageType, Version};
 
 pub struct CargoAdapter;
@@ -145,7 +145,15 @@ impl Adapter for CargoAdapter {
         Ok(())
     }
 
-    fn dependencies(&self, path: &Path) -> anyhow::Result<Vec<String>> {
+    fn dependencies(&self, path: &Path) -> anyhow::Result<Vec<Dependency>> {
+        self.dependencies_cached(path, &mut ManifestCache::default())
+    }
+
+    fn dependencies_cached(
+        &self,
+        path: &Path,
+        cache: &mut ManifestCache,
+    ) -> anyhow::Result<Vec<Dependency>> {
         let cargo_toml = if path.is_file() {
             path.to_path_buf()
         } else {
@@ -156,13 +164,172 @@ impl Adapter for CargoAdapter {
         }
         let doc = Self::read_document(&cargo_toml)?;
         let mut deps = Vec::new();
-        if let Some(table) = doc.get("dependencies").and_then(|d| d.as_table_like()) {
-            for (key, _) in table.iter() {
-                deps.push(key.to_string());
+        for (table, kind) in dependency_tables(&doc) {
+            let Some(entries) = table_at(doc.as_item(), &table) else {
+                continue;
+            };
+            for (key, item) in entries.iter() {
+                deps.push(declared(&cargo_toml, &table, key, item, kind, cache)?);
             }
         }
         Ok(deps)
     }
+
+    fn edit_dependency_range(
+        &self,
+        content: &str,
+        dependency: &Dependency,
+        range: &str,
+    ) -> anyhow::Result<String> {
+        let mut doc: toml_edit::DocumentMut = content.parse()?;
+        let mut item = doc.as_item_mut();
+        for key in &dependency.table {
+            item = item
+                .as_table_like_mut()
+                .and_then(|t| t.get_mut(key))
+                .ok_or_else(|| anyhow::anyhow!("no [{key}] table"))?;
+        }
+        let entry = item
+            .as_table_like_mut()
+            .and_then(|t| t.get_mut(&dependency.key))
+            .ok_or_else(|| anyhow::anyhow!("no dependency {}", dependency.key))?;
+        let version = match entry.as_table_like_mut() {
+            Some(t) => t.get_mut("version"),
+            None => Some(entry),
+        };
+        let Some(value) = version.and_then(|v| v.as_value_mut()) else {
+            anyhow::bail!("dependency {} has no version", dependency.key);
+        };
+        let decor = value.decor().clone();
+        *value = toml_edit::Value::from(range);
+        *value.decor_mut() = decor;
+        Ok(doc.to_string())
+    }
+}
+
+/// Every dependency table in a manifest, `[target.*]` ones included.
+fn dependency_tables(doc: &toml_edit::DocumentMut) -> Vec<(Vec<String>, DependencyKind)> {
+    let kinds = [
+        ("dependencies", DependencyKind::Normal),
+        ("dev-dependencies", DependencyKind::Dev),
+        ("build-dependencies", DependencyKind::Build),
+    ];
+    let mut tables: Vec<(Vec<String>, DependencyKind)> = kinds
+        .iter()
+        .map(|(name, kind)| (vec![(*name).to_string()], *kind))
+        .collect();
+    if let Some(targets) = doc.get("target").and_then(|t| t.as_table_like()) {
+        for (target, _) in targets.iter() {
+            for (name, kind) in kinds {
+                tables.push((
+                    vec!["target".to_string(), target.to_string(), name.to_string()],
+                    kind,
+                ));
+            }
+        }
+    }
+    tables
+}
+
+fn table_at<'a>(
+    item: &'a toml_edit::Item,
+    path: &[String],
+) -> Option<&'a dyn toml_edit::TableLike> {
+    let mut item = item;
+    for key in path {
+        item = item.as_table_like()?.get(key)?;
+    }
+    item.as_table_like()
+}
+
+/// The dependency `key = item` in `table`, following `workspace = true` to
+/// the workspace root, where its range is declared.
+fn declared(
+    manifest: &Path,
+    table: &[String],
+    key: &str,
+    item: &toml_edit::Item,
+    kind: DependencyKind,
+    cache: &mut ManifestCache,
+) -> anyhow::Result<Dependency> {
+    let inherited = item
+        .as_table_like()
+        .and_then(|t| t.get("workspace"))
+        .and_then(|w| w.as_bool())
+        .unwrap_or(false);
+    if inherited
+        && let Some(root) = workspace_root(manifest, cache)?
+        && let Some(Some(doc)) = cache.cargo.get(&root)
+    {
+        let table = vec!["workspace".to_string(), "dependencies".to_string()];
+        if let Some(item) = table_at(doc.as_item(), &table).and_then(|t| t.get(key)) {
+            return Ok(Dependency {
+                name: package_name(key, item),
+                kind,
+                range: version_of(item),
+                published_as: None,
+                manifest: root,
+                table,
+                key: key.to_string(),
+            });
+        }
+    }
+    Ok(Dependency {
+        name: package_name(key, item),
+        kind,
+        range: version_of(item),
+        published_as: None,
+        manifest: manifest.to_path_buf(),
+        table: table.to_vec(),
+        key: key.to_string(),
+    })
+}
+
+fn package_name(key: &str, item: &toml_edit::Item) -> String {
+    item.as_table_like()
+        .and_then(|t| t.get("package"))
+        .and_then(|p| p.as_str())
+        .unwrap_or(key)
+        .to_string()
+}
+
+fn version_of(item: &toml_edit::Item) -> Option<String> {
+    match item.as_table_like() {
+        Some(t) => t.get("version").and_then(|v| v.as_str()),
+        None => item.as_str(),
+    }
+    .map(str::to_string)
+}
+
+/// The nearest manifest at or above `manifest` with a `[workspace]` table.
+fn workspace_root(
+    manifest: &Path,
+    cache: &mut ManifestCache,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    let mut dir = manifest.parent();
+    while let Some(d) = dir {
+        let candidate = d.join("Cargo.toml");
+        if cached_document(&candidate, cache)?.is_some_and(|doc| doc.contains_key("workspace")) {
+            return Ok(Some(candidate));
+        }
+        dir = d.parent();
+    }
+    Ok(None)
+}
+
+fn cached_document<'a>(
+    path: &Path,
+    cache: &'a mut ManifestCache,
+) -> anyhow::Result<Option<&'a toml_edit::DocumentMut>> {
+    if !cache.cargo.contains_key(path) {
+        let doc = if path.exists() {
+            Some(CargoAdapter::read_document(path)?)
+        } else {
+            None
+        };
+        cache.cargo.insert(path.to_path_buf(), doc);
+    }
+    Ok(cache.cargo.get(path).and_then(Option::as_ref))
 }
 
 #[cfg(test)]
@@ -209,6 +376,38 @@ version = "0.5.0"
         assert_eq!(pkg.name, "my-workspace");
         assert_eq!(pkg.version, Version::new(0, 5, 0));
         assert_eq!(pkg.package_type, PackageType::CargoWorkspace);
+    }
+
+    #[test]
+    fn workspace_root_is_parsed_once_per_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Cargo.toml");
+        std::fs::write(
+            &root,
+            "[workspace]\nmembers = [\"a\", \"b\"]\n\n[workspace.dependencies]\nx = { path = \"x\", version = \"1.0.0\" }\n",
+        )
+        .unwrap();
+        for member in ["a", "b"] {
+            std::fs::create_dir_all(dir.path().join(member)).unwrap();
+            std::fs::write(
+                dir.path().join(member).join("Cargo.toml"),
+                format!("[package]\nname = \"{member}\"\nversion = \"1.0.0\"\n\n[dependencies]\nx.workspace = true\n"),
+            )
+            .unwrap();
+        }
+
+        let mut cache = ManifestCache::default();
+        let a = CargoAdapter
+            .dependencies_cached(&dir.path().join("a"), &mut cache)
+            .unwrap();
+        assert_eq!(a[0].range.as_deref(), Some("1.0.0"));
+        assert_eq!(a[0].manifest, root);
+        // Only a re-read would see this.
+        std::fs::write(&root, "[workspace]\n").unwrap();
+        let b = CargoAdapter
+            .dependencies_cached(&dir.path().join("b"), &mut cache)
+            .unwrap();
+        assert_eq!(b[0].range.as_deref(), Some("1.0.0"));
     }
 
     #[test]

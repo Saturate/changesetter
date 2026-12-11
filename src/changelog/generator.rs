@@ -621,6 +621,7 @@ mod tests {
         ReleasePlan {
             releases,
             none_entries: none,
+            ..Default::default()
         }
     }
 

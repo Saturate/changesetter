@@ -20,6 +20,12 @@ pub fn read_pre_state(changeset_dir: &Path) -> Option<PreState> {
     serde_json::from_str(&content).ok()
 }
 
+/// Whether the next release leaves pre mode, which releases packages left
+/// on a pre-release even with no changeset pending.
+pub fn exit_pending(changeset_dir: &Path) -> bool {
+    read_pre_state(changeset_dir).is_some_and(|s| s.mode == "exit")
+}
+
 pub fn write_pre_state(changeset_dir: &Path, state: &PreState) -> anyhow::Result<()> {
     let path = changeset_dir.join("pre.json");
     let content = serde_json::to_string_pretty(state)?;
