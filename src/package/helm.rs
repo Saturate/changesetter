@@ -253,6 +253,7 @@ fn top_level_version_span(content: &str) -> Option<(usize, usize)> {
         let text = after.trim_end_matches(['\n', '\r']);
         let value = text.trim_start_matches([' ', '\t']);
         let start = line_start + "version:".len() + (text.len() - value.len());
+        let whole = value.len();
         let len = match value.chars().next() {
             Some(q @ ('"' | '\'')) => {
                 let close = value[1..].find(q)?;
@@ -261,7 +262,7 @@ fn top_level_version_span(content: &str) -> Option<(usize, usize)> {
             _ => value
                 .find(" #")
                 .or_else(|| value.find("\t#"))
-                .unwrap_or(value.len()),
+                .unwrap_or(whole),
         };
         let token = value[..len].trim_end_matches([' ', '\t']);
         return (!token.is_empty()).then_some((start, start + token.len()));

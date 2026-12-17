@@ -125,7 +125,7 @@ impl Adapter for DotnetAdapter {
 
         let name = Self::package_name_from_csproj(&content, &csproj_path);
         let version = parse_manifest_version(&version_str, &csproj_path, "<Version>", Some(&name))?;
-        let dir = csproj_path.parent().unwrap_or(Path::new("."));
+        let dir = csproj_path.parent().unwrap_or_else(|| Path::new("."));
 
         Ok(Some(Package {
             name,

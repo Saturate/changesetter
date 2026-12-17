@@ -277,11 +277,12 @@ fn is_other_level_version_heading(line: &str) -> bool {
             (label, after)
         }
         None => {
+            let whole = rest.len();
             let end = [rest.find(" ("), rest.find(" - ")]
                 .into_iter()
                 .flatten()
                 .min()
-                .unwrap_or(rest.len());
+                .unwrap_or(whole);
             rest.split_at(end)
         }
     };
