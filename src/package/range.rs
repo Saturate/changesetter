@@ -249,7 +249,7 @@ fn comparator_set(range: &str, flavor: Flavor) -> Option<Vec<Comparator>> {
 /// `>= 1.0.0` written with a space is one comparator, not two tokens.
 fn join_ops<'a>(tokens: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let mut pending = String::new();
+    let mut pending = String::default();
     for token in tokens {
         if matches!(token, ">=" | "<=" | ">" | "<" | "=" | "^" | "~") {
             pending.push_str(token);
@@ -264,73 +264,75 @@ fn join_ops<'a>(tokens: impl Iterator<Item = &'a str>) -> Vec<String> {
 fn desugar(token: &str, flavor: Flavor) -> Option<Vec<Comparator>> {
     let (op, rest) = split_op(token);
     let p = partial(rest)?;
-    let floor = p.floor();
-    let gte = |v: Version| Comparator {
-        op: Op::Gte,
-        version: v,
-    };
-    let lt = |v: Version| Comparator {
-        op: Op::Lt,
-        version: v,
-    };
     let op = match (op, flavor) {
         ("", Flavor::Cargo) if !p.wildcard => "^",
         ("", _) => "=",
         (op, _) => op,
     };
-    let nothing = || vec![lt(Version::new(0, 0, 0))];
+    let floor = p.floor();
     Some(match op {
-        "^" => {
-            let upper = match (p.major, p.minor, p.patch) {
-                (Some(0), Some(0), Some(patch)) => Version::new(0, 0, patch + 1),
-                (Some(0), Some(minor), _) => Version::new(0, minor + 1, 0),
-                (Some(major), _, _) => Version::new(major + 1, 0, 0),
-                (None, _, _) => return Some(vec![gte(Version::new(0, 0, 0))]),
-            };
-            vec![gte(floor), lt(upper)]
-        }
-        "~" => {
-            let upper = match (p.major, p.minor) {
-                (Some(major), Some(minor)) => Version::new(major, minor + 1, 0),
-                (Some(major), None) => Version::new(major + 1, 0, 0),
-                (None, _) => return Some(vec![gte(Version::new(0, 0, 0))]),
-            };
-            vec![gte(floor), lt(upper)]
-        }
-        "=" => {
-            if p.patch.is_some() && p.minor.is_some() && p.major.is_some() {
-                vec![Comparator {
-                    op: Op::Eq,
-                    version: floor,
-                }]
-            } else {
-                let mut set = vec![gte(floor)];
-                set.extend(upper_of(&p, false));
-                set
-            }
-        }
+        "^" => caret(&p, floor),
+        "~" => tilde(&p, floor),
+        "=" => exact(&p, floor),
         ">=" => vec![gte(floor)],
-        ">" | "<" if p.major.is_none() => nothing(),
-        ">" => match (p.major, p.minor, p.patch) {
-            (Some(_), Some(_), Some(_)) => vec![Comparator {
-                op: Op::Gt,
-                version: floor,
-            }],
-            _ => upper_of(&p, false)
-                .into_iter()
-                .map(|c| gte(c.version))
-                .collect(),
-        },
+        ">" | "<" if p.major.is_none() => vec![lt(Version::new(0, 0, 0))],
+        ">" if is_full(&p) => vec![cmp(Op::Gt, floor)],
+        ">" => upper_of(&p, false)
+            .into_iter()
+            .map(|c| gte(c.version))
+            .collect(),
         "<" => vec![lt(floor)],
-        "<=" => match (p.major, p.minor, p.patch) {
-            (Some(_), Some(_), Some(_)) => vec![Comparator {
-                op: Op::Lte,
-                version: floor,
-            }],
-            _ => upper_of(&p, false),
-        },
+        "<=" if is_full(&p) => vec![cmp(Op::Lte, floor)],
+        "<=" => upper_of(&p, false),
         _ => return None,
     })
+}
+
+fn cmp(op: Op, version: Version) -> Comparator {
+    Comparator { op, version }
+}
+
+fn gte(version: Version) -> Comparator {
+    cmp(Op::Gte, version)
+}
+
+fn lt(version: Version) -> Comparator {
+    cmp(Op::Lt, version)
+}
+
+fn is_full(p: &Partial) -> bool {
+    p.major.is_some() && p.minor.is_some() && p.patch.is_some()
+}
+
+/// `^1.2.3` allows changes that keep the left-most non-zero part.
+fn caret(p: &Partial, floor: Version) -> Vec<Comparator> {
+    let upper = match (p.major, p.minor, p.patch) {
+        (Some(0), Some(0), Some(patch)) => Version::new(0, 0, patch + 1),
+        (Some(0), Some(minor), _) => Version::new(0, minor + 1, 0),
+        (Some(major), _, _) => Version::new(major + 1, 0, 0),
+        (None, _, _) => return vec![gte(Version::new(0, 0, 0))],
+    };
+    vec![gte(floor), lt(upper)]
+}
+
+/// `~1.2.3` allows patch changes, `~1` minor ones.
+fn tilde(p: &Partial, floor: Version) -> Vec<Comparator> {
+    let upper = match (p.major, p.minor) {
+        (Some(major), Some(minor)) => Version::new(major, minor + 1, 0),
+        (Some(major), None) => Version::new(major + 1, 0, 0),
+        (None, _) => return vec![gte(Version::new(0, 0, 0))],
+    };
+    vec![gte(floor), lt(upper)]
+}
+
+/// `=1.2.3` is that version; `=1.2` is every `1.2.x`.
+fn exact(p: &Partial, floor: Version) -> Vec<Comparator> {
+    if is_full(p) {
+        return vec![cmp(Op::Eq, floor)];
+    }
+    let mut set = vec![gte(floor)];
+    set.extend(upper_of(p, false));
+    set
 }
 
 /// The exclusive upper bound a partial version implies: `1.2` stops before
