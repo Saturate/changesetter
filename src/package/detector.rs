@@ -343,7 +343,7 @@ fn find_via_git(repo_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
             .unwrap_or_default();
 
         if is_manifest(filename) {
-            let dir = Path::new(line).parent().unwrap_or(Path::new(""));
+            let dir = Path::new(line).parent().unwrap_or_else(|| Path::new(""));
             let full = repo_root.join(dir);
             if seen.insert(full.clone()) {
                 dirs.push(full);

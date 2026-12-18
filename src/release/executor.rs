@@ -58,18 +58,15 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
 
     let packages = crate::package::detector::detect_packages(repo_root, &config)?;
     let is_monorepo = packages.len() > 1;
-    let changeset_dir_for_pre = changeset_dir.clone();
-    let pre_state = crate::release::pre::read_pre_state(&changeset_dir_for_pre);
-    let pre_ref = if opts.snapshot.is_some() {
-        None
-    } else {
-        pre_state.as_ref()
-    };
-    let mut release_plan = plan::assemble(&changesets, &packages, &config, pre_ref);
-    plan::check(repo_root, &release_plan, &changesets, &packages, &config)?;
-    for warning in release_plan.breaking_warnings() {
-        eprintln!("{warning}");
-    }
+    let pre_state = crate::release::pre::read_pre_state(&changeset_dir);
+    let mut release_plan = plan_release(
+        repo_root,
+        &config,
+        &changesets,
+        &packages,
+        pre_state.as_ref(),
+        opts,
+    )?;
 
     if release_plan.releases.is_empty() && release_plan.none_entries.is_empty() {
         consume_empty_changesets(repo_root, &changesets, &release_plan, &config, opts)?;
@@ -100,20 +97,6 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         });
     }
 
-    if !opts.no_commit && !crate::git::is_working_tree_clean(repo_root)? {
-        anyhow::bail!(ChangesetterError::DirtyWorkingTree);
-    }
-
-    if let Some(tag) = &opts.snapshot {
-        apply_snapshot(repo_root, &release_plan, tag, &packages)?;
-        return Ok(ExecuteResult {
-            plan: release_plan,
-            date,
-            is_monorepo,
-            config,
-        });
-    }
-
     let inputs = WriteInputs {
         packages: &packages,
         changesets: &changesets,
@@ -121,13 +104,7 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         date: &date,
         is_monorepo,
     };
-    if opts.no_commit {
-        write_release(repo_root, &mut release_plan, &config, &inputs, opts)?;
-    } else {
-        restoring_on_error(repo_root, || {
-            write_release(repo_root, &mut release_plan, &config, &inputs, opts)
-        })?;
-    }
+    write_or_snapshot(repo_root, &mut release_plan, &config, &inputs, opts)?;
 
     Ok(ExecuteResult {
         plan: release_plan,
@@ -135,6 +112,49 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         is_monorepo,
         config,
     })
+}
+
+fn plan_release(
+    repo_root: &Path,
+    config: &Config,
+    changesets: &[crate::changeset::types::Changeset],
+    packages: &[crate::package::types::Package],
+    pre_state: Option<&crate::release::pre::PreState>,
+    opts: &ExecuteOptions,
+) -> anyhow::Result<ReleasePlan> {
+    let pre_ref = if opts.snapshot.is_some() {
+        None
+    } else {
+        pre_state
+    };
+    let release_plan = plan::assemble(changesets, packages, config, pre_ref);
+    plan::check(repo_root, &release_plan, changesets, packages, config)?;
+    for warning in release_plan.breaking_warnings() {
+        eprintln!("{warning}");
+    }
+    Ok(release_plan)
+}
+
+fn write_or_snapshot(
+    repo_root: &Path,
+    release_plan: &mut ReleasePlan,
+    config: &Config,
+    inputs: &WriteInputs,
+    opts: &ExecuteOptions,
+) -> anyhow::Result<()> {
+    if !opts.no_commit && !crate::git::is_working_tree_clean(repo_root)? {
+        anyhow::bail!(ChangesetterError::DirtyWorkingTree);
+    }
+    if let Some(tag) = &opts.snapshot {
+        return apply_snapshot(repo_root, release_plan, tag, inputs.packages);
+    }
+    if opts.no_commit {
+        write_release(repo_root, release_plan, config, inputs, opts)
+    } else {
+        restoring_on_error(repo_root, || {
+            write_release(repo_root, release_plan, config, inputs, opts)
+        })
+    }
 }
 
 /// What writing a release needs besides the plan and config.

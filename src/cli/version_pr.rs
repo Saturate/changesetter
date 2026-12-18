@@ -5,7 +5,7 @@ use clap::{Args, ValueEnum};
 
 use crate::cli::tag::{self, TagArgs, TagResult};
 use crate::config::{Config, Preset, TemplateSource};
-use crate::forge::{self, Forge, OpenPr, ReleaseInfo, VERSION_BRANCH};
+use crate::forge::{self, Forge, MergedPr, OpenPr, ReleaseInfo, VERSION_BRANCH};
 use crate::release::executor::{self, ExecuteOptions};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -197,62 +197,8 @@ pub fn run_with(
         .unwrap_or_else(|| "HEAD".to_string());
     let commit = tag::resolve_commit(repo_root, rev.trim())?;
 
-    let merged = match forge.merged_version_pr(&commit)? {
-        Some(pr) => {
-            eprintln!("{commit} is the merge of version PR #{}, tagging", pr.id);
-            Some(pr)
-        }
-        None => {
-            eprintln!("{commit} is not a version PR merge");
-            let pr = forge.recover_merged_version_pr(&commit)?;
-            if let Some(pr) = &pr {
-                eprintln!(
-                    "Checking that version PR #{} ({}) was fully released",
-                    pr.id, pr.commit
-                );
-            }
-            pr
-        }
-    };
-    if let Some(pr) = merged {
-        outcome.merged_pr = Some(pr.id);
-        outcome.commit = Some(pr.commit.clone());
-        outcome.recovered = pr.commit != commit;
-        ensure_commit(repo_root, &pr.commit, &args.remote)?;
-        let since = merge_target(
-            repo_root,
-            &pr.commit,
-            pr.target_commit.as_deref(),
-            &args.remote,
-        )?;
-        outcome.tags = tag_commit(repo_root, &pr.commit, &since, &args.remote)?;
-        if outcome.tags.is_empty() {
-            eprintln!("No package with a tag changed version in this merge");
-        }
-        if matches!(args.provider, Provider::Github) && !args.no_github_release {
-            for t in &outcome.tags {
-                let url = forge.publish_release(&ReleaseInfo {
-                    tag: t.tag.clone(),
-                    title: if t.name.is_empty() {
-                        format!("v{}", t.version)
-                    } else {
-                        format!("{} v{}", t.name, t.version)
-                    },
-                    notes: t
-                        .notes
-                        .clone()
-                        .unwrap_or_else(|| format!("Release {}", t.version)),
-                    prerelease: t.version.contains('-'),
-                    draft: args.draft,
-                    commit: pr.commit.clone(),
-                })?;
-                match &url {
-                    Some(url) => eprintln!("Created GitHub Release {} ({url})", t.tag),
-                    None => eprintln!("GitHub Release {} already exists", t.tag),
-                }
-                outcome.github_releases.push((t.tag.clone(), url));
-            }
-        }
+    if let Some(pr) = find_merged_pr(forge, &commit)? {
+        release_merged(repo_root, args, forge, &pr, &commit, &mut outcome)?;
     }
 
     // From HEAD, which the bump runs on, not the working tree: a changeset
@@ -265,19 +211,96 @@ pub fn run_with(
     }
 
     let body = push_version_branch(repo_root, &args.remote, args.provider.forge(), forge)?;
-    outcome.version_pr = Some(match forge.open_version_pr()? {
-        Some(pr) => {
-            forge.update_version_pr(&pr, &body)?;
-            eprintln!("Updated version PR #{}", pr.id);
-            (pr, false)
-        }
-        None => {
-            let pr = forge.create_version_pr(&args.title, &body)?;
-            eprintln!("Created version PR #{}", pr.id);
-            (pr, true)
-        }
-    });
+    outcome.version_pr = Some(upsert_version_pr(forge, &args.title, &body)?);
     Ok(outcome)
+}
+
+fn find_merged_pr(forge: &dyn Forge, commit: &str) -> anyhow::Result<Option<MergedPr>> {
+    if let Some(pr) = forge.merged_version_pr(commit)? {
+        eprintln!("{commit} is the merge of version PR #{}, tagging", pr.id);
+        return Ok(Some(pr));
+    }
+    eprintln!("{commit} is not a version PR merge");
+    let pr = forge.recover_merged_version_pr(commit)?;
+    if let Some(pr) = &pr {
+        eprintln!(
+            "Checking that version PR #{} ({}) was fully released",
+            pr.id, pr.commit
+        );
+    }
+    Ok(pr)
+}
+
+fn release_merged(
+    repo_root: &Path,
+    args: &VersionPrArgs,
+    forge: &dyn Forge,
+    pr: &MergedPr,
+    commit: &str,
+    outcome: &mut Outcome,
+) -> anyhow::Result<()> {
+    outcome.merged_pr = Some(pr.id);
+    outcome.commit = Some(pr.commit.clone());
+    outcome.recovered = pr.commit != commit;
+    ensure_commit(repo_root, &pr.commit, &args.remote)?;
+    let since = merge_target(
+        repo_root,
+        &pr.commit,
+        pr.target_commit.as_deref(),
+        &args.remote,
+    )?;
+    outcome.tags = tag_commit(repo_root, &pr.commit, &since, &args.remote)?;
+    if outcome.tags.is_empty() {
+        eprintln!("No package with a tag changed version in this merge");
+    }
+    if matches!(args.provider, Provider::Github) && !args.no_github_release {
+        outcome.github_releases =
+            publish_github_releases(forge, &outcome.tags, &pr.commit, args.draft)?;
+    }
+    Ok(())
+}
+
+fn publish_github_releases(
+    forge: &dyn Forge,
+    tags: &[TagResult],
+    commit: &str,
+    draft: bool,
+) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    let mut releases = Vec::new();
+    for t in tags {
+        let url = forge.publish_release(&ReleaseInfo {
+            tag: t.tag.clone(),
+            title: if t.name.is_empty() {
+                format!("v{}", t.version)
+            } else {
+                format!("{} v{}", t.name, t.version)
+            },
+            notes: t
+                .notes
+                .clone()
+                .unwrap_or_else(|| format!("Release {}", t.version)),
+            prerelease: t.version.contains('-'),
+            draft,
+            commit: commit.to_string(),
+        })?;
+        match &url {
+            Some(url) => eprintln!("Created GitHub Release {} ({url})", t.tag),
+            None => eprintln!("GitHub Release {} already exists", t.tag),
+        }
+        releases.push((t.tag.clone(), url));
+    }
+    Ok(releases)
+}
+
+fn upsert_version_pr(forge: &dyn Forge, title: &str, body: &str) -> anyhow::Result<(OpenPr, bool)> {
+    if let Some(pr) = forge.open_version_pr()? {
+        forge.update_version_pr(&pr, body)?;
+        eprintln!("Updated version PR #{}", pr.id);
+        return Ok((pr, false));
+    }
+    let pr = forge.create_version_pr(title, body)?;
+    eprintln!("Created version PR #{}", pr.id);
+    Ok((pr, true))
 }
 
 /// Why this CI build isn't one of the base branch's own, if it isn't.

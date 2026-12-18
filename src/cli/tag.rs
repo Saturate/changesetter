@@ -92,11 +92,68 @@ pub fn run_in(repo_root: &Path, args: &TagArgs) -> anyhow::Result<Vec<TagResult>
         None => None,
     };
 
-    let candidates: Vec<Candidate> = packages
+    let candidates = candidates(
+        repo_root,
+        &config,
+        &packages,
+        previous.as_ref(),
+        is_monorepo,
+    );
+    ensure_unique_tags(&candidates)?;
+
+    let tag_names: Vec<&str> = candidates.iter().map(|c| c.tag.as_str()).collect();
+    let existing = if args.push {
+        remote_tag_commits(repo_root, &args.remote, &tag_names)?
+    } else {
+        local_tag_commits(repo_root, &tag_names)?
+    };
+    let location = if args.push {
+        args.remote.as_str()
+    } else {
+        "this repository"
+    };
+    let results = classify(candidates, &existing, &head, previous.is_some(), location)?;
+
+    let created: Vec<&TagResult> = results.iter().filter(|r| r.created).collect();
+    if args.dry_run {
+        for r in &created {
+            eprintln!("Would tag {}", r.tag);
+        }
+        return Ok(results);
+    }
+
+    for r in &created {
+        let message = tag_message(&config, is_monorepo, r);
+        // -f in push mode: a local tag left by an earlier run that never got
+        // pushed isn't on the remote, so it's replaced rather than trusted.
+        create_tag(repo_root, &r.tag, &head, message.as_deref(), args.push)?;
+        eprintln!("Tagged {}", r.tag);
+    }
+
+    if args.push && !created.is_empty() {
+        let refs: Vec<String> = created
+            .iter()
+            .map(|r| format!("refs/tags/{}", r.tag))
+            .collect();
+        push_tags(repo_root, &args.remote, &refs)?;
+        eprintln!("Pushed {} tag(s) to {}", created.len(), args.remote);
+    }
+
+    Ok(results)
+}
+
+fn candidates(
+    repo_root: &Path,
+    config: &Config,
+    packages: &[crate::package::Package],
+    previous: Option<&BTreeMap<String, String>>,
+    is_monorepo: bool,
+) -> Vec<Candidate> {
+    packages
         .iter()
         .filter_map(|p| {
             let version = p.version.to_string();
-            if let Some(prev) = &previous
+            if let Some(prev) = previous
                 && prev.get(&p.name) == Some(&version)
             {
                 return None;
@@ -117,13 +174,15 @@ pub fn run_in(repo_root: &Path, args: &TagArgs) -> anyhow::Result<Vec<TagResult>
                 shared_changelog: is_monorepo && !config.changelog.per_package,
             })
         })
-        .collect();
+        .collect()
+}
 
-    // Two packages formatting to one tag (`format = "v{version}"` on
-    // packages released in lockstep) would tag one and then fail, or
-    // overwrite one with the other, so neither is tagged.
+// Two packages formatting to one tag (`format = "v{version}"` on
+// packages released in lockstep) would tag one and then fail, or
+// overwrite one with the other, so neither is tagged.
+fn ensure_unique_tags(candidates: &[Candidate]) -> anyhow::Result<()> {
     let mut by_tag: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for c in &candidates {
+    for c in candidates {
         by_tag.entry(&c.tag).or_default().push(&c.name);
     }
     let clashes: Vec<String> = by_tag
@@ -137,48 +196,43 @@ pub fn run_in(repo_root: &Path, args: &TagArgs) -> anyhow::Result<Vec<TagResult>
             clashes.join("; ")
         );
     }
+    Ok(())
+}
 
-    let tag_names: Vec<&str> = candidates.iter().map(|c| c.tag.as_str()).collect();
-    let existing = if args.push {
-        remote_tag_commits(repo_root, &args.remote, &tag_names)?
-    } else {
-        local_tag_commits(repo_root, &tag_names)?
-    };
-    let location = if args.push {
-        args.remote.as_str()
-    } else {
-        "this repository"
-    };
-
+fn classify(
+    candidates: Vec<Candidate>,
+    existing: &BTreeMap<String, String>,
+    head: &str,
+    since: bool,
+    location: &str,
+) -> anyhow::Result<Vec<TagResult>> {
     let mut results = Vec::new();
     let mut collisions = Vec::new();
     for c in candidates {
-        match existing.get(&c.tag) {
-            Some(commit) if *commit == head => {
+        let created = match existing.get(&c.tag) {
+            Some(commit) if commit == head => {
                 eprintln!("{} already exists at {head}", c.tag);
-                results.push(TagResult {
-                    notes: notes_for(&c),
-                    name: c.name,
-                    version: c.version,
-                    tag: c.tag,
-                    created: false,
-                });
+                false
             }
             // Without --since every package is a candidate, and an older
             // release's tag sitting on an older commit is the normal case.
-            Some(_) if previous.is_none() => {}
-            Some(commit) => collisions.push(format!(
-                "tag {} already exists on {location} at {commit}, not at {head}",
-                c.tag
-            )),
-            None => results.push(TagResult {
-                notes: notes_for(&c),
-                name: c.name,
-                version: c.version,
-                tag: c.tag,
-                created: true,
-            }),
-        }
+            Some(_) if !since => continue,
+            Some(commit) => {
+                collisions.push(format!(
+                    "tag {} already exists on {location} at {commit}, not at {head}",
+                    c.tag
+                ));
+                continue;
+            }
+            None => true,
+        };
+        results.push(TagResult {
+            notes: notes_for(&c),
+            name: c.name,
+            version: c.version,
+            tag: c.tag,
+            created,
+        });
     }
 
     // Another commit already shipped as this version. Tagging the rest would
@@ -189,44 +243,21 @@ pub fn run_in(repo_root: &Path, args: &TagArgs) -> anyhow::Result<Vec<TagResult>
             collisions.join("; ")
         );
     }
-
-    let created: Vec<&TagResult> = results.iter().filter(|r| r.created).collect();
-    if args.dry_run {
-        for r in &created {
-            eprintln!("Would tag {}", r.tag);
-        }
-        return Ok(results);
-    }
-
-    for r in &created {
-        // The version's changelog section, as `release` writes into its tags.
-        let message = if config.release.tag_annotated {
-            Some(r.notes.clone().unwrap_or_else(|| {
-                if is_monorepo && !r.name.is_empty() {
-                    format!("Release {}@{}", r.name, r.version)
-                } else {
-                    format!("Release {}", r.version)
-                }
-            }))
-        } else {
-            None
-        };
-        // -f in push mode: a local tag left by an earlier run that never got
-        // pushed isn't on the remote, so it's replaced rather than trusted.
-        create_tag(repo_root, &r.tag, &head, message.as_deref(), args.push)?;
-        eprintln!("Tagged {}", r.tag);
-    }
-
-    if args.push && !created.is_empty() {
-        let refs: Vec<String> = created
-            .iter()
-            .map(|r| format!("refs/tags/{}", r.tag))
-            .collect();
-        push_tags(repo_root, &args.remote, &refs)?;
-        eprintln!("Pushed {} tag(s) to {}", created.len(), args.remote);
-    }
-
     Ok(results)
+}
+
+/// The version's changelog section, as `release` writes into its tags.
+fn tag_message(config: &Config, is_monorepo: bool, r: &TagResult) -> Option<String> {
+    if !config.release.tag_annotated {
+        return None;
+    }
+    Some(r.notes.clone().unwrap_or_else(|| {
+        if is_monorepo && !r.name.is_empty() {
+            format!("Release {}@{}", r.name, r.version)
+        } else {
+            format!("Release {}", r.version)
+        }
+    }))
 }
 
 /// Tags missing for the versions that changed between `rev` and HEAD, as
