@@ -125,6 +125,8 @@ Read keys by name and ignore ones you don't know. Human-readable output (without
 
 Bump versions in manifest files and update changelogs. Does not create git tags.
 
+A changeset or a `[groups]` entry naming a package that isn't detected stops it, and `status`, with the error `check` gives, before any file is written.
+
 | Flag | Description |
 |---|---|
 | `--dry-run` | Show what would change, modify nothing |

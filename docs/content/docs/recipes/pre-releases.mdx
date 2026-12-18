@@ -37,6 +37,8 @@ changesetter release
 
 Each release in pre mode increments the counter: `0.6.0-rc.0`, `0.6.0-rc.1`, `0.6.0-rc.2`.
 
+A pre-release already carries the bump that produced it, so later changesets of the same or a lower level only move the counter: after `0.6.0-rc.0`, a patch gives `0.6.0-rc.1`, not `0.6.1-rc.1`. A higher level moves the base: `1.0.1-beta.1` plus a minor gives `1.1.0-beta.2`, plus a major `2.0.0-beta.2`.
+
 Changesets are consumed normally (deleted after release).
 
 ### Go stable
@@ -46,7 +48,9 @@ changesetter pre exit
 changesetter release
 ```
 
-After exiting pre mode, the next release strips the pre-release suffix. `0.6.0-rc.2` becomes `0.6.0`.
+After exiting pre mode, the next release strips the pre-release suffix. `0.6.0-rc.2` becomes `0.6.0` for a patch or minor changeset, and `1.0.0` for a major one. The same holds outside pre mode: a patch to `2.0.0-rc.1` releases `2.0.0`.
+
+That release also takes every package still on a pre-release from this pre mode to its stable version, even with no changeset for it, such as a dependent a cascade moved to a pre-release. With nothing else pending, `changesetter release` after `pre exit` does only that.
 
 ### Switch tags
 

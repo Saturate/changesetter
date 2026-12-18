@@ -1750,6 +1750,141 @@ fn pre_release_cycle() {
     );
 }
 
+fn release_with(dir: &Path, name: &str, frontmatter: &str) -> Version {
+    std::fs::write(
+        dir.join(".changeset").join(format!("{name}.md")),
+        format!("---\n{frontmatter}\n---\n\n{name}\n"),
+    )
+    .unwrap();
+    changesetter::cli::release::run_in(
+        dir,
+        &ReleaseArgs {
+            dry_run: false,
+            no_commit: true,
+            output: None,
+        },
+    )
+    .unwrap();
+    NpmAdapter.read_version(dir).unwrap()
+}
+
+#[test]
+fn pre_releases_keep_their_base_version_and_exit_without_another_bump() {
+    let dir = setup_npm_repo();
+    let pre_cmd = |command| {
+        changesetter::cli::pre::run_in(dir.path(), &PreArgs { command }).unwrap();
+    };
+    pre_cmd(PreCommand::Enter {
+        tag: "beta".to_string(),
+    });
+
+    let patch = "my-app: patch";
+    assert_eq!(
+        release_with(dir.path(), "one", patch).to_string(),
+        "1.0.1-beta.0"
+    );
+    assert_eq!(
+        release_with(dir.path(), "two", patch).to_string(),
+        "1.0.1-beta.1"
+    );
+    assert_eq!(
+        release_with(dir.path(), "three", "my-app: minor").to_string(),
+        "1.1.0-beta.2"
+    );
+    pre_cmd(PreCommand::Exit);
+    assert_eq!(release_with(dir.path(), "four", patch).to_string(), "1.1.0");
+    assert_eq!(release_with(dir.path(), "five", patch).to_string(), "1.1.1");
+}
+
+fn two_npm_packages(config: &str) -> tempfile::TempDir {
+    let dir = setup_repo();
+    for name in ["a", "b"] {
+        std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        std::fs::write(
+            dir.path().join(name).join("package.json"),
+            format!("{{\n  \"name\": \"{name}\",\n  \"version\": \"1.0.0\"\n}}\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(dir.path().join("changesetter.toml"), config).unwrap();
+    git_add_commit(dir.path(), "add packages");
+    dir
+}
+
+fn assert_nothing_written(dir: &Path) {
+    for name in ["a", "b"] {
+        assert_eq!(
+            NpmAdapter.read_version(&dir.join(name)).unwrap(),
+            Version::new(1, 0, 0),
+            "{name} was rewritten"
+        );
+    }
+}
+
+#[test]
+fn unknown_package_in_changeset_fails_before_any_manifest_is_written() {
+    let dir = two_npm_packages("");
+    let changeset_dir = dir.path().join(".changeset");
+    std::fs::create_dir_all(&changeset_dir).unwrap();
+    std::fs::write(
+        changeset_dir.join("typo.md"),
+        "---\na: patch\nb: patch\nnope: patch\n---\n\nTypo\n",
+    )
+    .unwrap();
+
+    for dry_run in [true, false] {
+        let err = changesetter::cli::release::run_in(
+            dir.path(),
+            &ReleaseArgs {
+                dry_run,
+                no_commit: true,
+                output: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "unknown package \"nope\" in changeset .changeset/typo.md"
+        );
+    }
+    assert_nothing_written(dir.path());
+    assert!(changeset_dir.join("typo.md").exists());
+
+    let err = changesetter::cli::status::run_in(dir.path()).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown package \"nope\""),
+        "{err}"
+    );
+    let err = changesetter::cli::status::json_status(dir.path()).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown package \"nope\""),
+        "{err}"
+    );
+}
+
+#[test]
+fn unknown_fixed_group_member_fails_before_any_manifest_is_written() {
+    let dir = two_npm_packages("[groups.core]\nfixed = [\"a\", \"b\", \"nope\"]\n");
+    let changeset_dir = dir.path().join(".changeset");
+    std::fs::create_dir_all(&changeset_dir).unwrap();
+    std::fs::write(changeset_dir.join("fix.md"), "---\na: patch\n---\n\nFix\n").unwrap();
+
+    let err = changesetter::cli::release::run_in(
+        dir.path(),
+        &ReleaseArgs {
+            dry_run: false,
+            no_commit: true,
+            output: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "unknown package \"nope\" in [groups.core] in changesetter.toml"
+    );
+    assert_nothing_written(dir.path());
+}
+
 // ---------- Dependency cascading ----------
 
 #[test]
@@ -2015,6 +2150,26 @@ fn rust_and_release_notes_agree_on_section_ends() {
         ("[docs]: https://x", false),
         (" [1.0.0]: https://x", false),
         ("[1.0.0]:https://x", false),
+        // Other tools write releases at other levels, like standard-version's
+        // patch releases at `###`. Level 4 and below are changeset headings.
+        (
+            "### [1.0.1](https://x/compare/v1.0.0...v1.0.1) (2024-01-02)",
+            true,
+        ),
+        ("### [1.0.1]", true),
+        ("### 1.0.1", true),
+        ("### v1.0.1 - 2024-01-02", true),
+        ("### 1.0.1, 2.0.0 - 2024-01-02", true),
+        ("### 1.0.1 - d", false),
+        ("### 1.0.1 (2024-01-02)", true),
+        ("# 1.0.1", true),
+        ("# [1.0.1](https://x)", true),
+        ("### 1.0.0 migration notes", false),
+        ("### 1.0.0 - migration notes", false),
+        ("### [1.0.0] notes", false),
+        ("### Bug Fixes", false),
+        ("#### 1.0.1", false),
+        ("#### [1.0.1](https://x) (2024-01-02)", false),
     ] {
         let changelog = format!("## 0.2.0 - d\n\n- a\n\n{line}\n\n- b\n");
         let awk_ends = release_notes("0.2.0", &changelog) == "- a\n\n";
@@ -2025,6 +2180,51 @@ fn rust_and_release_notes_agree_on_section_ends() {
             "Rust on {line:?}"
         );
     }
+}
+
+#[test]
+fn a_shared_workspace_version_moves_the_ranges_pinning_its_members() {
+    let dir = setup_repo();
+    let root = dir.path();
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion.workspace = true\n\n[dependencies]\ncore-lib.workspace = true\n\n[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"0.2.0\"\n\n[workspace.dependencies]\ncore-lib = { path = \"crates/core\", version = \"0.2.0\" }\n",
+        ),
+        (
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"core-lib\"\nversion.workspace = true\n",
+        ),
+        (
+            "crates/cli/Cargo.toml",
+            "[package]\nname = \"cli\"\nversion.workspace = true\n\n[dependencies]\ncore-lib = { path = \"../core\", version = \"0.2\" }\n",
+        ),
+        (
+            "tools/gen/Cargo.toml",
+            "[package]\nname = \"gen\"\nversion = \"1.0.0\"\n\n[dependencies]\ncore-lib = { path = \"../../crates/core\", version = \"0.2.0\" }\n",
+        ),
+    ];
+    for (path, content) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    write_changeset(root, "a", "---\napp: minor\n---\n\nA change\n");
+    git_add_commit(root, "setup");
+
+    release_no_commit(root);
+
+    let root_toml = read(&root.join("Cargo.toml"));
+    assert!(root_toml.contains("version = \"0.3.0\"\n"), "{root_toml}");
+    assert!(
+        root_toml.contains("core-lib = { path = \"crates/core\", version = \"0.3.0\" }"),
+        "{root_toml}"
+    );
+    let cli = read(&root.join("crates/cli/Cargo.toml"));
+    assert!(cli.contains("version = \"0.3.0\" }"), "{cli}");
+    let tool = read(&root.join("tools/gen/Cargo.toml"));
+    assert!(tool.contains("version = \"0.3.0\" }"), "{tool}");
+    assert!(tool.contains("version = \"1.0.1\"\n"), "{tool}");
 }
 
 #[test]

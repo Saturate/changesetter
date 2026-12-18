@@ -258,7 +258,8 @@ pub fn run_with(
     // From HEAD, which the bump runs on, not the working tree: a changeset
     // that's only in the checkout would open a version PR that bumps nothing.
     let config = Config::load(repo_root)?;
-    if !has_committed_changesets(repo_root, config.changeset_dir_relative())? {
+    let dir = config.changeset_dir_relative();
+    if !has_committed_changesets(repo_root, dir)? && !has_committed_pre_exit(repo_root, dir)? {
         eprintln!("No pending changesets, no version PR to update");
         return Ok(outcome);
     }
@@ -300,6 +301,19 @@ fn has_committed_changesets(repo_root: &Path, changeset_dir: &str) -> anyhow::Re
         let name = path.rsplit('/').next().unwrap_or(path);
         name.ends_with(".md") && name != "README.md"
     }))
+}
+
+/// Whether HEAD leaves pre mode, which releases the packages still on a
+/// pre-release even with no changeset pending.
+fn has_committed_pre_exit(repo_root: &Path, changeset_dir: &str) -> anyhow::Result<bool> {
+    let spec = format!("HEAD:{changeset_dir}/pre.json");
+    let Some(content) = crate::git::run_git(repo_root, &["show", &spec])? else {
+        return Ok(false);
+    };
+    Ok(
+        serde_json::from_str::<crate::release::pre::PreState>(&content)
+            .is_ok_and(|state| state.mode == "exit"),
+    )
 }
 
 /// Fetches a commit a shallow checkout doesn't have, with its parent, which
@@ -847,6 +861,24 @@ mod tests {
         assert!(!refs.contains(VERSION_BRANCH), "{refs}");
         assert_eq!(*forge.calls.borrow(), [format!("merged {}", r.head)]);
         assert_eq!(out.to_json()["version_pr"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_pending_pre_exit_opens_the_version_pr_without_changesets() {
+        let r = repo(false);
+        pkg(&r.work, "packages/ui", "@d/ui", "0.2.0-beta.0", "");
+        std::fs::write(
+            r.work.join(".changeset/pre.json"),
+            r#"{"mode":"exit","tag":"beta","packages_released":{"@d/ui":1}}"#,
+        )
+        .unwrap();
+        sh(&r.work, &["add", "-A"]);
+        sh(&r.work, &["commit", "-q", "-m", "pre exit"]);
+        let forge = FakeForge::default();
+        let out = run_with(&r.work, &args(), &forge).unwrap();
+        assert!(out.version_pr.is_some());
+        let body = &forge.bodies.borrow()[0];
+        assert!(body.contains("0.2.0-beta.0 → 0.2.0"), "{body}");
     }
 
     #[test]
