@@ -1,5 +1,93 @@
 # Changelog
 
+## 0.16.0, 0.2.2, 0.2.2 - 2026-12-18
+
+### changesetter
+
+The release action's direct mode deletes local tags origin doesn't have before releasing, and a re-run after its push landed reports the landed release instead of failing, so the GitHub Releases and publish steps run. `tag --output json` lists each tag's changelog section
+
+The release action's version-PR mode takes a `base` input, the repository's default branch unless set, and does nothing on runs for any other branch, such as a `workflow_dispatch` on a feature branch or a merge queue run. A workflow that releases from another branch, such as a release branch, must now set `base` to it.
+
+`version-pr` retries a request the Azure DevOps or GitHub API throttles with HTTP 429, twice at most, after the wait its `Retry-After` header names (capped at 60 seconds), instead of failing the build on the first one.
+
+`version-pr --provider azure` works with a personal access token in `SYSTEM_ACCESSTOKEN`: it's sent as Basic auth, which Azure DevOps requires for one, instead of as a bearer token. The pipeline's own access token is still sent as a bearer token.
+
+Changelog links work for repositories on Azure DevOps Server: any remote with `/_git/` in its path is read as Azure DevOps, so pull requests link to `…/_git/{repo}/pullrequest/12` and work items to `{collection}/_workitems/edit/77` instead of GitHub-style `/pull/12` and `/issues/77`. Server URLs with a port work too.
+
+On Azure DevOps, `version-pr` finds the open version PR by its target branch as well as its source branch, so a pipeline with another `--base` no longer updates a version PR into a different branch.
+
+On Azure DevOps, a build service that may not create the `changesetter:version` tag no longer fails to open the version PR: the tag is added after the PR is created, and a refusal only warns.
+
+On Azure DevOps, `version-pr` finishes the release of a version PR merge whose build was cancelled or failed: when the commit being built isn't a version PR merge, it takes the newest completed version PR into `--base` whose merge commit is in that commit's history, and creates the tags it's missing. Before, those versions stayed untagged.
+
+A root crate with `version.workspace = true` is released under its own name, with its version written to `[workspace.package]`, and ranges pinning the member crates that share that version move with it. A repo whose only package was a member crate now has two, so its tags become `name@vX.Y.Z`; add the root crate to `ignore` to keep `vX.Y.Z`. A member listed under `[[package]]` that inherits the workspace version is refused with an error instead of being dropped silently
+
+A dependency only cascades from a package of the same ecosystem, so an npm dependency named like a crate in the repo no longer bumps the npm package when the crate is released
+
+A release heading another tool wrote at level 1 or 3, such as standard-version's `### [1.0.1](...)` patch releases, now gets new changelog sections above it and ends the notes above it in tag messages and release notes; `pre.json` ends with a newline
+
+A changeset saved with a UTF-8 byte order mark is read instead of failing with "missing opening ---", and one that lists a package twice is refused instead of using the last line
+
+.NET projects read and write `<Version>` only inside a `<PropertyGroup>` and outside XML comments, and a project without `<AssemblyName>` takes its name from `<PackageId>` before the file name
+
+Packages sharing a name are reported with a warning naming every manifest, and fail detection when a pending changeset, a group or a dependency uses the name, instead of the bump silently going to whichever was found first
+
+A Helm release bumps the chart's own `version:` instead of the first `version:` in the file, which could be a dependency's, and keeps its quotes, comment and line ending
+
+Version writes keep the rest of the manifest as it was: a comment after the version in `Cargo.toml` and `pyproject.toml`, Windows line endings in both and in `package.json`, and escapes such as `é` in `package.json`
+
+A release moves the version ranges dependents declare for the packages it bumps, keeping the operator and any `workspace:` prefix and moving both ends of a bounded range, so a major bump no longer leaves a release commit that fails `cargo build` or `pnpm install`. A bump that leaves a range always releases the dependent, `workspace:*` and its `^`/`~` forms count as the range they publish as, and `update_internal_dependencies = "minor"` now skips patches that stay in range instead of working like `"patch"`
+
+Packages under a folder with non-ASCII characters in its name are detected, and their untagged versions are reported.
+
+`peerDependencies` and `optionalDependencies` take part in dependency cascades like `dependencies`, while a `devDependencies` or Cargo `[dev-dependencies]` entry only has its range moved and no longer releases the dependent
+
+The release after `pre exit` takes every package still on a pre-release from that pre mode to its stable version, changeset or not, so dependents a cascade moved to a pre-release no longer stay on it
+
+A release in pre mode keeps the version a pre-release leads up to, so two patches give `1.0.1-beta.0` and `1.0.1-beta.1` rather than `1.0.2-beta.1`, and leaving pre mode or bumping a pre-release releases it (`2.0.0-rc.1` plus a patch is `2.0.0`)
+
+`release` commits and tags on a CI agent with no git identity, and a failed release commit (a signing key that is missing, a failing pre-commit hook) puts the changesets back, so rerunning releases them
+
+Tags with long changelog sections no longer fail on Windows: the tag message goes to git on stdin instead of the command line
+
+An HTML comment a changeset never closes is closed at the end of its entry, so it no longer hides the rest of the changelog and version PR description
+
+`version`, `release` and `status` stop on a changeset or group naming an unknown package before any manifest is written, with the error `check` gives, instead of bumping the other packages first and planning the unknown one from `0.0.0`
+
+A manifest with a version that isn't semver, such as `0.1`, `1.0.0+build` or `1.0.0rc1`, no longer stops every command: auto-detection skips it with a warning naming the file, or quietly when its package is in `ignore`, and only a `[[package]]` entry fails on it
+
+`release` warns about an untagged version again when the package sits under a path with non-ASCII characters
+
+`version-pr` opens the version PR after `pre exit` even when no changeset is pending, so the packages left on a pre-release get their stable release. When nothing is left on a pre-release, `version` still ends pre mode by removing `pre.json`, so the same empty exit isn't planned again on every run.
+
+A re-run of a version PR merge's release reports the merge's tags as released again, so publish steps that a failed run never reached run on the re-run
+
+`version-pr` and the release action's version-PR mode do nothing on a pull request build, or a build of a branch other than the one the version PR targets, instead of tagging and pushing the pull request's unmerged changesets into the version PR
+
+`version-pr` no longer fails on an agent that signs every commit but has no signing key: the throwaway version commit is never signed
+
+A range of work items like `AB#18-AB#19` links and counts both, not just the first. `AB#0`, and a number too large for a 64-bit integer, are no longer linked, so the links and the work items `version-pr` reads from text agree.
+
+The throwaway checkouts `tag`, `status` and `version-pr` make no longer download Git LFS files, so a CI checkout without LFS credentials or quota works
+
+A throwaway checkout left behind by a cancelled CI job no longer stays registered in the repository: the next run prunes it
+
+### changesetter-azure-pipelines
+
+The release task's direct mode deletes local tags origin doesn't have before releasing, so a tag left on a self-hosted agent by a run whose push failed no longer blocks every later release
+
+In version PR mode, a new `base` input (default `main`) names the branch the release task's version PR targets, for repositories on `master` or release branches.
+
+The release task's version-PR mode does nothing on a pull request validation build or a build of a branch other than main, which `pr: none` doesn't prevent when a branch policy queues the build
+
+### changesetter-release-task
+
+The release task's direct mode deletes local tags origin doesn't have before releasing, so a tag left on a self-hosted agent by a run whose push failed no longer blocks every later release
+
+In version PR mode, a new `base` input (default `main`) names the branch the release task's version PR targets, for repositories on `master` or release branches.
+
+The release task's version-PR mode does nothing on a pull request validation build or a build of a branch other than main, which `pr: none` doesn't prevent when a branch policy queues the build
+
 ## 0.15.1, 0.2.1, 0.2.1 - 2026-12-09
 
 ### changesetter
