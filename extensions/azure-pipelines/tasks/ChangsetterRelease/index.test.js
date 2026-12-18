@@ -11,13 +11,15 @@ const assert = require("assert");
 
 const taskPath = path.join(__dirname, "index.js");
 
-const state = { vars: {}, out: {}, warnings: [], result: null, calls: [], handler: null, binDir: "", versionPr: true };
+const state = { vars: {}, inputs: {}, out: {}, warnings: [], result: null, calls: [], handler: null, binDir: "", versionPr: true };
+// Shaped like System.AccessToken, a JWT, which the CLI sends as a bearer token.
+const JOB_TOKEN = "eyJ0eXAiOiJKV1QifQ.eyJzdWIiOiJidWlsZCJ9.c2ln";
 
 const tlStub = {
   getVariable: (k) => state.vars[k],
   setVariable: (k, v) => { state.out[k] = v; },
   warning: (m) => { state.warnings.push(m); console.log(`##[warning]${m}`); },
-  getInput: () => undefined,
+  getInput: (k) => state.inputs[k],
   getBoolInput: (k) => (k === "versionPr" ? state.versionPr : true),
   prependPath: () => {},
   setResult: (r, m) => { state.result = { r, m }; },
@@ -117,7 +119,7 @@ const versionPr = (sha, status = "completed", target) => ({
   ...(target ? { lastMergeTargetCommit: { commitId: target } } : {}),
 });
 
-function handlerFor(head, { merged, prStatus, openPr = null, queryData, target }) {
+function handlerFor(head, { merged, prStatus, openPr = null, queryData, target, completed = [] }) {
   return (call) => {
     if (call.url.includes("/pullrequestquery")) {
       assert.deepStrictEqual(call.body.queries, [{ type: "lastMergeCommit", items: [head] }]);
@@ -127,14 +129,22 @@ function handlerFor(head, { merged, prStatus, openPr = null, queryData, target }
     if (call.method === "GET" && call.url.includes("searchCriteria.status=active")) {
       return { status: 200, data: { value: openPr ? [openPr] : [] } };
     }
+    if (call.method === "GET" && call.url.includes("searchCriteria.status=completed")) {
+      return { status: 200, data: { value: completed } };
+    }
+    if (call.method === "GET" && call.url.includes("/diffs/commits?")) {
+      const merge = new URL(call.url).searchParams.get("baseVersion");
+      return { status: 200, data: { commonCommit: merge } };
+    }
     if (call.method === "POST" && call.url.includes("/pullrequests?")) return { status: 201, data: { pullRequestId: 8 } };
+    if (call.method === "POST" && call.url.includes("/labels?")) return { status: 200, data: { name: call.body.name } };
     if (call.method === "PATCH") return { status: 200, data: { pullRequestId: openPr.pullRequestId } };
     throw new Error(`unexpected call ${call.method} ${call.url}`);
   };
 }
 
 async function scenario(name, setup, check, binDir = path.dirname(REAL_CLI)) {
-  Object.assign(state, { vars: {}, out: {}, warnings: [], result: null, calls: [], handlerError: null, versionPr: true });
+  Object.assign(state, { vars: {}, inputs: {}, out: {}, warnings: [], result: null, calls: [], handlerError: null, versionPr: true });
   state.binDir = binDir;
   console.log(`\n=== ${name}`);
   const repo = setup();
@@ -143,7 +153,7 @@ async function scenario(name, setup, check, binDir = path.dirname(REAL_CLI)) {
     "System.CollectionUri": `http://127.0.0.1:${server.address().port}/org/`,
     "System.TeamProject": "proj",
     "Build.Repository.ID": "repo-id",
-    "System.AccessToken": "tok",
+    "System.AccessToken": JOB_TOKEN,
     "Build.SourceVersion": repo.head,
     ...repo.vars,
   };
@@ -181,9 +191,9 @@ const methods = () => state.calls.map((c) => `${c.method} ${new URL(c.url).pathn
     assert.strictEqual(state.out.released, "false");
     assert.strictEqual(remoteTags(r), "");
     assert.match(remoteBranches(r), /refs\/heads\/changesetter\/version-packages/);
-    assert.deepStrictEqual(methods(), ["POST pullrequestquery", "GET pullrequests", "POST pullrequests"]);
-    assert.ok(state.calls.every((c) => c.auth === "Bearer tok"));
-    const created = state.calls[2].body;
+    assert.deepStrictEqual(methods(), ["POST pullrequestquery", "GET pullrequests", "GET pullrequests", "POST pullrequests", "POST labels"]);
+    assert.ok(state.calls.every((c) => c.auth === `Bearer ${JOB_TOKEN}`));
+    const created = state.calls[3].body;
     assert.match(created.description, /^## demo 1\.1\.0 → 1\.2\.0\n\nLate change$/m);
     assert.ok(created.description.length <= 4000);
     assert.strictEqual(state.out.versionPrId, "8");
@@ -206,7 +216,61 @@ const methods = () => state.calls.map((c) => `${c.method} ${new URL(c.url).pathn
     assert.strictEqual(state.result.r, 0, state.result.m);
     assert.strictEqual(state.out.released, "false");
     assert.strictEqual(remoteTags(r), "");
-    assert.deepStrictEqual(methods(), ["POST pullrequestquery"]);
+    assert.deepStrictEqual(methods(), ["POST pullrequestquery", "GET pullrequests"]);
+  });
+
+  await scenario("base input: the version PR targets that branch", () => {
+    const r = makeRepo("base-built", { version: "1.1.0", changesets: ["feat-x"] });
+    state.handler = handlerFor(r.head, { merged: false });
+    state.inputs.base = "release/1.x";
+    return { ...r, vars: { "Build.SourceBranch": "refs/heads/release/1.x" } };
+  }, () => {
+    assert.strictEqual(state.result.r, 0, state.result.m);
+    const searches = state.calls.filter((c) => c.method === "GET");
+    assert.ok(searches.every((c) => c.url.includes("searchCriteria.targetRefName=refs%2Fheads%2Frelease%2F1.x")), searches.map((c) => c.url).join("\n"));
+    const created = state.calls.find((c) => c.method === "POST" && c.url.includes("/pullrequests?"));
+    assert.strictEqual(created.body.targetRefName, "refs/heads/release/1.x");
+  });
+
+  await scenario("base input written as a full ref: the version PR targets that branch", () => {
+    const r = makeRepo("base-full-ref", { version: "1.1.0", changesets: ["feat-x"] });
+    state.handler = handlerFor(r.head, { merged: false });
+    state.inputs.base = "refs/heads/release/1.x";
+    return { ...r, vars: { "Build.SourceBranch": "refs/heads/release/1.x" } };
+  }, () => {
+    assert.strictEqual(state.result.r, 0, state.result.m);
+    const created = state.calls.find((c) => c.method === "POST" && c.url.includes("/pullrequests?"));
+    assert.ok(created, "no version PR was created");
+    assert.strictEqual(created.body.targetRefName, "refs/heads/release/1.x");
+  });
+
+  await scenario("base input: a build of main does nothing", () => {
+    const r = makeRepo("base-input", { version: "1.1.0", changesets: ["feat-x"] });
+    state.handler = handlerFor(r.head, { merged: false });
+    state.inputs.base = "develop";
+    return { ...r, vars: { "Build.SourceBranch": "refs/heads/main" } };
+  }, (r) => {
+    assert.strictEqual(state.result.r, 0, state.result.m);
+    assert.deepStrictEqual(methods(), []);
+    assert.doesNotMatch(remoteBranches(r), /version-packages/);
+  });
+
+  await scenario("a later push finishes a version PR merge whose run was cancelled", () => {
+    const r = makeRepo("recover", { version: "1.3.0" });
+    const merge = r.head;
+    sh(`${GIT_COMMIT} -q --allow-empty -m unrelated && git push -q origin main`, r.work);
+    const head = sh("git rev-parse HEAD", r.work);
+    state.handler = handlerFor(head, {
+      merged: false,
+      completed: [{ ...versionPr(merge, "completed", r.base), targetRefName: "refs/heads/main", closedDate: "2026-02-01T00:00:00Z" }],
+    });
+    return { ...r, head, merge };
+  }, (r) => {
+    assert.strictEqual(state.result.r, 0, state.result.m);
+    assert.strictEqual(state.out.released, "true");
+    assert.strictEqual(state.out.version, "1.3.0");
+    const tagged = sh(`git ls-remote "${r.origin}" "refs/tags/v1.3.0^{}"`, r.work);
+    assert.ok(tagged.startsWith(r.merge), tagged);
   });
 
   await scenario("no Build.SourceVersion, falls back to git rev-parse HEAD", () => {
@@ -330,7 +394,7 @@ const methods = () => state.calls.map((c) => `${c.method} ${new URL(c.url).pathn
     assert.strictEqual(state.result.r, 2);
     console.log(`task failed with: ${state.result.m.split("\n")[0]}`);
     assert.doesNotMatch(remoteBranches(r), /version-packages/);
-    assert.deepStrictEqual(methods(), ["POST pullrequestquery"]);
+    assert.deepStrictEqual(methods(), ["POST pullrequestquery", "GET pullrequests"]);
   });
 
   await scenario("stale unpushed local tag: replaced and pushed", () => {

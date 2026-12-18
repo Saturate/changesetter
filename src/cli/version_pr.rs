@@ -258,7 +258,8 @@ pub fn run_with(
     // From HEAD, which the bump runs on, not the working tree: a changeset
     // that's only in the checkout would open a version PR that bumps nothing.
     let config = Config::load(repo_root)?;
-    if !has_committed_changesets(repo_root, config.changeset_dir_relative())? {
+    let dir = config.changeset_dir_relative();
+    if !has_committed_changesets(repo_root, dir)? && !has_committed_pre_exit(repo_root, dir)? {
         eprintln!("No pending changesets, no version PR to update");
         return Ok(outcome);
     }
@@ -300,6 +301,19 @@ fn has_committed_changesets(repo_root: &Path, changeset_dir: &str) -> anyhow::Re
         let name = path.rsplit('/').next().unwrap_or(path);
         name.ends_with(".md") && name != "README.md"
     }))
+}
+
+/// Whether HEAD leaves pre mode, which releases the packages still on a
+/// pre-release even with no changeset pending.
+fn has_committed_pre_exit(repo_root: &Path, changeset_dir: &str) -> anyhow::Result<bool> {
+    let spec = format!("HEAD:{changeset_dir}/pre.json");
+    let Some(content) = crate::git::run_git(repo_root, &["show", &spec])? else {
+        return Ok(false);
+    };
+    Ok(
+        serde_json::from_str::<crate::release::pre::PreState>(&content)
+            .is_ok_and(|state| state.mode == "exit"),
+    )
 }
 
 /// Fetches a commit a shallow checkout doesn't have, with its parent, which
@@ -850,6 +864,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_pre_exit_opens_the_version_pr_without_changesets() {
+        let r = repo(false);
+        pkg(&r.work, "packages/ui", "@d/ui", "0.2.0-beta.0", "");
+        std::fs::write(
+            r.work.join(".changeset/pre.json"),
+            r#"{"mode":"exit","tag":"beta","packages_released":{"@d/ui":1}}"#,
+        )
+        .unwrap();
+        sh(&r.work, &["add", "-A"]);
+        sh(&r.work, &["commit", "-q", "-m", "pre exit"]);
+        let forge = FakeForge::default();
+        let out = run_with(&r.work, &args(), &forge).unwrap();
+        assert!(out.version_pr.is_some());
+        let body = &forge.bodies.borrow()[0];
+        assert!(body.contains("0.2.0-beta.0 → 0.2.0"), "{body}");
+    }
+
+    #[test]
     fn not_a_merge_with_changesets_creates_the_version_pr() {
         let r = repo(true);
         let forge = FakeForge::default();
@@ -1159,6 +1191,62 @@ mod tests {
         .unwrap();
         assert!(out.released().is_empty());
         assert!(!out.tags[0].created);
+    }
+
+    #[test]
+    fn azure_recovers_a_merge_whose_run_was_cancelled() {
+        let r = repo(false);
+        sh(
+            &r.work,
+            &["commit", "-q", "--allow-empty", "-m", "unrelated"],
+        );
+        sh(&r.work, &["push", "-q", "origin", "main"]);
+        let (merge, target) = (r.head.clone(), r.base.clone());
+        let (url, seen) = crate::forge::tests::serve(move |s| {
+            if s.path.contains("/pullrequestquery?") {
+                return (200, r#"{"results":[{}]}"#.into());
+            }
+            if s.path.contains("/diffs/commits?") {
+                let diff = serde_json::json!({ "commonCommit": merge });
+                return (200, diff.to_string());
+            }
+            let pr = serde_json::json!({
+                "pullRequestId": 7,
+                "status": "completed",
+                "sourceRefName": "refs/heads/changesetter/version-packages",
+                "closedDate": "2026-02-01T00:00:00Z",
+                "lastMergeCommit": {"commitId": merge},
+                "lastMergeTargetCommit": {"commitId": target},
+            });
+            (200, serde_json::json!({ "value": [pr] }).to_string())
+        });
+        let azure = forge::Azure::new(
+            &url,
+            "proj",
+            "repo-id",
+            None,
+            crate::forge::tests::JOB_TOKEN,
+            "main",
+        )
+        .unwrap();
+        let out = run_with(&r.work, &args(), &azure).unwrap();
+        assert_eq!(out.merged_pr, Some(7));
+        assert!(out.recovered);
+        let tagged = sh(
+            &r.work,
+            &[
+                "ls-remote",
+                r.origin.to_str().unwrap(),
+                "refs/tags/@d/web@v1.0.1^{}",
+            ],
+        );
+        assert!(tagged.starts_with(&r.head), "{tagged}");
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.path.contains("searchCriteria.status=completed")),
+        );
     }
 
     #[test]

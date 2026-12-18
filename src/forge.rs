@@ -128,6 +128,58 @@ fn encode(s: &str) -> String {
     out
 }
 
+/// Standard base64 with padding, for a Basic auth header.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                let sextet = usize::try_from((n >> (18 - 6 * i)) & 63).unwrap_or_default();
+                out.push(char::from(ALPHABET[sextet]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Tries per request when the server answers 429 Too Many Requests.
+const MAX_ATTEMPTS: usize = 3;
+/// The wait without a usable `Retry-After`, and the longest one honoured, so
+/// a throttled run fails in minutes rather than hanging the job.
+const DEFAULT_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `Retry-After` in seconds, the form Azure DevOps and GitHub send.
+fn retry_after(header: Option<&str>) -> std::time::Duration {
+    header
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(DEFAULT_RETRY_WAIT, std::time::Duration::from_secs)
+        .min(MAX_RETRY_WAIT)
+}
+
+/// The Authorization header for an Azure DevOps token. The job's
+/// `System.AccessToken` is a JWT and goes as a bearer token; a personal
+/// access token is only accepted as Basic auth, with an empty user name.
+/// A JWT is three dot-separated parts, the first base64url JSON, which
+/// always starts `eyJ` (`{"`).
+fn azure_auth(token: &str) -> String {
+    if token.starts_with("eyJ") && token.split('.').count() == 3 {
+        format!("Bearer {token}")
+    } else {
+        format!("Basic {}", base64(format!(":{token}").as_bytes()))
+    }
+}
+
+/// A response's status, its body parsed as JSON if it is JSON, and its text.
+type Reply = (u16, Option<serde_json::Value>, String);
+
 struct Http {
     agent: ureq::Agent,
     auth: String,
@@ -135,18 +187,41 @@ struct Http {
 }
 
 impl Http {
-    /// Sends a request and returns the JSON body of a 2xx response. Azure
-    /// DevOps answers a missing or under-scoped token with a 203 HTML sign-in
-    /// page, so a 2xx that isn't JSON is a failure too.
     /// Sends a request and returns the status and the parsed JSON body, if
-    /// the body is JSON.
+    /// the body is JSON. A 429 is retried after the `Retry-After` wait, a few
+    /// times at most: the server refused it unprocessed, so a retried POST
+    /// can't create anything twice.
     fn send(
         &self,
         what: &str,
         method: &str,
         url: &str,
         body: Option<&serde_json::Value>,
-    ) -> anyhow::Result<(u16, Option<serde_json::Value>, String)> {
+    ) -> anyhow::Result<Reply> {
+        let mut attempt = 1;
+        loop {
+            let (wait, reply) = self.send_once(what, method, url, body)?;
+            if reply.0 != 429 || attempt >= MAX_ATTEMPTS {
+                return Ok(reply);
+            }
+            eprintln!(
+                "{what}: throttled (HTTP 429), retrying in {}s",
+                wait.as_secs()
+            );
+            std::thread::sleep(wait);
+            attempt += 1;
+        }
+    }
+
+    /// One try: how long `Retry-After` says to wait, and the reply `send`
+    /// returns.
+    fn send_once(
+        &self,
+        what: &str,
+        method: &str,
+        url: &str,
+        body: Option<&serde_json::Value>,
+    ) -> anyhow::Result<(std::time::Duration, Reply)> {
         let mut req = ureq::http::Request::builder()
             .method(method)
             .uri(url)
@@ -170,9 +245,14 @@ impl Http {
             .run(req)
             .with_context(|| format!("{what} failed"))?;
         let status = res.status().as_u16();
+        let wait = retry_after(
+            res.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+        );
         let text = res.body_mut().read_to_string().unwrap_or_default();
         let parsed = serde_json::from_str(&text).ok();
-        Ok((status, parsed, text))
+        Ok((wait, (status, parsed, text)))
     }
 
     /// The JSON body of a 2xx response. Azure DevOps answers a missing or
@@ -270,7 +350,7 @@ impl Azure {
         Ok(Self {
             http: Http {
                 agent: agent(),
-                auth: format!("Bearer {token}"),
+                auth: azure_auth(token),
                 extra: Vec::new(),
             },
             api,
@@ -281,6 +361,41 @@ impl Azure {
 
     fn source_ref() -> String {
         format!("refs/heads/{VERSION_BRANCH}")
+    }
+
+    fn target_ref(&self) -> String {
+        format!("refs/heads/{}", self.target_branch)
+    }
+
+    /// Whether `merge` is in the history of `commit`, asked of the API
+    /// rather than local history, which a shallow checkout doesn't have.
+    /// `commonCommit` is the merge base of the two, so it is `merge` exactly
+    /// when `merge` is an ancestor of `commit`. A commit the server can't
+    /// find or relate, as after a history rewrite, gets a 404 or a 400
+    /// (TF401175): the merge isn't in that history either.
+    fn contains(&self, commit: &str, merge: &str) -> anyhow::Result<bool> {
+        let what = "Version PR merge ancestry check";
+        // $top=1: only the merge base is read, not the changed files.
+        let url = format!(
+            "{}diffs/commits?baseVersion={merge}&baseVersionType=commit&targetVersion={}&targetVersionType=commit&$top=1&api-version=7.1",
+            self.api,
+            encode(commit)
+        );
+        match self.http.send(what, "GET", &url, None)? {
+            (404, _, _) => Ok(false),
+            (400, _, text) => {
+                eprintln!(
+                    "warning: {}; treating version PR merge {merge} as not in {commit}'s history",
+                    http_error(what, 400, &text)
+                );
+                Ok(false)
+            }
+            (status, Some(diff), _) if (200..300).contains(&status) && diff.is_object() => Ok(diff
+                ["commonCommit"]
+                .as_str()
+                .is_some_and(|c| c.eq_ignore_ascii_case(merge))),
+            (status, _, text) => Err(http_error(what, status, &text)),
+        }
     }
 
     fn open(&self, id: u64) -> OpenPr {
@@ -365,11 +480,13 @@ impl Forge for Azure {
         }))
     }
 
+    // By target branch too: a pipeline for another base has its own PR.
     fn open_version_pr(&self) -> anyhow::Result<Option<OpenPr>> {
         let url = format!(
-            "{}pullrequests?searchCriteria.status=active&searchCriteria.sourceRefName={}&$top=1&api-version=7.1",
+            "{}pullrequests?searchCriteria.status=active&searchCriteria.sourceRefName={}&searchCriteria.targetRefName={}&$top=1&api-version=7.1",
             self.api,
-            encode(&Self::source_ref())
+            encode(&Self::source_ref()),
+            encode(&self.target_ref())
         );
         let data = self
             .http
@@ -384,10 +501,9 @@ impl Forge for Azure {
     fn create_version_pr(&self, title: &str, body: &str) -> anyhow::Result<OpenPr> {
         let payload = serde_json::json!({
             "sourceRefName": Self::source_ref(),
-            "targetRefName": format!("refs/heads/{}", self.target_branch),
+            "targetRefName": self.target_ref(),
             "title": title,
             "description": body,
-            "labels": [{ "name": VERSION_LABEL }],
         });
         let data = self.http.json(
             "Creating version PR",
@@ -401,6 +517,19 @@ impl Forge for Azure {
                 snippet(&data.to_string())
             )
         })?;
+        // Only a marker for people: nothing reads it back. The first use
+        // creates the tag, which needs "Create tag definition" on the
+        // project, so a refusal leaves the PR unlabelled instead of failing.
+        let what = "Labelling the version PR";
+        let url = format!("{}pullRequests/{id}/labels?api-version=7.1", self.api);
+        let label = serde_json::json!({ "name": VERSION_LABEL });
+        match self.http.send(what, "POST", &url, Some(&label)) {
+            Ok((status, _, _)) if (200..300).contains(&status) => {}
+            Ok((status, _, text)) => {
+                eprintln!("warning: {}", http_error(what, status, &text));
+            }
+            Err(e) => eprintln!("warning: {e:#}"),
+        }
         Ok(self.open(id))
     }
 
@@ -412,6 +541,55 @@ impl Forge for Azure {
             Some(&serde_json::json!({ "description": body })),
         )?;
         Ok(())
+    }
+
+    fn recover_merged_version_pr(&self, commit: &str) -> anyhow::Result<Option<MergedPr>> {
+        let source = Self::source_ref();
+        let url = format!(
+            "{}pullrequests?searchCriteria.status=completed&searchCriteria.sourceRefName={}&searchCriteria.targetRefName={}&$top=100&api-version=7.1",
+            self.api,
+            encode(&source),
+            encode(&self.target_ref())
+        );
+        let data = self
+            .http
+            .json("Merged version PR lookup", "GET", &url, None)?;
+        let last = data["value"].as_array().and_then(|prs| {
+            prs.iter()
+                .filter(|pr| pr["status"] == "completed" && pr["sourceRefName"] == source.as_str())
+                // The API documents no order, so a page of 100 is read and the
+                // newest picked here.
+                // closedDate is UTC with a varying number of fractional
+                // digits, so only its whole seconds sort as text; the id
+                // breaks a tie.
+                .max_by_key(|pr| {
+                    let closed = pr["closedDate"].as_str().unwrap_or_default();
+                    (
+                        closed.get(..19).unwrap_or(closed).to_string(),
+                        id_of(pr, "pullRequestId"),
+                    )
+                })
+        });
+        let Some(pr) = last else { return Ok(None) };
+        let (Some(id), Some(merged_as)) = (
+            id_of(pr, "pullRequestId"),
+            pr["lastMergeCommit"]["commitId"].as_str(),
+        ) else {
+            return Ok(None);
+        };
+        let merge = sha(merged_as, "lastMergeCommit")?;
+        if !self.contains(commit, &merge)? {
+            return Ok(None);
+        }
+        let target_commit = pr["lastMergeTargetCommit"]["commitId"]
+            .as_str()
+            .map(|c| sha(c, "lastMergeTargetCommit"))
+            .transpose()?;
+        Ok(Some(MergedPr {
+            id,
+            commit: merge,
+            target_commit,
+        }))
     }
 
     fn prs_merged_as(&self, commits: &[String]) -> anyhow::Result<HashMap<String, u64>> {
@@ -779,23 +957,24 @@ impl Forge for GitHub {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::sync::{Arc, Mutex};
 
     #[derive(Debug, Clone)]
-    struct Seen {
-        method: String,
-        path: String,
-        auth: String,
-        body: serde_json::Value,
+    pub(crate) struct Seen {
+        pub method: String,
+        pub path: String,
+        pub auth: String,
+        pub body: serde_json::Value,
     }
 
-    type Reply = fn(&Seen) -> (u16, String);
-
-    /// A one-request-per-connection HTTP server on localhost.
-    fn serve(reply: Reply) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    /// A one-request-per-connection HTTP server on localhost. A 429 says
+    /// `Retry-After: 0`, so retries don't slow the tests down.
+    pub(crate) fn serve(
+        reply: impl Fn(&Seen) -> (u16, String) + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<Seen>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -833,9 +1012,14 @@ mod tests {
                 };
                 let (status, text) = reply(&s);
                 log.lock().unwrap().push(s);
+                let retry = if status == 429 {
+                    "Retry-After: 0\r\n"
+                } else {
+                    ""
+                };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{retry}Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
                     text.len()
                 );
             }
@@ -843,8 +1027,257 @@ mod tests {
         (format!("http://{addr}/"), seen)
     }
 
+    /// Shaped like the job's `System.AccessToken`, a JWT.
+    pub(crate) const JOB_TOKEN: &str = "eyJ0eXAiOiJKV1QifQ.eyJzdWIiOiJidWlsZCJ9.c2ln";
+
     fn azure(url: &str) -> Azure {
-        Azure::new(url, "My Project", "repo-id", Some("web"), "tok", "main").unwrap()
+        Azure::new(url, "My Project", "repo-id", Some("web"), JOB_TOKEN, "main").unwrap()
+    }
+
+    const MERGE: &str = "abababababababababababababababababababab";
+    const TARGET: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
+    fn completed(id: u64, closed: &str, merge: &str) -> serde_json::Value {
+        serde_json::json!({
+            "pullRequestId": id,
+            "status": "completed",
+            "sourceRefName": "refs/heads/changesetter/version-packages",
+            "targetRefName": "refs/heads/main",
+            "closedDate": closed,
+            "lastMergeCommit": {"commitId": merge},
+            "lastMergeTargetCommit": {"commitId": TARGET},
+        })
+    }
+
+    #[test]
+    fn azure_recovery_takes_the_newest_completed_version_pr_in_history() {
+        let (url, seen) = serve(|s| {
+            if s.path.contains("/diffs/commits?") {
+                return (
+                    200,
+                    serde_json::json!({"commonCommit": MERGE, "aheadCount": 3}).to_string(),
+                );
+            }
+            let value = [
+                completed(1, "2026-01-01T00:00:00.1234567Z", &"1".repeat(40)),
+                completed(2, "2026-02-01T00:00:00.5Z", &MERGE.to_uppercase()),
+                completed(3, "2026-01-15T00:00:00Z", &"3".repeat(40)),
+            ];
+            (
+                200,
+                serde_json::json!({"value": value, "count": 3}).to_string(),
+            )
+        });
+        assert_eq!(
+            azure(&url).recover_merged_version_pr("head").unwrap(),
+            Some(MergedPr {
+                id: 2,
+                commit: MERGE.into(),
+                target_commit: Some(TARGET.into()),
+            })
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].method, "GET");
+        assert_eq!(
+            seen[0].path,
+            "/My%20Project/_apis/git/repositories/repo-id/pullrequests?searchCriteria.status=completed&searchCriteria.sourceRefName=refs%2Fheads%2Fchangesetter%2Fversion-packages&searchCriteria.targetRefName=refs%2Fheads%2Fmain&$top=100&api-version=7.1"
+        );
+        assert_eq!(
+            seen[1].path,
+            format!(
+                "/My%20Project/_apis/git/repositories/repo-id/diffs/commits?baseVersion={MERGE}&baseVersionType=commit&targetVersion=head&targetVersionType=commit&$top=1&api-version=7.1"
+            )
+        );
+    }
+
+    #[test]
+    fn azure_recovery_skips_a_merge_outside_history() {
+        let (url, _) = serve(|s| {
+            if s.path.contains("/diffs/commits?") {
+                return (
+                    200,
+                    serde_json::json!({"commonCommit": TARGET, "aheadCount": 1}).to_string(),
+                );
+            }
+            let value = [completed(2, "2026-02-01T00:00:00Z", MERGE)];
+            (200, serde_json::json!({ "value": value }).to_string())
+        });
+        assert_eq!(azure(&url).recover_merged_version_pr("head").unwrap(), None);
+    }
+
+    #[test]
+    fn azure_recovery_treats_unrelated_history_as_not_contained() {
+        let (url, _) = serve(|s| {
+            if s.path.contains("/diffs/commits?") {
+                return (404, r#"{"message":"TF401175: not found"}"#.into());
+            }
+            let value = [completed(2, "2026-02-01T00:00:00Z", MERGE)];
+            (200, serde_json::json!({ "value": value }).to_string())
+        });
+        assert_eq!(azure(&url).recover_merged_version_pr("head").unwrap(), None);
+    }
+
+    #[test]
+    fn azure_recovery_treats_an_unresolvable_merge_as_not_contained() {
+        let (url, _) = serve(|s| {
+            if s.path.contains("/diffs/commits?") {
+                return (
+                    400,
+                    r#"{"message":"TF401175: The version descriptor could not be resolved"}"#
+                        .into(),
+                );
+            }
+            let value = [completed(2, "2026-02-01T00:00:00Z", MERGE)];
+            (200, serde_json::json!({ "value": value }).to_string())
+        });
+        assert_eq!(azure(&url).recover_merged_version_pr("head").unwrap(), None);
+
+        let (url, _) = serve(|s| {
+            if s.path.contains("/diffs/commits?") {
+                return (500, r#"{"message":"boom"}"#.into());
+            }
+            let value = [completed(2, "2026-02-01T00:00:00Z", MERGE)];
+            (200, serde_json::json!({ "value": value }).to_string())
+        });
+        let err = azure(&url)
+            .recover_merged_version_pr("head")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ancestry check failed: HTTP 500"), "{err}");
+    }
+
+    #[test]
+    fn azure_recovery_without_a_completed_version_pr_asks_nothing_more() {
+        let (url, seen) = serve(|_| (200, r#"{"value":[],"count":0}"#.into()));
+        assert_eq!(azure(&url).recover_merged_version_pr("head").unwrap(), None);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn azure_recovery_failures_are_errors_not_misses() {
+        let (url, _) = serve(|_| (203, "<html>Sign in</html>".into()));
+        let err = azure(&url)
+            .recover_merged_version_pr("head")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTTP 203"), "{err}");
+
+        let (url, _) = serve(|s| {
+            if s.path.contains("/diffs/commits?") {
+                return (203, "<html>Sign in</html>".into());
+            }
+            let value = [completed(2, "2026-02-01T00:00:00Z", MERGE)];
+            (200, serde_json::json!({ "value": value }).to_string())
+        });
+        let err = azure(&url)
+            .recover_merged_version_pr("head")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ancestry check failed: HTTP 203"), "{err}");
+
+        let (url, _) = serve(|_| {
+            let value = [completed(2, "2026-02-01T00:00:00Z", "--upload-pack=x")];
+            (200, serde_json::json!({ "value": value }).to_string())
+        });
+        let err = azure(&url)
+            .recover_merged_version_pr("head")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lastMergeCommit is not a commit id"), "{err}");
+    }
+
+    #[test]
+    fn azure_labels_the_version_pr_but_a_refused_label_still_opens_it() {
+        let (url, seen) = serve(|s| {
+            if s.path.contains("/labels?") {
+                return (403, r#"{"message":"TF401289: no permission"}"#.into());
+            }
+            (201, r#"{"pullRequestId":8}"#.into())
+        });
+        let pr = azure(&url)
+            .create_version_pr("Next Release", "body")
+            .unwrap();
+        assert_eq!(pr.id, 8);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].body.get("labels"), None);
+        assert_eq!(seen[1].method, "POST");
+        assert_eq!(
+            seen[1].path,
+            "/My%20Project/_apis/git/repositories/repo-id/pullRequests/8/labels?api-version=7.1"
+        );
+        assert_eq!(
+            seen[1].body,
+            serde_json::json!({"name": "changesetter:version"})
+        );
+    }
+
+    #[test]
+    fn azure_sends_a_personal_access_token_as_basic_auth() {
+        let (url, seen) = serve(|_| (200, r#"{"value":[]}"#.into()));
+        Azure::new(&url, "p", "r", None, "pat123", "main")
+            .unwrap()
+            .open_version_pr()
+            .unwrap();
+        azure(&url).open_version_pr().unwrap();
+        let seen = seen.lock().unwrap();
+        // base64(":pat123")
+        assert_eq!(seen[0].auth, "Basic OnBhdDEyMw==");
+        assert_eq!(seen[1].auth, format!("Bearer {JOB_TOKEN}"));
+    }
+
+    #[test]
+    fn only_a_token_shaped_like_a_jwt_goes_as_a_bearer_token() {
+        assert_eq!(azure_auth(JOB_TOKEN), format!("Bearer {JOB_TOKEN}"));
+        // base64(":a.b.c")
+        assert_eq!(azure_auth("a.b.c"), "Basic OmEuYi5j");
+        assert!(azure_auth("eyJabc").starts_with("Basic "));
+    }
+
+    #[test]
+    fn base64_pads_every_length() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foob"), "Zm9vYg==");
+        assert_eq!(base64(&[0xfb, 0xff]), "+/8=");
+    }
+
+    #[test]
+    fn retry_waits_are_bounded() {
+        use std::time::Duration;
+        assert_eq!(retry_after(Some(" 7 ")), Duration::from_secs(7));
+        assert_eq!(retry_after(Some("3600")), MAX_RETRY_WAIT);
+        assert_eq!(retry_after(None), DEFAULT_RETRY_WAIT);
+        assert_eq!(
+            retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT")),
+            DEFAULT_RETRY_WAIT
+        );
+    }
+
+    #[test]
+    fn a_throttled_request_is_retried_after_the_wait_it_names() {
+        let hits = Arc::new(Mutex::new(0));
+        let count = hits.clone();
+        let (url, seen) = serve(move |_| {
+            let mut n = count.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                (429, r#"{"message":"TF400733: blocked"}"#.into())
+            } else {
+                (200, r#"{"value":[{"pullRequestId":4}]}"#.into())
+            }
+        });
+        assert_eq!(
+            azure(&url).open_version_pr().unwrap().map(|p| p.id),
+            Some(4)
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        let (url, seen) = serve(|_| (429, r#"{"message":"TF400733: blocked"}"#.into()));
+        let err = azure(&url).open_version_pr().unwrap_err().to_string();
+        assert!(err.contains("HTTP 429"), "{err}");
+        assert_eq!(seen.lock().unwrap().len(), MAX_ATTEMPTS);
     }
 
     #[test]
@@ -875,7 +1308,7 @@ mod tests {
             s.path,
             "/My%20Project/_apis/git/repositories/repo-id/pullrequestquery?api-version=7.1"
         );
-        assert_eq!(s.auth, "Bearer tok");
+        assert_eq!(s.auth, format!("Bearer {JOB_TOKEN}"));
         assert_eq!(
             s.body,
             serde_json::json!({"queries": [{"type": "lastMergeCommit", "items": ["abc123"]}]})
@@ -1014,19 +1447,20 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(
             seen[0].path,
-            "/My%20Project/_apis/git/repositories/repo-id/pullrequests?searchCriteria.status=active&searchCriteria.sourceRefName=refs%2Fheads%2Fchangesetter%2Fversion-packages&$top=1&api-version=7.1"
+            "/My%20Project/_apis/git/repositories/repo-id/pullrequests?searchCriteria.status=active&searchCriteria.sourceRefName=refs%2Fheads%2Fchangesetter%2Fversion-packages&searchCriteria.targetRefName=refs%2Fheads%2Fmain&$top=1&api-version=7.1"
         );
         assert_eq!(seen[1].body["targetRefName"], "refs/heads/main");
-        assert_eq!(
-            seen[1].body["labels"],
-            serde_json::json!([{"name": "changesetter:version"}])
+        assert!(
+            seen[2]
+                .path
+                .ends_with("/pullRequests/8/labels?api-version=7.1")
         );
-        assert_eq!(seen[2].method, "PATCH");
+        assert_eq!(seen[3].method, "PATCH");
         assert_eq!(
-            seen[2].path,
+            seen[3].path,
             "/My%20Project/_apis/git/repositories/repo-id/pullrequests/8?api-version=7.1"
         );
-        assert_eq!(seen[2].body, serde_json::json!({"description": "new body"}));
+        assert_eq!(seen[3].body, serde_json::json!({"description": "new body"}));
     }
 
     #[test]

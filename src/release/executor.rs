@@ -46,13 +46,10 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
     let changeset_dir = config.changeset_dir(repo_root);
     let changesets = read_changesets(repo_root, &config, opts)?;
 
-    if changesets.is_empty() {
+    if changesets.is_empty() && !crate::release::pre::exit_pending(&changeset_dir) {
         eprintln!("No pending changesets, nothing to release.");
         return Ok(ExecuteResult {
-            plan: ReleasePlan {
-                releases: vec![],
-                none_entries: vec![],
-            },
+            plan: ReleasePlan::default(),
             date: String::default(),
             is_monorepo: false,
             config,
@@ -69,6 +66,7 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         pre_state.as_ref()
     };
     let mut release_plan = plan::assemble(&changesets, &packages, &config, pre_ref);
+    plan::check(repo_root, &release_plan, &changesets, &packages, &config)?;
     for warning in release_plan.breaking_warnings() {
         eprintln!("{warning}");
     }
@@ -160,6 +158,7 @@ fn write_release(
     for release in &release_plan.releases {
         apply_version_bump(repo_root, &release.name, &release.version, inputs.packages)?;
     }
+    crate::release::deps::write_ranges(&release_plan.range_updates, repo_root)?;
     run_post_bump_hooks(repo_root, config)?;
 
     let writes = write_changelogs(
@@ -202,27 +201,48 @@ fn consume_empty_changesets(
     config: &Config,
     opts: &ExecuteOptions,
 ) -> anyhow::Result<()> {
+    let changeset_dir = config.changeset_dir(repo_root);
     let empty = changesets.iter().filter(|c| c.packages.is_empty()).count();
-    if empty == 0 || opts.snapshot.is_some() {
+    // Leaving pre mode with nothing left on a pre-release still has to end
+    // pre mode, or the next run plans the same empty exit again.
+    let leave_pre = release_plan.leaves_pre;
+    if (empty == 0 && !leave_pre) || opts.snapshot.is_some() {
         eprintln!("No pending changesets, nothing to release.");
         return Ok(());
     }
     if opts.dry_run {
-        eprintln!("Would remove {empty} empty changeset(s); nothing to release.");
+        if leave_pre {
+            eprintln!("Would leave pre mode; nothing to release.");
+        }
+        if empty > 0 {
+            eprintln!("Would remove {empty} empty changeset(s); nothing to release.");
+        }
         return Ok(());
     }
     if !opts.no_commit && !crate::git::is_working_tree_clean(repo_root)? {
         anyhow::bail!(ChangesetterError::DirtyWorkingTree);
     }
+    let clean_up = || -> anyhow::Result<()> {
+        remove_changesets(&changeset_dir, changesets)?;
+        if leave_pre {
+            crate::release::pre::remove_pre_state(&changeset_dir)?;
+        }
+        Ok(())
+    };
     if opts.no_commit {
-        remove_changesets(&config.changeset_dir(repo_root), changesets)?;
+        clean_up()?;
     } else {
         restoring_on_error(repo_root, || {
-            remove_changesets(&config.changeset_dir(repo_root), changesets)?;
+            clean_up()?;
             commit_version_changes(repo_root, release_plan, config, &[])
         })?;
     }
-    eprintln!("Removed {empty} empty changeset(s); nothing to release.");
+    if leave_pre {
+        eprintln!("Left pre mode; nothing to release.");
+    }
+    if empty > 0 {
+        eprintln!("Removed {empty} empty changeset(s); nothing to release.");
+    }
     Ok(())
 }
 
@@ -717,6 +737,12 @@ fn commit_version_changes(
         }
     }
 
+    for update in &plan.range_updates {
+        let manifest = &update.dependency.manifest;
+        let rel = manifest.strip_prefix(repo_root).unwrap_or(manifest);
+        paths_to_stage.push(rel.to_string_lossy().to_string());
+    }
+
     // Only the changelogs that were written: a none-only run touches
     // changelogs of packages that aren't released, and `omit` may write none.
     for path in changelogs {
@@ -744,7 +770,9 @@ fn commit_version_changes(
 
     // A run with only none-bump changesets releases nothing, and the
     // "{versions}" template would leave "chore: release " with nothing after it.
-    let message = if plan.releases.is_empty() && plan.none_entries.is_empty() {
+    let message = if plan.releases.is_empty() && plan.none_entries.is_empty() && plan.leaves_pre {
+        "chore: leave pre mode".to_string()
+    } else if plan.releases.is_empty() && plan.none_entries.is_empty() {
         "chore: remove empty changesets".to_string()
     } else if plan.releases.is_empty() && changelogs.is_empty() {
         "chore: remove none-bump changesets".to_string()
