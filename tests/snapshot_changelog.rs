@@ -45,6 +45,7 @@ fn make_plan(releases: Vec<PlannedRelease>, none_entries: Vec<NoneEntry>) -> Rel
     ReleasePlan {
         releases,
         none_entries,
+        ..Default::default()
     }
 }
 

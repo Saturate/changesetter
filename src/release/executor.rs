@@ -46,13 +46,10 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
     let changeset_dir = config.changeset_dir(repo_root);
     let changesets = read_changesets(repo_root, &config, opts)?;
 
-    if changesets.is_empty() {
+    if changesets.is_empty() && !crate::release::pre::exit_pending(&changeset_dir) {
         eprintln!("No pending changesets, nothing to release.");
         return Ok(ExecuteResult {
-            plan: ReleasePlan {
-                releases: vec![],
-                none_entries: vec![],
-            },
+            plan: ReleasePlan::default(),
             date: String::default(),
             is_monorepo: false,
             config,
@@ -61,17 +58,15 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
 
     let packages = crate::package::detector::detect_packages(repo_root, &config)?;
     let is_monorepo = packages.len() > 1;
-    let changeset_dir_for_pre = changeset_dir.clone();
-    let pre_state = crate::release::pre::read_pre_state(&changeset_dir_for_pre);
-    let pre_ref = if opts.snapshot.is_some() {
-        None
-    } else {
-        pre_state.as_ref()
-    };
-    let mut release_plan = plan::assemble(&changesets, &packages, &config, pre_ref);
-    for warning in release_plan.breaking_warnings() {
-        eprintln!("{warning}");
-    }
+    let pre_state = crate::release::pre::read_pre_state(&changeset_dir);
+    let mut release_plan = plan_release(
+        repo_root,
+        &config,
+        &changesets,
+        &packages,
+        pre_state.as_ref(),
+        opts,
+    )?;
 
     if release_plan.releases.is_empty() && release_plan.none_entries.is_empty() {
         consume_empty_changesets(repo_root, &changesets, &release_plan, &config, opts)?;
@@ -102,20 +97,6 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         });
     }
 
-    if !opts.no_commit && !crate::git::is_working_tree_clean(repo_root)? {
-        anyhow::bail!(ChangesetterError::DirtyWorkingTree);
-    }
-
-    if let Some(tag) = &opts.snapshot {
-        apply_snapshot(repo_root, &release_plan, tag, &packages)?;
-        return Ok(ExecuteResult {
-            plan: release_plan,
-            date,
-            is_monorepo,
-            config,
-        });
-    }
-
     let inputs = WriteInputs {
         packages: &packages,
         changesets: &changesets,
@@ -123,7 +104,7 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         date: &date,
         is_monorepo,
     };
-    write_release(repo_root, &mut release_plan, &config, &inputs, opts)?;
+    write_or_snapshot(repo_root, &mut release_plan, &config, &inputs, opts)?;
 
     Ok(ExecuteResult {
         plan: release_plan,
@@ -131,6 +112,49 @@ pub fn execute_version(repo_root: &Path, opts: &ExecuteOptions) -> anyhow::Resul
         is_monorepo,
         config,
     })
+}
+
+fn plan_release(
+    repo_root: &Path,
+    config: &Config,
+    changesets: &[crate::changeset::types::Changeset],
+    packages: &[crate::package::types::Package],
+    pre_state: Option<&crate::release::pre::PreState>,
+    opts: &ExecuteOptions,
+) -> anyhow::Result<ReleasePlan> {
+    let pre_ref = if opts.snapshot.is_some() {
+        None
+    } else {
+        pre_state
+    };
+    let release_plan = plan::assemble(changesets, packages, config, pre_ref);
+    plan::check(repo_root, &release_plan, changesets, packages, config)?;
+    for warning in release_plan.breaking_warnings() {
+        eprintln!("{warning}");
+    }
+    Ok(release_plan)
+}
+
+fn write_or_snapshot(
+    repo_root: &Path,
+    release_plan: &mut ReleasePlan,
+    config: &Config,
+    inputs: &WriteInputs,
+    opts: &ExecuteOptions,
+) -> anyhow::Result<()> {
+    if !opts.no_commit && !crate::git::is_working_tree_clean(repo_root)? {
+        anyhow::bail!(ChangesetterError::DirtyWorkingTree);
+    }
+    if let Some(tag) = &opts.snapshot {
+        return apply_snapshot(repo_root, release_plan, tag, inputs.packages);
+    }
+    if opts.no_commit {
+        write_release(repo_root, release_plan, config, inputs, opts)
+    } else {
+        restoring_on_error(repo_root, || {
+            write_release(repo_root, release_plan, config, inputs, opts)
+        })
+    }
 }
 
 /// What writing a release needs besides the plan and config.
@@ -154,6 +178,7 @@ fn write_release(
     for release in &release_plan.releases {
         apply_version_bump(repo_root, &release.name, &release.version, inputs.packages)?;
     }
+    crate::release::deps::write_ranges(&release_plan.range_updates, repo_root)?;
     run_post_bump_hooks(repo_root, config)?;
 
     let writes = write_changelogs(
@@ -196,23 +221,94 @@ fn consume_empty_changesets(
     config: &Config,
     opts: &ExecuteOptions,
 ) -> anyhow::Result<()> {
+    let changeset_dir = config.changeset_dir(repo_root);
     let empty = changesets.iter().filter(|c| c.packages.is_empty()).count();
-    if empty == 0 || opts.snapshot.is_some() {
+    // Leaving pre mode with nothing left on a pre-release still has to end
+    // pre mode, or the next run plans the same empty exit again.
+    let leave_pre = release_plan.leaves_pre;
+    if (empty == 0 && !leave_pre) || opts.snapshot.is_some() {
         eprintln!("No pending changesets, nothing to release.");
         return Ok(());
     }
     if opts.dry_run {
-        eprintln!("Would remove {empty} empty changeset(s); nothing to release.");
+        if leave_pre {
+            eprintln!("Would leave pre mode; nothing to release.");
+        }
+        if empty > 0 {
+            eprintln!("Would remove {empty} empty changeset(s); nothing to release.");
+        }
         return Ok(());
     }
     if !opts.no_commit && !crate::git::is_working_tree_clean(repo_root)? {
         anyhow::bail!(ChangesetterError::DirtyWorkingTree);
     }
-    remove_changesets(&config.changeset_dir(repo_root), changesets)?;
-    if !opts.no_commit {
-        commit_version_changes(repo_root, release_plan, config, &[])?;
+    let clean_up = || -> anyhow::Result<()> {
+        remove_changesets(&changeset_dir, changesets)?;
+        if leave_pre {
+            crate::release::pre::remove_pre_state(&changeset_dir)?;
+        }
+        Ok(())
+    };
+    if opts.no_commit {
+        clean_up()?;
+    } else {
+        restoring_on_error(repo_root, || {
+            clean_up()?;
+            commit_version_changes(repo_root, release_plan, config, &[])
+        })?;
     }
-    eprintln!("Removed {empty} empty changeset(s); nothing to release.");
+    if leave_pre {
+        eprintln!("Left pre mode; nothing to release.");
+    }
+    if empty > 0 {
+        eprintln!("Removed {empty} empty changeset(s); nothing to release.");
+    }
+    Ok(())
+}
+
+/// Runs `write` on a clean tree and puts the tree back if it fails. The
+/// changesets are deleted before the commit, so a failed commit (no
+/// identity, commit.gpgSign without a key, a failing pre-commit hook) that
+/// kept the deletions would make a rerun find nothing to release. Only
+/// files that weren't there before are removed: a tree that `status` calls
+/// clean can still hold untracked files under status.showUntrackedFiles=no.
+fn restoring_on_error<T>(
+    repo_root: &Path,
+    write: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let before = untracked_files(repo_root)?;
+    write().map_err(|e| {
+        let restored = restore_tree(repo_root, &before);
+        let what = match restored {
+            Ok(()) => "Nothing was released: the working tree is back as it was, so a rerun releases the same changesets.".to_string(),
+            Err(r) => format!("Nothing was released, but putting the working tree back failed ({r:#}); run `git reset --hard HEAD` before a rerun."),
+        };
+        anyhow::anyhow!("{}\n{what}", format!("{e:#}").trim_end())
+    })
+}
+
+fn untracked_files(repo_root: &Path) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    let out = crate::git::run_git(
+        repo_root,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )?
+    .ok_or_else(|| anyhow::anyhow!("git ls-files failed"))?;
+    Ok(out
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+fn restore_tree(
+    repo_root: &Path,
+    before: &std::collections::BTreeSet<String>,
+) -> anyhow::Result<()> {
+    crate::git::run_git(repo_root, &["reset", "-q", "--hard", "HEAD"])?
+        .ok_or_else(|| anyhow::anyhow!("git reset --hard failed"))?;
+    for path in untracked_files(repo_root)?.difference(before) {
+        std::fs::remove_file(repo_root.join(path))?;
+    }
     Ok(())
 }
 
@@ -372,7 +468,7 @@ fn check_planned_tags(
     }
     if !existing.is_empty() {
         anyhow::bail!(
-            "Tag already exists: {}. Nothing was changed. If that version was already released, add a changeset that bumps past it; if the tag is wrong, delete it.",
+            "Tag already exists: {}. Nothing was changed. If that version was already released, add a changeset that bumps past it; if the tag is wrong, or a run whose push failed left it here and the remote doesn't have it, delete the local tag (`git tag -d`).",
             existing.join(", ")
         );
     }
@@ -661,6 +757,12 @@ fn commit_version_changes(
         }
     }
 
+    for update in &plan.range_updates {
+        let manifest = &update.dependency.manifest;
+        let rel = manifest.strip_prefix(repo_root).unwrap_or(manifest);
+        paths_to_stage.push(rel.to_string_lossy().to_string());
+    }
+
     // Only the changelogs that were written: a none-only run touches
     // changelogs of packages that aren't released, and `omit` may write none.
     for path in changelogs {
@@ -688,7 +790,9 @@ fn commit_version_changes(
 
     // A run with only none-bump changesets releases nothing, and the
     // "{versions}" template would leave "chore: release " with nothing after it.
-    let message = if plan.releases.is_empty() && plan.none_entries.is_empty() {
+    let message = if plan.releases.is_empty() && plan.none_entries.is_empty() && plan.leaves_pre {
+        "chore: leave pre mode".to_string()
+    } else if plan.releases.is_empty() && plan.none_entries.is_empty() {
         "chore: remove empty changesets".to_string()
     } else if plan.releases.is_empty() && changelogs.is_empty() {
         "chore: remove none-bump changesets".to_string()

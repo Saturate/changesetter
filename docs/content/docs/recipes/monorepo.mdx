@@ -76,7 +76,7 @@ When internal packages depend on each other, a bump in one can cascade to its de
 update_internal_dependencies = "patch"
 ```
 
-If `core-lib` bumps from `1.0.0` to `1.1.0` and `my-api` depends on `core-lib`, then `my-api` gets at least a patch bump automatically. The range `my-api` declares for `core-lib` isn't changed; see [Dependency cascading](/configuration#dependency-cascading) for what that means when a release breaks the range.
+If `core-lib` bumps from `1.0.0` to `1.1.0` and `my-api` depends on `core-lib`, then `my-api` gets at least a patch bump automatically, and its range for `core-lib` moves to `1.1.0` with its operator kept. See [Dependency cascading](/configuration#dependency-cascading) for which ranges move and when.
 
 ## Ignoring packages
 

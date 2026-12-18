@@ -5,7 +5,7 @@ use clap::{Args, ValueEnum};
 
 use crate::cli::tag::{self, TagArgs, TagResult};
 use crate::config::{Config, Preset, TemplateSource};
-use crate::forge::{self, Forge, OpenPr, ReleaseInfo, VERSION_BRANCH};
+use crate::forge::{self, Forge, MergedPr, OpenPr, ReleaseInfo, VERSION_BRANCH};
 use crate::release::executor::{self, ExecuteOptions};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -89,14 +89,18 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    /// What this run released: a tag it created or a release page it
-    /// created. A re-run, or the recovery check on a later push, releases
-    /// nothing again, so publish steps gated on it don't run twice.
+    /// What the built commit released. When it is the version PR merge,
+    /// every tag of the merge, also on a re-run: an earlier run that tagged
+    /// and then failed never reached the publish steps gated on this. When
+    /// it finishes an earlier merge's release, only what this run created:
+    /// that check runs on every later push, and a fully released merge
+    /// mustn't trigger the publish steps again on each one.
     fn released(&self) -> Vec<&TagResult> {
         self.tags
             .iter()
             .filter(|t| {
-                t.created
+                !self.recovered
+                    || t.created
                     || self
                         .github_releases
                         .iter()
@@ -167,13 +171,6 @@ pub fn run_with(
     args: &VersionPrArgs,
     forge: &dyn Forge,
 ) -> anyhow::Result<Outcome> {
-    let rev = args
-        .commit
-        .clone()
-        .or_else(|| forge.ci_commit().filter(|c| !c.trim().is_empty()))
-        .unwrap_or_else(|| "HEAD".to_string());
-    let commit = tag::resolve_commit(repo_root, rev.trim())?;
-
     let mut outcome = Outcome {
         merged_pr: None,
         commit: None,
@@ -182,87 +179,137 @@ pub fn run_with(
         github_releases: Vec::new(),
         version_pr: None,
     };
+    // A pull request build checks out the PR's unmerged code, and its
+    // changesets would go into the version PR as if they had merged. On
+    // Azure Repos `pr: none` doesn't stop the builds a branch policy runs.
+    if let Some(reason) = not_a_base_build(&forge.ci_build(), &args.base) {
+        eprintln!(
+            "{reason}: version-pr runs only for pushes to {}, so it does nothing here",
+            args.base
+        );
+        return Ok(outcome);
+    }
 
-    let merged = match forge.merged_version_pr(&commit)? {
-        Some(pr) => {
-            eprintln!("{commit} is the merge of version PR #{}, tagging", pr.id);
-            Some(pr)
-        }
-        None => {
-            eprintln!("{commit} is not a version PR merge");
-            let pr = forge.recover_merged_version_pr(&commit)?;
-            if let Some(pr) = &pr {
-                eprintln!(
-                    "Checking that version PR #{} ({}) was fully released",
-                    pr.id, pr.commit
-                );
-            }
-            pr
-        }
-    };
-    if let Some(pr) = merged {
-        outcome.merged_pr = Some(pr.id);
-        outcome.commit = Some(pr.commit.clone());
-        outcome.recovered = pr.commit != commit;
-        ensure_commit(repo_root, &pr.commit, &args.remote)?;
-        let since = merge_target(
-            repo_root,
-            &pr.commit,
-            pr.target_commit.as_deref(),
-            &args.remote,
-        )?;
-        outcome.tags = tag_commit(repo_root, &pr.commit, &since, &args.remote)?;
-        if outcome.tags.is_empty() {
-            eprintln!("No package with a tag changed version in this merge");
-        }
-        if matches!(args.provider, Provider::Github) && !args.no_github_release {
-            for t in &outcome.tags {
-                let url = forge.publish_release(&ReleaseInfo {
-                    tag: t.tag.clone(),
-                    title: if t.name.is_empty() {
-                        format!("v{}", t.version)
-                    } else {
-                        format!("{} v{}", t.name, t.version)
-                    },
-                    notes: t
-                        .notes
-                        .clone()
-                        .unwrap_or_else(|| format!("Release {}", t.version)),
-                    prerelease: t.version.contains('-'),
-                    draft: args.draft,
-                    commit: pr.commit.clone(),
-                })?;
-                match &url {
-                    Some(url) => eprintln!("Created GitHub Release {} ({url})", t.tag),
-                    None => eprintln!("GitHub Release {} already exists", t.tag),
-                }
-                outcome.github_releases.push((t.tag.clone(), url));
-            }
-        }
+    let rev = args
+        .commit
+        .clone()
+        .or_else(|| forge.ci_commit().filter(|c| !c.trim().is_empty()))
+        .unwrap_or_else(|| "HEAD".to_string());
+    let commit = tag::resolve_commit(repo_root, rev.trim())?;
+
+    if let Some(pr) = find_merged_pr(forge, &commit)? {
+        release_merged(repo_root, args, forge, &pr, &commit, &mut outcome)?;
     }
 
     // From HEAD, which the bump runs on, not the working tree: a changeset
     // that's only in the checkout would open a version PR that bumps nothing.
     let config = Config::load(repo_root)?;
-    if !has_committed_changesets(repo_root, config.changeset_dir_relative())? {
+    let dir = config.changeset_dir_relative();
+    if !has_committed_changesets(repo_root, dir)? && !has_committed_pre_exit(repo_root, dir)? {
         eprintln!("No pending changesets, no version PR to update");
         return Ok(outcome);
     }
 
     let body = push_version_branch(repo_root, &args.remote, args.provider.forge(), forge)?;
-    outcome.version_pr = Some(match forge.open_version_pr()? {
-        Some(pr) => {
-            forge.update_version_pr(&pr, &body)?;
-            eprintln!("Updated version PR #{}", pr.id);
-            (pr, false)
-        }
-        None => {
-            let pr = forge.create_version_pr(&args.title, &body)?;
-            eprintln!("Created version PR #{}", pr.id);
-            (pr, true)
-        }
-    });
+    outcome.version_pr = Some(upsert_version_pr(forge, &args.title, &body)?);
     Ok(outcome)
+}
+
+fn find_merged_pr(forge: &dyn Forge, commit: &str) -> anyhow::Result<Option<MergedPr>> {
+    if let Some(pr) = forge.merged_version_pr(commit)? {
+        eprintln!("{commit} is the merge of version PR #{}, tagging", pr.id);
+        return Ok(Some(pr));
+    }
+    eprintln!("{commit} is not a version PR merge");
+    let pr = forge.recover_merged_version_pr(commit)?;
+    if let Some(pr) = &pr {
+        eprintln!(
+            "Checking that version PR #{} ({}) was fully released",
+            pr.id, pr.commit
+        );
+    }
+    Ok(pr)
+}
+
+fn release_merged(
+    repo_root: &Path,
+    args: &VersionPrArgs,
+    forge: &dyn Forge,
+    pr: &MergedPr,
+    commit: &str,
+    outcome: &mut Outcome,
+) -> anyhow::Result<()> {
+    outcome.merged_pr = Some(pr.id);
+    outcome.commit = Some(pr.commit.clone());
+    outcome.recovered = pr.commit != commit;
+    ensure_commit(repo_root, &pr.commit, &args.remote)?;
+    let since = merge_target(
+        repo_root,
+        &pr.commit,
+        pr.target_commit.as_deref(),
+        &args.remote,
+    )?;
+    outcome.tags = tag_commit(repo_root, &pr.commit, &since, &args.remote)?;
+    if outcome.tags.is_empty() {
+        eprintln!("No package with a tag changed version in this merge");
+    }
+    if matches!(args.provider, Provider::Github) && !args.no_github_release {
+        outcome.github_releases =
+            publish_github_releases(forge, &outcome.tags, &pr.commit, args.draft)?;
+    }
+    Ok(())
+}
+
+fn publish_github_releases(
+    forge: &dyn Forge,
+    tags: &[TagResult],
+    commit: &str,
+    draft: bool,
+) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    let mut releases = Vec::new();
+    for t in tags {
+        let url = forge.publish_release(&ReleaseInfo {
+            tag: t.tag.clone(),
+            title: if t.name.is_empty() {
+                format!("v{}", t.version)
+            } else {
+                format!("{} v{}", t.name, t.version)
+            },
+            notes: t
+                .notes
+                .clone()
+                .unwrap_or_else(|| format!("Release {}", t.version)),
+            prerelease: t.version.contains('-'),
+            draft,
+            commit: commit.to_string(),
+        })?;
+        match &url {
+            Some(url) => eprintln!("Created GitHub Release {} ({url})", t.tag),
+            None => eprintln!("GitHub Release {} already exists", t.tag),
+        }
+        releases.push((t.tag.clone(), url));
+    }
+    Ok(releases)
+}
+
+fn upsert_version_pr(forge: &dyn Forge, title: &str, body: &str) -> anyhow::Result<(OpenPr, bool)> {
+    if let Some(pr) = forge.open_version_pr()? {
+        forge.update_version_pr(&pr, body)?;
+        eprintln!("Updated version PR #{}", pr.id);
+        return Ok((pr, false));
+    }
+    let pr = forge.create_version_pr(title, body)?;
+    eprintln!("Created version PR #{}", pr.id);
+    Ok((pr, true))
+}
+
+/// Why this CI build isn't one of the base branch's own, if it isn't.
+fn not_a_base_build(build: &crate::forge::CiBuild, base: &str) -> Option<String> {
+    if build.pull_request {
+        return Some("This is a pull request build".to_string());
+    }
+    let source = build.source_ref.as_deref()?;
+    (source != format!("refs/heads/{base}")).then(|| format!("This build is for {source}"))
 }
 
 /// Whether HEAD has changeset files, the same ones the reader would take:
@@ -277,6 +324,19 @@ fn has_committed_changesets(repo_root: &Path, changeset_dir: &str) -> anyhow::Re
         let name = path.rsplit('/').next().unwrap_or(path);
         name.ends_with(".md") && name != "README.md"
     }))
+}
+
+/// Whether HEAD leaves pre mode, which releases the packages still on a
+/// pre-release even with no changeset pending.
+fn has_committed_pre_exit(repo_root: &Path, changeset_dir: &str) -> anyhow::Result<bool> {
+    let spec = format!("HEAD:{changeset_dir}/pre.json");
+    let Some(content) = crate::git::run_git(repo_root, &["show", &spec])? else {
+        return Ok(false);
+    };
+    Ok(
+        serde_json::from_str::<crate::release::pre::PreState>(&content)
+            .is_ok_and(|state| state.mode == "exit"),
+    )
 }
 
 /// Fetches a commit a shallow checkout doesn't have, with its parent, which
@@ -372,11 +432,15 @@ fn push_version_branch(
     git(wt, &["add", "-A"])?;
     // Hooks off: the throwaway checkout has none of the tooling a husky
     // pre-commit or pre-push hook expects.
+    // Unsigned: nobody verifies this commit, as the version PR's merge is
+    // what lands, and an agent that signs everything may have no key.
     let mut commit = crate::git::identity_fallback(wt)?;
     commit.extend(
         [
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgSign=false",
             "commit",
             "-q",
             "--allow-empty",
@@ -569,7 +633,7 @@ fn git(repo_root: &Path, args: &[&str]) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forge::MergedPr;
+    use crate::forge::{CiBuild, MergedPr};
     use std::cell::RefCell;
     use std::process::Command;
 
@@ -586,6 +650,7 @@ mod tests {
         /// Answers `work_items_of` for the pull requests it has.
         work_items: std::collections::HashMap<u64, std::collections::BTreeSet<u64>>,
         fail_work_items: bool,
+        ci: CiBuild,
         calls: RefCell<Vec<String>>,
         published: RefCell<Vec<ReleaseInfo>>,
         bodies: RefCell<Vec<String>>,
@@ -666,6 +731,9 @@ mod tests {
         }
         fn ci_commit(&self) -> Option<String> {
             None
+        }
+        fn ci_build(&self) -> CiBuild {
+            self.ci.clone()
         }
     }
 
@@ -816,6 +884,24 @@ mod tests {
         assert!(!refs.contains(VERSION_BRANCH), "{refs}");
         assert_eq!(*forge.calls.borrow(), [format!("merged {}", r.head)]);
         assert_eq!(out.to_json()["version_pr"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_pending_pre_exit_opens_the_version_pr_without_changesets() {
+        let r = repo(false);
+        pkg(&r.work, "packages/ui", "@d/ui", "0.2.0-beta.0", "");
+        std::fs::write(
+            r.work.join(".changeset/pre.json"),
+            r#"{"mode":"exit","tag":"beta","packages_released":{"@d/ui":1}}"#,
+        )
+        .unwrap();
+        sh(&r.work, &["add", "-A"]);
+        sh(&r.work, &["commit", "-q", "-m", "pre exit"]);
+        let forge = FakeForge::default();
+        let out = run_with(&r.work, &args(), &forge).unwrap();
+        assert!(out.version_pr.is_some());
+        let body = &forge.bodies.borrow()[0];
+        assert!(body.contains("0.2.0-beta.0 → 0.2.0"), "{body}");
     }
 
     #[test]
@@ -1003,15 +1089,88 @@ mod tests {
         assert_eq!(json["released"][0]["changelog"], "- Web fix");
         assert_eq!(json["github_releases"][0]["created"].as_bool(), Some(true));
 
-        // A re-run creates nothing and reports nothing released.
+        // A re-run creates nothing, but still reports the merge's tags as
+        // released: an earlier run that tagged and then failed never got to
+        // the publish steps gated on them.
         let again = FakeForge {
             merged,
             existing_releases: vec!["@d/web@v1.0.1".into()],
             ..Default::default()
         };
         let out = run_with(&r.work, &github(), &again).unwrap();
-        assert_eq!(out.to_json()["released"], serde_json::json!([]));
         assert!(again.published.borrow().is_empty());
+        let json = out.to_json();
+        assert_eq!(json["released"][0]["tag"], "@d/web@v1.0.1");
+        assert_eq!(json["released"][0]["changelog"], "- Web fix");
+        assert_eq!(json["tags"][0]["created"].as_bool(), Some(false));
+    }
+
+    fn no_remote_changes(r: &Repo) {
+        let refs = remote_refs(r);
+        assert!(
+            !refs.contains("refs/tags/") && !refs.contains(VERSION_BRANCH),
+            "{refs}"
+        );
+    }
+
+    #[test]
+    fn a_pull_request_build_does_nothing() {
+        let r = repo(true);
+        let forge = FakeForge {
+            merged: merged(&r),
+            ci: CiBuild {
+                pull_request: true,
+                source_ref: Some("refs/pull/3/merge".into()),
+            },
+            ..Default::default()
+        };
+        let out = run_with(&r.work, &args(), &forge).unwrap();
+        assert!(forge.calls.borrow().is_empty());
+        assert!(out.tags.is_empty() && out.version_pr.is_none());
+        no_remote_changes(&r);
+    }
+
+    #[test]
+    fn a_build_of_another_branch_does_nothing() {
+        let r = repo(true);
+        let forge = FakeForge {
+            merged: merged(&r),
+            ci: CiBuild {
+                pull_request: false,
+                source_ref: Some("refs/heads/feature/x".into()),
+            },
+            ..Default::default()
+        };
+        run_with(&r.work, &args(), &forge).unwrap();
+        assert!(forge.calls.borrow().is_empty());
+        no_remote_changes(&r);
+    }
+
+    #[test]
+    fn a_push_build_of_the_base_branch_runs() {
+        let r = repo(false);
+        let forge = FakeForge {
+            merged: merged(&r),
+            ci: CiBuild {
+                pull_request: false,
+                source_ref: Some("refs/heads/main".into()),
+            },
+            ..Default::default()
+        };
+        let out = run_with(&r.work, &args(), &forge).unwrap();
+        assert_eq!(out.tags.len(), 1);
+    }
+
+    #[test]
+    fn the_version_commit_is_never_signed() {
+        let r = repo(true);
+        // A signing setup without a usable key, as on an agent whose global
+        // config signs everything.
+        sh(&r.work, &["config", "commit.gpgsign", "true"]);
+        sh(&r.work, &["config", "gpg.format", "openpgp"]);
+        sh(&r.work, &["config", "gpg.program", "false"]);
+        run_with(&r.work, &args(), &FakeForge::default()).unwrap();
+        assert!(remote_refs(&r).contains(VERSION_BRANCH));
     }
 
     #[test]
@@ -1055,6 +1214,62 @@ mod tests {
         .unwrap();
         assert!(out.released().is_empty());
         assert!(!out.tags[0].created);
+    }
+
+    #[test]
+    fn azure_recovers_a_merge_whose_run_was_cancelled() {
+        let r = repo(false);
+        sh(
+            &r.work,
+            &["commit", "-q", "--allow-empty", "-m", "unrelated"],
+        );
+        sh(&r.work, &["push", "-q", "origin", "main"]);
+        let (merge, target) = (r.head.clone(), r.base.clone());
+        let (url, seen) = crate::forge::tests::serve(move |s| {
+            if s.path.contains("/pullrequestquery?") {
+                return (200, r#"{"results":[{}]}"#.into());
+            }
+            if s.path.contains("/diffs/commits?") {
+                let diff = serde_json::json!({ "commonCommit": merge });
+                return (200, diff.to_string());
+            }
+            let pr = serde_json::json!({
+                "pullRequestId": 7,
+                "status": "completed",
+                "sourceRefName": "refs/heads/changesetter/version-packages",
+                "closedDate": "2026-02-01T00:00:00Z",
+                "lastMergeCommit": {"commitId": merge},
+                "lastMergeTargetCommit": {"commitId": target},
+            });
+            (200, serde_json::json!({ "value": [pr] }).to_string())
+        });
+        let azure = forge::Azure::new(
+            &url,
+            "proj",
+            "repo-id",
+            None,
+            crate::forge::tests::JOB_TOKEN,
+            "main",
+        )
+        .unwrap();
+        let out = run_with(&r.work, &args(), &azure).unwrap();
+        assert_eq!(out.merged_pr, Some(7));
+        assert!(out.recovered);
+        let tagged = sh(
+            &r.work,
+            &[
+                "ls-remote",
+                r.origin.to_str().unwrap(),
+                "refs/tags/@d/web@v1.0.1^{}",
+            ],
+        );
+        assert!(tagged.starts_with(&r.head), "{tagged}");
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.path.contains("searchCriteria.status=completed")),
+        );
     }
 
     #[test]

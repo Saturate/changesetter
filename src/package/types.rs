@@ -48,15 +48,27 @@ impl Version {
         })
     }
 
+    // A pre-release already sits on the release it leads up to: 2.0.0-rc.1
+    // carries a major bump, 1.1.0-beta.0 a minor one. Bumping it by a level
+    // it already carries releases it instead of skipping past it.
     pub fn bump_major(&self) -> Self {
+        if self.pre.is_some() && self.minor == 0 && self.patch == 0 {
+            return Self::new(self.major, 0, 0);
+        }
         Self::new(self.major + 1, 0, 0)
     }
 
     pub fn bump_minor(&self) -> Self {
+        if self.pre.is_some() && self.patch == 0 {
+            return Self::new(self.major, self.minor, 0);
+        }
         Self::new(self.major, self.minor + 1, 0)
     }
 
     pub fn bump_patch(&self) -> Self {
+        if self.pre.is_some() {
+            return Self::new(self.major, self.minor, self.patch);
+        }
         Self::new(self.major, self.minor, self.patch + 1)
     }
 }
@@ -74,6 +86,36 @@ impl fmt::Display for Version {
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("invalid version string: {0}")]
 pub struct VersionParseError(String);
+
+/// A manifest whose version isn't `x.y.z`. Carries the package name, when
+/// the manifest has one, so detection can skip an ignored package quietly.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "{key} \"{value}\" in {} is not a semver version (expected x.y.z, e.g. \"1.0.0\")",
+    manifest.display()
+)]
+pub struct ManifestVersionError {
+    pub manifest: PathBuf,
+    pub key: &'static str,
+    pub value: String,
+    pub name: Option<String>,
+}
+
+/// `Version::parse` for the `key` value read from `manifest`, with an error
+/// that names the file.
+pub(crate) fn parse_manifest_version(
+    value: &str,
+    manifest: &std::path::Path,
+    key: &'static str,
+    name: Option<&str>,
+) -> Result<Version, ManifestVersionError> {
+    Version::parse(value).map_err(|_| ManifestVersionError {
+        manifest: manifest.to_path_buf(),
+        key,
+        value: value.to_string(),
+        name: name.map(str::to_string),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackageType {
@@ -169,6 +211,17 @@ mod tests {
     fn version_bump_major() {
         let v = Version::new(1, 2, 3).bump_major();
         assert_eq!(v, Version::new(2, 0, 0));
+    }
+
+    #[test]
+    fn bump_releases_a_pre_release_that_already_has_the_level() {
+        let v = |s: &str| Version::parse(s).unwrap();
+        assert_eq!(v("1.0.1-beta.0").bump_patch(), v("1.0.1"));
+        assert_eq!(v("1.0.1-beta.0").bump_minor(), v("1.1.0"));
+        assert_eq!(v("1.1.0-beta.0").bump_minor(), v("1.1.0"));
+        assert_eq!(v("1.1.0-beta.0").bump_major(), v("2.0.0"));
+        assert_eq!(v("2.0.0-rc.1").bump_major(), v("2.0.0"));
+        assert_eq!(v("2.0.0-rc.1").bump_minor(), v("2.0.0"));
     }
 
     #[test]

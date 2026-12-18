@@ -165,6 +165,30 @@ pub(crate) fn run_git(repo_root: &Path, args: &[&str]) -> anyhow::Result<Option<
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned()))
 }
 
+/// Runs git with `input` on stdin and returns its output, whatever the
+/// exit status.
+pub(crate) fn output_with_input(
+    repo_root: &Path,
+    args: &[&str],
+    input: &str,
+) -> anyhow::Result<std::process::Output> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .args(args)
+        .current_dir(repo_root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|_| ChangesetterError::GitNotFound)?;
+    // A git that exits before reading all of stdin closes the pipe; its exit
+    // status says why, so the write error isn't the one to report.
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    Ok(child.wait_with_output()?)
+}
+
 pub fn git_add(repo_root: &Path, paths: &[&str]) -> anyhow::Result<()> {
     let mut cmd = Command::new("git");
     cmd.arg("add").current_dir(repo_root);
@@ -182,10 +206,10 @@ pub fn git_add(repo_root: &Path, paths: &[&str]) -> anyhow::Result<()> {
 }
 
 pub fn git_commit(repo_root: &Path, message: &str) -> anyhow::Result<()> {
-    let output = Command::new("git")
-        .args(["commit", "-m", message])
-        .current_dir(repo_root)
-        .output()?;
+    let mut args = identity_fallback(repo_root)?;
+    args.extend(["commit", "-F", "-"].map(str::to_string));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = output_with_input(repo_root, &args, message)?;
     if !output.status.success() {
         anyhow::bail!(
             "git commit failed: {}",
@@ -241,18 +265,19 @@ pub fn git_tag(repo_root: &Path, tag: &str, message: Option<&str>) -> anyhow::Re
             format!("{m}\n")
         }
     });
-    let output = if let Some(msg) = &message {
-        Command::new("git")
-            .args(["tag", "-a", tag, "-m", msg, "--cleanup=verbatim"])
-            .current_dir(repo_root)
-            .output()?
-    } else {
+    // An annotated tag needs a tagger, which a fresh CI agent may not have.
+    let mut args = identity_fallback(repo_root)?;
+    // The message goes on stdin: a long changelog section passed as an
+    // argument overruns the command line limit, 32767 characters on Windows.
+    match &message {
+        Some(_) => {
+            args.extend(["tag", "-a", tag, "-F", "-", "--cleanup=verbatim"].map(str::to_string))
+        }
         // tag.gpgSign would turn this into a signed tag that needs a message.
-        Command::new("git")
-            .args(["tag", "--no-sign", tag])
-            .current_dir(repo_root)
-            .output()?
-    };
+        None => args.extend(["tag", "--no-sign", tag].map(str::to_string)),
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = output_with_input(repo_root, &args, message.as_deref().unwrap_or_default())?;
     if !output.status.success() {
         anyhow::bail!(
             "git tag failed: {}",
