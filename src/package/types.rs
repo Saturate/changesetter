@@ -87,6 +87,36 @@ impl fmt::Display for Version {
 #[error("invalid version string: {0}")]
 pub struct VersionParseError(String);
 
+/// A manifest whose version isn't `x.y.z`. Carries the package name, when
+/// the manifest has one, so detection can skip an ignored package quietly.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "{key} \"{value}\" in {} is not a semver version (expected x.y.z, e.g. \"1.0.0\")",
+    manifest.display()
+)]
+pub struct ManifestVersionError {
+    pub manifest: PathBuf,
+    pub key: &'static str,
+    pub value: String,
+    pub name: Option<String>,
+}
+
+/// `Version::parse` for the `key` value read from `manifest`, with an error
+/// that names the file.
+pub(crate) fn parse_manifest_version(
+    value: &str,
+    manifest: &std::path::Path,
+    key: &'static str,
+    name: Option<&str>,
+) -> Result<Version, ManifestVersionError> {
+    Version::parse(value).map_err(|_| ManifestVersionError {
+        manifest: manifest.to_path_buf(),
+        key,
+        value: value.to_string(),
+        name: name.map(str::to_string),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackageType {
     Cargo,

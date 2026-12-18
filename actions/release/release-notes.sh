@@ -26,9 +26,21 @@ changelog="${2:-CHANGELOG.md}"
 # in the bodies it writes, so only a "## " line inside a code block in a
 # changeset body can end a section early, and `changesetter add`/`status`
 # warn about those.
+#
+# Other tools write some releases at level 1 or 3, like standard-version's
+# patch releases ("### [1.0.1](...) (2024-01-02)"), and those end a section
+# too. Changeset body headings are written at level 4 and below, but a body
+# heading at these levels could be anything, so the whole line must be a
+# release: a version list, bare or in brackets with an optional link, then
+# optionally a date in parentheses or after " - ".
 awk -v version="$version" '
+  BEGIN {
+    v = "[vV]?[0-9]+[.][0-9]+[.][0-9]+[-+.0-9A-Za-z]*"
+    vlist = v "(, " v ")*"
+    other_level = "^(#|###) (\\[" vlist "\\](\\([^)]*\\))?|" vlist ")( \\([0-9][^)]*\\)| - [0-9].*)?$"
+  }
   { sub(/[ \t\r]+$/, "") }
-  /^## (Unreleased|\[Unreleased\])$/ || /^## (\[[vV]?|[vV])[0-9]+\.[0-9]+\.[0-9]+/ || /^\[(Unreleased|[vV]?[0-9]+\.[0-9]+\.[0-9]+[^]]*)\]: / {
+  /^## (Unreleased|\[Unreleased\])$/ || /^## (\[[vV]?|[vV])[0-9]+\.[0-9]+\.[0-9]+/ || /^\[(Unreleased|[vV]?[0-9]+\.[0-9]+\.[0-9]+[^]]*)\]: / || $0 ~ other_level {
     if (found) exit
     next
   }

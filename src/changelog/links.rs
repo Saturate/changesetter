@@ -89,7 +89,10 @@ impl Repo {
         // Azure DevOps Server runs on any host, but its repository URLs
         // all have a `/_git/` segment followed by the repository name; a
         // repository that is itself named `_git` has nothing after it.
-        let forge = if hosted_azure || format!("/{path}").contains("/_git/") {
+        let known_other = ["github.com", "gitlab.com"]
+            .iter()
+            .any(|h| host_l == *h || host_l.ends_with(&format!(".{h}")));
+        let forge = if hosted_azure || (!known_other && format!("/{path}").contains("/_git/")) {
             // ssh.dev.azure.com:v3/org/project/repo -> dev.azure.com/org/project/_git/repo
             if hosted_azure && let Some(rest) = path.strip_prefix("v3/") {
                 let parts: Vec<&str> = rest.splitn(3, '/').collect();
@@ -745,6 +748,28 @@ mod tests {
         assert_eq!(
             set.work_item_url(5),
             Some("https://ado.corp.example/tfs/Main/_workitems/edit/5".into())
+        );
+    }
+
+    #[test]
+    fn a_git_segment_on_github_or_gitlab_is_not_azure_devops() {
+        assert_eq!(
+            Repo::parse("https://gitlab.com/group/_git/repo")
+                .unwrap()
+                .forge,
+            Forge::GitLab
+        );
+        assert_eq!(
+            Repo::parse("git@github.com:owner/_git/repo.git")
+                .unwrap()
+                .forge,
+            Forge::GitHub
+        );
+        assert_eq!(
+            Repo::parse("ssh://git@ssh.github.com:443/owner/_git/repo")
+                .unwrap()
+                .forge,
+            Forge::GitHub
         );
     }
 

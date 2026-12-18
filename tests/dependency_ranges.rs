@@ -378,6 +378,11 @@ fn pre_exit_releases_every_package_left_on_a_pre_release() {
     assert_eq!(npm_version(dir.path(), "packages/a"), "1.0.1");
     assert_eq!(npm_version(dir.path(), "packages/b"), "1.0.1");
     assert_eq!(npm_version(dir.path(), "packages/c"), "1.0.0");
+    let changelog = read(dir.path(), "CHANGELOG.md");
+    assert!(
+        changelog.contains("Stable release of 1.0.1\n"),
+        "{changelog}"
+    );
     assert!(!dir.path().join(".changeset/pre.json").exists());
 }
 
@@ -527,4 +532,75 @@ fn chart_dependency_that_cannot_be_edited_fails_before_anything_is_written() {
         "apiVersion: v2\nname: core\nversion: 1.0.0\n"
     );
     assert_eq!(read(dir.path(), "charts/app/Chart.yaml"), app);
+}
+
+#[test]
+fn a_member_pinning_the_root_crate_that_shares_its_version_moves_the_pin() {
+    let dir = repo(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/cli\"]\nresolver = \"2\"\n\n[workspace.package]\nversion = \"0.2.0\"\nedition = \"2021\"\n\n[package]\nname = \"mylib\"\nversion.workspace = true\nedition.workspace = true\n",
+        ),
+        ("src/lib.rs", LIB),
+        (
+            "crates/cli/Cargo.toml",
+            "[package]\nname = \"mylib-cli\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nmylib = { path = \"../..\", version = \"0.2.0\" }\n",
+        ),
+        ("crates/cli/src/lib.rs", LIB),
+    ]);
+    changeset(dir.path(), "feature", "mylib: minor");
+    release(dir.path(), true).unwrap();
+
+    assert!(
+        read(dir.path(), "crates/cli/Cargo.toml").contains("version = \"0.3.0\" }"),
+        "{}",
+        read(dir.path(), "crates/cli/Cargo.toml")
+    );
+    let meta = cargo_metadata(dir.path());
+    assert!(meta.status.success(), "{meta:?}");
+}
+
+#[test]
+fn leaving_pre_mode_with_nothing_on_a_pre_release_removes_pre_json() {
+    let dir = npm_workspace("", &[("a", A)]);
+    let pre = |command| changesetter::cli::pre::run_in(dir.path(), &PreArgs { command }).unwrap();
+    pre(PreCommand::Enter {
+        tag: "beta".to_string(),
+    });
+    pre(PreCommand::Exit);
+    commit_all(dir.path());
+
+    release(dir.path(), false).unwrap();
+
+    assert!(!dir.path().join(".changeset/pre.json").exists());
+    assert_eq!(git(dir.path(), &["status", "--porcelain"]), "");
+    assert_eq!(
+        git(dir.path(), &["log", "-1", "--format=%s"]),
+        "chore: leave pre mode\n"
+    );
+    assert_eq!(npm_version(dir.path(), "packages/a"), "1.0.0");
+}
+
+#[test]
+fn leaving_pre_mode_with_only_a_changelog_note_is_titled_for_the_note() {
+    let dir = npm_workspace("", &[("a", A)]);
+    let pre = |command| changesetter::cli::pre::run_in(dir.path(), &PreArgs { command }).unwrap();
+    pre(PreCommand::Enter {
+        tag: "beta".to_string(),
+    });
+    pre(PreCommand::Exit);
+    std::fs::write(
+        dir.path().join(".changeset/note.md"),
+        "---\n\"@s/a\": none\n---\n\nA note title\n\nbody\n",
+    )
+    .unwrap();
+    commit_all(dir.path());
+
+    release(dir.path(), false).unwrap();
+
+    assert_eq!(
+        git(dir.path(), &["log", "-1", "--format=%s"]),
+        "chore: add unreleased changelog notes\n"
+    );
+    assert!(!dir.path().join(".changeset/pre.json").exists());
 }

@@ -214,6 +214,45 @@ pub(crate) fn unclosed_fence(text: &str) -> Option<(char, usize)> {
     scan(&lines).1
 }
 
+/// The line that closes an HTML comment `text` leaves open, if it leaves
+/// one. Rendered, everything below such a comment would be hidden.
+///
+/// An HTML block opens at a line outside fenced code that starts with
+/// `<!--` (indented at most 3 spaces) and passes through as raw HTML up to
+/// the line holding its first `-->`. Within it, comments open and close in
+/// order, so `<!-- a --> <!-- b` ends the block with `b` still open. While
+/// the block runs, a `-->` line closes the comment; after it ends, a plain
+/// `-->` would be escaped as text, so the closer is an HTML block of its
+/// own, `<!-- -->`, whose `-->` closes the open comment.
+pub(crate) fn unclosed_html_comment(text: &str) -> Option<&'static str> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let (code, _) = scan(&lines);
+    let mut in_block = false;
+    let mut in_comment = false;
+    for (line, is_code) in lines.iter().zip(code) {
+        if !in_block && !is_code {
+            let (cols, start) = indent_width(line);
+            in_block = cols <= 3 && line[start..].starts_with("<!--");
+        }
+        if !in_block {
+            continue;
+        }
+        let mut rest = *line;
+        loop {
+            let marker = if in_comment { "-->" } else { "<!--" };
+            let Some(at) = rest.find(marker) else { break };
+            in_comment = !in_comment;
+            rest = &rest[at + marker.len()..];
+        }
+        in_block = !line.contains("-->");
+    }
+    match (in_comment, in_block) {
+        (false, _) => None,
+        (true, true) => Some("-->"),
+        (true, false) => Some("<!-- -->"),
+    }
+}
+
 /// Per line of `text` (split after each '\n'), whether it's fenced code.
 pub(crate) fn fenced_lines(text: &str) -> Vec<bool> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
@@ -284,8 +323,8 @@ fn demoted_level(level: usize, is_first: bool) -> usize {
 /// the body's first line is the entry's title and is written at the entry
 /// level, `####`. Any other heading of that level or higher (ATX or Setext)
 /// becomes `#####`, keeping its indent. Fenced code is left alone, and a fence
-/// the body never closes gets closed, so the rest of the changelog doesn't
-/// render as code.
+/// or HTML comment the body never closes gets closed, so the rest of the
+/// changelog doesn't render as code or vanish.
 pub fn demote_headings(body: &str) -> String {
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
     let (code, unclosed) = scan(&lines);
@@ -346,16 +385,24 @@ pub fn demote_headings(body: &str) -> String {
     }
     let mut out = out.concat();
     if let Some((c, run)) = unclosed {
-        let ends_with_newline = out.ends_with('\n');
-        if !ends_with_newline {
-            out.push('\n');
-        }
-        out.push_str(&c.to_string().repeat(run));
-        if ends_with_newline {
-            out.push('\n');
-        }
+        push_line(&mut out, &c.to_string().repeat(run));
+    }
+    if let Some(closer) = unclosed_html_comment(&out) {
+        push_line(&mut out, closer);
     }
     out
+}
+
+/// Appends `line`, keeping whether `out` ended with a newline.
+fn push_line(out: &mut String, line: &str) {
+    let ends_with_newline = out.ends_with('\n');
+    if !ends_with_newline {
+        out.push('\n');
+    }
+    out.push_str(line);
+    if ends_with_newline {
+        out.push('\n');
+    }
 }
 
 #[cfg(test)]
@@ -473,6 +520,37 @@ mod tests {
             "Fix\n\n```sh\necho unclosed\n```\n"
         );
         assert_eq!(demote_headings("Fix\n\n~~~~\nx"), "Fix\n\n~~~~\nx\n~~~~");
+    }
+
+    #[test]
+    fn an_unclosed_html_comment_is_closed() {
+        assert_eq!(
+            demote_headings("Fix\n\n<!-- TODO: notes\nmore\n"),
+            "Fix\n\n<!-- TODO: notes\nmore\n-->\n"
+        );
+        assert_eq!(demote_headings("Fix\n  <!-- x"), "Fix\n  <!-- x\n-->");
+        // The HTML block ends at the line with the first `-->`, but the
+        // second comment on it is still open in the HTML it passes through,
+        // and a plain `-->` line after the block would be escaped as text.
+        assert_eq!(
+            demote_headings("Fix\n\n<!-- a --> <!-- b\n\nmore\n"),
+            "Fix\n\n<!-- a --> <!-- b\n\nmore\n<!-- -->\n"
+        );
+        assert_eq!(
+            demote_headings("<!-- a\n--> <!-- b\nc\n"),
+            "<!-- a\n--> <!-- b\nc\n<!-- -->\n"
+        );
+        for body in [
+            "Fix\n\n<!-- closed -->\n",
+            "<!-- a --> <!-- b -->\n",
+            "<!-- a\n<!-- b\n-->\n",
+            "Fix\n\n<!-- over\ntwo lines -->\n",
+            "```html\n<!-- in code\n```\n",
+            "Inline <!-- isn't a block\n",
+            "    <!-- indented code\n",
+        ] {
+            assert_eq!(demote_headings(body), body, "{body:?}");
+        }
     }
 
     #[test]
