@@ -1,12 +1,21 @@
 {
   "pages": [
+    "---Start here---",
     "index",
-    "cli",
-    "configuration",
-    "changeset-format",
     "adapters",
+    "changeset-format",
+    "release-workflow",
+    "---Set up CI---",
     "github-actions",
     "azure-devops",
+    "---Customize---",
+    "changelogs",
+    "changelog-templates",
+    "dependencies",
+    "version-pr-description",
+    "---Reference---",
+    "cli",
+    "configuration",
     "recipes"
   ]
 }

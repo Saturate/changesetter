@@ -96,11 +96,17 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 ```
 
-When changesets are pending, the action bumps versions, updates changelogs, commits, tags, pushes, and creates GitHub Releases with the changelog as the body. The commit and its tags go up in one atomic push, so a tag that already exists on the remote rejects the whole push and leaves the remote as it was. Changesets that release nothing (only `none` bumps, or empty ones) still make a commit, which is pushed with `released` set to `false`.
+When changesets are pending, the action bumps versions, updates changelogs, commits, tags, pushes, and creates GitHub Releases with the changelog as the body. When none are pending, it does nothing.
 
-When no changesets are pending, the action does nothing. Direct release only runs on a push to a branch: on a tag or pull request run it fails before changing anything, since there is no branch to push the release to.
+- The commit and its tags go up in one atomic push, so a tag that already exists on the remote rejects the whole push and leaves the remote as it was.
+- Changesets that release nothing (only `none` bumps, or empty ones) still make a commit, which is pushed with `released` set to `false`.
+- It only runs on a push to a branch. On a tag or pull request run it fails before changing anything, since there is no branch to push the release to.
 
-Before releasing, the action deletes local tags that origin doesn't have: a self-hosted runner keeps them from a run whose push was rejected, and `release` would refuse that version forever. Re-running a failed job is safe once the push landed: when the branch on origin is already the release commit made on top of the run's commit, with its tags, the action skips `release`, checks out that commit and sets `released` and `releases` from its tags (`releases` then has `name`, `version`, `tag` and `changelog`), so the GitHub Releases step and publish steps after it run again.
+### Re-running a failed release
+
+Re-running a failed job is safe once the push landed. When the branch on origin is already the release commit made on top of the run's commit, with its tags, the action skips `release`, checks out that commit and sets `released` and `releases` from its tags, so the GitHub Releases step and publish steps after it run again. `releases` then has `name`, `version`, `tag` and `changelog`.
+
+Before releasing, the action deletes local tags that origin doesn't have. A self-hosted runner keeps them from a run whose push was rejected, and `release` would refuse that version forever.
 
 ### Inputs
 
@@ -152,20 +158,32 @@ jobs:
 ```
 
 The flow:
-1. Push to main with pending changesets: creates/updates a PR on `changesetter/version-packages` branch with label `changesetter:version`. Its description is a changelog preview: a section per package with its version change and the entries going into its changelog, and packages bumped only by a dependency cascade on one line each. [`[version_pr]`](/configuration#version-pr-description) picks another layout or your own template.
+1. Push to main with pending changesets: creates/updates a PR on `changesetter/version-packages` branch with label `changesetter:version`. Its description is a changelog preview: a section per package with its version change and the entries going into its changelog, and packages bumped only by a dependency cascade on one line each. [`[version_pr]`](/version-pr-description) picks another layout or your own template.
 2. Push to main whose HEAD is the merge commit of a version PR: releases every package whose version the PR changed. Each gets a tag in your configured tag format at the merge commit, annotated with that version's changelog section, plus a GitHub Release with the same notes. Pre-release versions become pre-releases.
 3. Any other push without pending changesets: does nothing
 
 A version PR merge that also brings in changesets merged while it was open does both: it releases, then opens a new version PR for those changesets.
 
-Releasing is safe to repeat. Tags and GitHub Releases that already exist are left alone. A re-run of the merge's own run sets `released` again with every tag of the merge, so publish steps that never ran because a later step failed run on the re-run. If the run for a merge was cancelled or failed partway, the next push to main finishes the release of the last merged version PR, and then `released` only has what that run created, so later pushes don't publish it again. On a `pull_request` or `pull_request_target` run, or any run for a ref other than the `base` branch (a `workflow_dispatch` on a feature branch, a merge queue run), version-PR mode does nothing, since those check out unmerged code. `base` defaults to the repository's default branch, read from the event, or from origin's `HEAD` for events without the repository in their payload. A workflow that releases from another branch, such as `release/1.x`, has to set `base` to it; before, the action used the branch the run was for.
+### Re-runs and interrupted releases
+
+Releasing is safe to repeat. Tags and GitHub Releases that already exist are left alone.
+
+- **Re-running the merge's own run** sets `released` again with every tag of the merge, so publish steps that never ran because a later step failed run on the re-run.
+- **If the run for a merge was cancelled or failed partway**, the next push to main finishes the release of the last merged version PR. `released` then only has what that run created, so later pushes don't publish it again.
+
+### Which runs it acts on
+
+Version-PR mode only acts on the `base` branch. On a `pull_request` or `pull_request_target` run, or a run for any other ref (a `workflow_dispatch` on a feature branch, a merge queue run), it does nothing, since those check out unmerged code.
+
+`base` defaults to the repository's default branch, read from the event, or from origin's `HEAD` for events without the repository in their payload. A workflow that releases from another branch, such as `release/1.x`, has to set `base` to it.
 
 The action runs [`changesetter version-pr --provider github`](/cli#changesetter-version-pr), which makes the API calls itself with the `token` input, so pipelines that don't use the action can run the same loop.
 
 Requirements:
 - changesetter 0.9.0 or newer (`changesetter version-pr`). The default `version: latest` covers this.
 - `pull-requests: write` to create PRs.
-- Any fetch depth for releasing. A shallow checkout fetches the merge and its parent when it needs them, and existing tags are checked on origin. A [`[version_pr]`](/configuration#version-pr-description) `table` preset or custom template, a [changelog template](/configuration#changelog-template) and a grouped changelog with `links` use pull request numbers and commits, which are read from the history, and a changelog template's `previous_tag` needs the tags: use `fetch-depth: 0`, or they're left out.
+- Any fetch depth for releasing. A shallow checkout fetches the merge and its parent when it needs them, and existing tags are checked on origin.
+- `fetch-depth: 0` if you use a [`[version_pr]`](/version-pr-description) `table` preset or custom template, a [changelog template](/changelog-templates) or a grouped changelog with `links`. They take pull request numbers and commits from the history, and a changelog template's `previous_tag` needs the tags. Without it they're left out.
 
 The `concurrency` group prevents races when multiple pushes arrive in quick succession. `cancel-in-progress: false` keeps the release run for a merge from being cancelled by the next push; if one is cancelled anyway, the next push picks it up.
 

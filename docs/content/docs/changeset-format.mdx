@@ -94,7 +94,7 @@ None-bump entries appear in the changelog under a configurable heading (default:
 
 A changeset that bumps one package and is `none` for another is listed only in the bumped package's release, also with `per_package = true`.
 
-When the changelog gets no new version in the same release run, the entries go under an `## Unreleased` heading at the top and move into the next version that changelog gets. See [Configuration](/configuration#none-bump-entries-without-a-release).
+When the changelog gets no new version in the same release run, the entries go under an `## Unreleased` heading at the top and move into the next version that changelog gets. See [Configuration](/changelogs#none-bump-entries-without-a-release).
 
 ## Empty changesets
 
@@ -113,7 +113,7 @@ The two fences must be whole `---` lines. An empty changeset whose body has a `p
 
 ## Type and scope
 
-A changeset can name a conventional type and a scope. They decide only where the entry is listed in a [grouped changelog](/configuration#grouped-changelogs) and what `--output json` reports. The bump alone decides the version.
+A changeset can name a conventional type and a scope. They decide only where the entry is listed in a [grouped changelog](/changelogs#grouped-changelogs) and what `--output json` reports. The bump alone decides the version.
 
 ```markdown
 ---

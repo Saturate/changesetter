@@ -186,9 +186,7 @@ Azure DevOps doesn't have a "GitHub Releases" equivalent. The release is the git
 
 Instead of releasing on every merge, create a PR that batches pending changesets. Merging that PR triggers the release.
 
-`pr: none` only turns off this YAML's own pull request trigger. A branch policy's build validation still queues this pipeline for every pull request into main, on the PR's unmerged code. `version-pr` checks why it runs: on a pull request build (`BUILD_REASON` is `PullRequest`) or a build of any branch other than `--base` (`BUILD_SOURCEBRANCH`), it says so in the log and exits 0 without tagging, pushing or calling the API. Versions up to 0.15.1 don't check, and push the pull request's changesets into the version PR: with those, keep the release pipeline out of build validation policies.
-
-Only the build for the version PR's merge commit releases, so leave `batch` off in the trigger. With `batch: true`, a push that lands while that build is queued folds the merge commit into a later build, and the release never happens.
+Leave `batch` off in the trigger. Only the build for the version PR's merge commit releases, and with `batch: true` a push that lands while that build is queued folds the merge commit into a later build.
 
 ```yaml
 trigger:
@@ -228,19 +226,60 @@ steps:
 
 `changesetter version-pr` does the whole loop, reading `SYSTEM_ACCESSTOKEN`, `SYSTEM_COLLECTIONURI`, `SYSTEM_TEAMPROJECT`, `BUILD_REPOSITORY_ID`, `BUILD_SOURCEVERSION`, `BUILD_REASON` and `BUILD_SOURCEBRANCH` from the job. Only the token has to be mapped in with `env:`; Azure Pipelines doesn't expose it otherwise.
 
-1. It asks Azure DevOps whether the commit being built is the merge commit of a completed `changesetter/version-packages` PR. It matches by merge commit, because the newest completed version PR stays completed forever and an active PR's merge commit is the test merge its PR validation builds run on. A failed API call fails the step instead of looking like "not a version PR". If it isn't, it takes the newest completed version PR into `--base` instead, when the API says that PR's merge commit is in the history of the commit being built: the next push then finishes a release whose build was cancelled or failed partway. A release that did finish only finds its tags already there, so nothing is released twice.
-2. For that merge, it runs [`tag --since <merge target> --push`](/cli#changesetter-tag): every package whose version the merge changed gets its tag, minus `[tag] skip`. Azure Repos has no atomic push, so the tags go in one plain push; if one doesn't make it, rerunning the job pushes the rest. The merge target comes from the PR, and is fetched when the checkout is shallow.
-3. If changesets are pending (also right after a release, since changesets can land while the version PR is open), it runs `version` in a temporary worktree of HEAD, commits the result, force-pushes it as `changesetter/version-packages` and creates or updates the version PR. The build's own checkout isn't touched, so uncommitted changes and downloaded files in it never reach the version PR, and a failed bump leaves it as it was. `post_bump` hooks run in that worktree, which has no `node_modules` or other ignored files, so a hook needs to install what it uses (`pnpm install --lockfile-only` works). They run without `SYSTEM_ACCESSTOKEN`, and their output goes to the log. Git hooks don't run there. Only the version branch is pushed, so `main` stays protected.
+#### What each run does
 
-The version PR's description is a changelog preview: one section per package with its version change and the entries as they go into its changelog, without the "Updated dependencies" list (packages whose entries are identical share a section), packages bumped only by a dependency cascade on one line each, and none-bump notes listed by title. Azure DevOps caps descriptions at 4000 characters, so sections are dropped from the end when needed and a note names the packages left out.
+1. **Checks for a merged version PR.** It asks Azure DevOps whether the commit being built is the merge commit of a completed `changesetter/version-packages` PR. A failed API call fails the step instead of looking like "not a version PR".
+2. **Tags the release.** For that merge, it runs [`tag --since <merge target> --push`](/cli#changesetter-tag): every package whose version the merge changed gets its tag, minus `[tag] skip`.
+3. **Updates the version PR.** If changesets are pending, also right after a release, it runs `version` in a temporary worktree of HEAD, commits the result, force-pushes it as `changesetter/version-packages` and creates or updates the PR. Only that branch is pushed, so `main` stays protected.
 
-In a monorepo that releases many packages at once, that cap leaves room for a few sections. `preset = "table"` under [`[version_pr]`](/configuration#version-pr-description) lists every package in a table with its version and pull requests (`!4012`), then the changelog entries, and only those are dropped, unless the table itself is over the limit (see [Length limit](/configuration#length-limit)). `priority` decides whose entries are kept longest, and your own template can replace the layout.
+#### Interrupted releases
 
-A squash merge with a custom commit message has no `Merged PR 31:` line for changesetter to read the pull request from. For changesets whose commit names none, `version-pr` asks Azure DevOps which completed PR was merged as that commit, so the table, templates and a grouped changelog with `links` still show it. The lookup uses the same `SYSTEM_ACCESSTOKEN`. If it fails, `version-pr` warns and lists those entries without a pull request. `version-pr` then asks for each pull request's work items, the ones linked to it and the `AB#1234`s its description names, and lists them after the pull request as `AB#1234` in a grouped changelog with `links = true`. Templates get them as `work_items` either way. A pull request the API doesn't have, such as a number from history migrated from GitHub, is skipped with a warning. If the lookup fails, it warns and keeps the work items the commit messages name. `--print-context` and a local `changesetter version` don't call the API, so they show only what the commit messages name.
+If the commit isn't a version PR merge, it takes the newest completed version PR into `--base` instead, when that PR's merge commit is in the history of the commit being built. The next push then finishes a release whose build was cancelled or failed partway. A release that did finish only finds its tags already there, so nothing is released twice.
+
+Azure Repos has no atomic push, so the tags go in one plain push. If one doesn't make it, rerunning the job pushes the rest. The merge target comes from the PR, and is fetched when the checkout is shallow.
+
+#### Pull request builds
+
+`pr: none` only turns off this YAML's own pull request trigger. A branch policy's build validation still queues this pipeline for every pull request into main, on the PR's unmerged code. On such a build (`BUILD_REASON` is `PullRequest`), or a build of any branch other than `--base` (`BUILD_SOURCEBRANCH`), `version-pr` says so in the log and exits 0 without tagging, pushing or calling the API.
+
+Versions up to 0.15.1 don't check, and push the pull request's changesets into the version PR. With those, keep the release pipeline out of build validation policies.
+
+#### Hooks in the temporary worktree
+
+The build's own checkout isn't touched, so uncommitted changes and downloaded files in it never reach the version PR, and a failed bump leaves it as it was.
+
+`post_bump` hooks run in the worktree, which has no `node_modules` or other ignored files, so a hook needs to install what it uses (`pnpm install --lockfile-only` works). They run without `SYSTEM_ACCESSTOKEN`, and their output goes to the log. Git hooks don't run there.
+
+#### The version PR's description
+
+The description is a changelog preview:
+
+- one section per package with its version change and changelog entries, without the "Updated dependencies" list; packages whose entries are identical share a section
+- packages bumped only by a dependency cascade on one line each
+- none-bump notes listed by title
+
+Azure DevOps caps descriptions at 4000 characters, so sections are dropped from the end when needed and a note names the packages left out.
+
+In a monorepo that releases many packages at once, that cap leaves room for a few sections. `preset = "table"` under [`[version_pr]`](/version-pr-description) lists every package in a table with its version and pull requests (`!4012`), then the changelog entries, and only those are dropped, unless the table itself is over the limit (see [Length limit](/version-pr-description#length-limit)). `priority` decides whose entries are kept longest, and your own template can replace the layout.
+
+#### Pull requests and work items
+
+`version-pr` asks Azure DevOps for what the commit messages don't say, using the same `SYSTEM_ACCESSTOKEN`:
+
+- **Pull requests.** A squash merge with a custom commit message has no `Merged PR 31:` line. For changesets whose commit names no pull request, it asks which completed PR was merged as that commit, so the table, templates and a grouped changelog with `links` still show it. If the lookup fails, it warns and lists those entries without one.
+- **Work items.** It asks for the ones linked to each pull request and the `AB#1234`s its description names, and lists them after the pull request in a grouped changelog with `links = true`. Templates get them as `work_items` either way. If the lookup fails, it warns and keeps the work items the commit messages name.
+
+A pull request the API doesn't have, such as a number from history migrated from GitHub, is skipped with a warning. `--print-context` and a local `changesetter version` don't call the API, so they show only what the commit messages name.
+
+#### Options and output
 
 With `--output json` it prints `{"merged_pr", "commit", "recovered", "tags", "released", "version_pr"}`, where `tags` is the [`tag --output json`](/cli#changesetter-tag) list and `version_pr` is `{"id", "url", "created"}` or `null`. Options: `--title` (default `Version Packages`), `--base` for the branch the PR targets (default `main`), `--commit` to check another commit than the build's, and `--remote` (default `origin`). Without a git identity in the checkout, the version commit is authored as `changesetter`.
 
+#### One base per repository
+
 The open version PR is looked up by its target branch too, so pipelines for two bases don't update each other's PR. They do share the `changesetter/version-packages` branch, though, and each run force-pushes it, so the other base's PR would show this base's bump until its own pipeline runs again. Run `version-pr` for one base per repository.
+
+#### Tokens and the PR label
 
 The version PR gets the `changesetter:version` tag. Nothing reads it back on Azure DevOps, so if the build service may not create that tag (the project's **Create tag definition** permission, needed the first time only), `version-pr` warns and leaves the PR untagged.
 
@@ -252,7 +291,18 @@ For a more integrated experience, changesetter provides an Azure Pipelines exten
 
 The extension wraps the same CLI commands with native Azure DevOps integration: PR comment threads, work item linking, and pipeline variables.
 
-In version-PR mode, the `ChangsetterRelease` task runs [`changesetter version-pr --provider azure`](#version-pr-pattern) with the pipeline's variables, so it behaves as described there. The `base` input is the branch the version PR targets, `main` by default; set it for a repository on `master` or a pipeline that releases `release/1.x`. The `released`, `releases` (`[{ name, version, tag }]`) and `version` (the first release's) output variables cover the packages tagged for the merge; a tag that already exists on origin at that commit is still reported, so re-running a failed release build is safe and sets `released` again, as the CLI's own `released` JSON list does for the merge it builds. On a pull request build, or a build of a branch other than `base`, the task does nothing and sets `released` to `false`. In direct mode it first deletes local tags that origin doesn't have, which a self-hosted agent keeps from a run whose push failed and which would otherwise block every later release. `versionPrId` is the version PR it created or updated. The task needs changesetter 0.9.0 or newer; its default `version: latest` installs one.
+In version-PR mode, the `ChangsetterRelease` task runs [`changesetter version-pr --provider azure`](#version-pr-pattern) with the pipeline's variables, so it behaves as described there. It needs changesetter 0.9.0 or newer; its default `version: latest` installs one.
+
+- **`base`** is the branch the version PR targets, `main` by default. Set it for a repository on `master` or a pipeline that releases `release/1.x`. On a pull request build, or a build of another branch, the task does nothing and sets `released` to `false`.
+- **Re-running a failed release build is safe.** A tag that already exists on origin at that commit is still reported, so `released` is set again.
+- **In direct mode** it first deletes local tags that origin doesn't have. A self-hosted agent keeps those from a run whose push failed, and they would block every later release.
+
+| Output variable | Contents |
+|---|---|
+| `released` | `true` when something was released |
+| `releases` | `[{ name, version, tag }]`, the packages tagged for the merge |
+| `version` | The first release's version |
+| `versionPrId` | The version PR it created or updated |
 
 ## Permissions
 

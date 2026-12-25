@@ -1,0 +1,91 @@
+---
+title: Changelog Templates
+description: Write each version's changelog text with your own minijinja template.
+---
+
+A [minijinja](https://docs.rs/minijinja) template can write the text under each new version heading, in place of the layout `group`, `groups` and `links` give:
+
+```toml
+[changelog]
+template_file = ".changeset/changelog.md.j2"
+# template = """..."""   # or inline
+```
+
+Set at most one of `template` and `template_file`. The file is read relative to the repo root: from the working tree for `version` and `release`, and from the committed HEAD for `version-pr`, like the changesets. Without either, changelogs are written exactly as before.
+
+The template writes one release's text. changesetter still writes the `## 1.2.0 - 2026-12-08` heading above it (and `### <name>` in a shared monorepo changelog), and still adds the none-bump section and any [Unreleased notes](/changelogs#none-bump-entries-without-a-release) after it, since release notes and the next run find a version's notes by those headings. The same text goes to the changelog, the annotated tag message, the GitHub release and the version PR's `changelog` field. For a release with an "Updated dependencies" entry, the template is rendered a second time without it, for the version PR description's details; if that render fails, the description uses the full text. Existing sections are never rewritten, so a template change shows from the next version on.
+
+## Variables
+
+A template sees these variables:
+
+| Variable | Contents |
+|---|---|
+| `release` | `name`, `path` (relative to the repo root), `previous_version`, `version`, `bump`, `tag` (none when [`[tag] skip`](/configuration#packages-without-tags) covers the package) and `previous_tag` (the tag of `previous_version`, none when that tag isn't in the local repo, as on a first release or in a checkout without tags, or when it would be the same as `tag`; leaving pre-release mode, it's the last pre-release's tag) |
+| `entries` | The entries the default layout lists, in changeset order: entries of a `skip` group are left out, and so are empty ones in a grouped changelog |
+| `entries[]` | `text` (the entry as the default layout writes it; in a shared monorepo changelog, only the copy in `groups` moves headings below a `from` group's heading), `summary` (its first paragraph on one line, without heading, list or quote markers or a `feat(ui):` style prefix; empty when the body starts with code or a table), `body` (all of it, headings moved below the version's), `kind`, `scope`, `bump`, `group`, `pr`, `pr_url`, `work_items` (each with `id` and `url`, see [Links](/changelogs#links)), `commit`, `commit_url`, `author` (the git author name of the commit that added the changeset), `inherited_from` (the dependency an [`include_dependencies`](/dependencies#including-what-the-dependencies-changed) entry was copied from) and `generated` (written by changesetter for a cascade or fixed group) |
+| `groups` | The entries per heading in the default layout's order: in a grouped changelog each group in configured order, then `Other changes`; otherwise first the entries no `from` group takes, with no `title`, then each `from` group. Each has `title` and `entries` |
+| `heading_level` | The level for a heading inside the release: 3, or 4 in a shared monorepo changelog, where the release sits under `### <name>` |
+| `nested` | Whether the release sits under `### <name>` |
+| `date` | The date in the version heading |
+| `forge`, `repo_url` | `github`, `gitlab` or `azure_devops`, and the repository URL, when `links = true` gives one |
+
+`pr`, `pr_url`, `work_items`, `commit`, `commit_url` and `author` come from the git history (see the shallow clone note under [Links](/changelogs#links)); `pr_url`, `commit_url`, a work item's `url`, `forge` and `repo_url` also need `links = true`. A missing value is `none`, so test it with `{% if e.pr %}`; `work_items` is an empty list instead. `commit` is the full hash; `{{ e.commit[:7] }}` shortens it.
+
+## Filters and functions
+
+Filters and functions besides minijinja's own:
+
+- `pr_ref` writes a pull request the way the forge auto-links it: `#12` on GitHub, `!12` on GitLab and Azure DevOps. The forge comes from `links`, so without it `pr_ref` writes `#12`, which on GitLab and Azure DevOps is an issue or work item; set `links = true` there. `{{ pr_ref(12) }}` or `{{ e.pr | pr_ref }}`.
+- `linkify` turns issue references in a text into links, as `links = true` does in the default layout, including [`issue_links`](/changelogs#links) prefixes. Without `links` it returns the text unchanged.
+- `upper_first` uppercases the first character and leaves the rest alone; minijinja's `capitalize` lowercases the rest, so `Add OAuth login` would become `Add oauth login`.
+
+Blank lines at the start of the result and whitespace at its end are trimmed; the first line keeps its indent. A line holding only a `{% ... %}` tag leaves no blank line behind, and neither does a line ending in one, so write a value that's sometimes missing as an expression: `{{ " (" ~ e.author ~ ")" if e.author else "" }}`. Text is never HTML-escaped.
+
+## Errors
+
+A template that fails fails the run before any file is written, as does a variable that doesn't exist. So does a line in the result that would end the version's notes when they're read back: a `## 1.2.0` version heading, `## Unreleased`, a `[1.0.0]: ` link reference, and in a shared monorepo changelog any `### ` line, which would end the package's notes (use `heading_level` for headings inside a release). The readers don't know about code blocks, so such a line is refused there too; indent it to keep it. `version --dry-run` and `version-pr --print-context` render the template too, so they show such errors without writing anything, and `--print-context` shows each release's `changelog` as the template writes it.
+
+## Example
+
+A list with the pull request first and the author after, grouped as configured, and a link to GitHub's compare view:
+
+```jinja
+{% for g in groups %}
+{% if g.title %}
+{{ "#" * heading_level }} {{ g.title }}
+
+{% endif %}
+{% for e in g.entries %}
+- {% if e.pr %}{{ e.pr | pr_ref }} {% endif %}{{ e.summary | upper_first | linkify }}{{ " (" ~ e.author ~ ")" if e.author else "" }}
+{% endfor %}
+{% if not loop.last %}
+
+{% endif %}
+{% endfor %}
+{% if release.previous_tag and repo_url %}
+
+[Full diff]({{ repo_url }}/compare/{{ release.previous_tag }}...{{ release.tag }})
+{% endif %}
+```
+
+In a shared monorepo changelog with `group = true`, that writes:
+
+```markdown
+#### Features
+
+- #4 Add a button (Ada)
+- #9 Add a menu (Ada)
+
+#### Fixes
+
+- Fix the focus ring (Ada)
+
+[Full diff](https://github.com/o/r/compare/@d/ui@v1.0.0...@d/ui@v1.1.0)
+```
+
+`{{ e.text }}` keeps an entry's default formatting, for a template that only reorders or regroups.
+
+## Coming from git-cliff
+
+git-cliff templates use Tera, whose filters take named arguments, so they need small changes here: `split(pat="\n")` is `split("\n")`, `filter(attribute="scope", value="ui")` is `selectattr("scope", "eq", "ui")`, breaking entries are `selectattr("kind", "eq", "breaking")`, and `upper_first` works as in git-cliff.

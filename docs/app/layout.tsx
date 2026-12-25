@@ -23,6 +23,7 @@ export default function Layout({ children }: { children: ReactNode }) {
           <DocsLayout
             tree={source.pageTree}
             nav={{ title: 'changesetter' }}
+            githubUrl="https://github.com/Saturate/changesetter"
           >
             {children}
           </DocsLayout>

@@ -22,7 +22,7 @@ Create a new changeset file.
 | `--no-bump` | Shorthand for `--bump none` |
 | `--empty` | Write an [empty changeset](/changeset-format#empty-changesets) that names no package. Can't be combined with the other package flags |
 | `-m, --message <text>` | Change description, written as the body's first line in plain text |
-| `--type <type>` | Conventional type (`feat`, `fix`, `perf`, ...) for [grouped changelogs](/configuration#grouped-changelogs) |
+| `--type <type>` | Conventional type (`feat`, `fix`, `perf`, ...) for [grouped changelogs](/changelogs#grouped-changelogs) |
 | `--scope <scope>` | Scope shown as `**scope:**` in front of the entry in grouped changelogs |
 
 When run without flags in a terminal, prompts interactively for packages, bump level, and description. When stdin is not a TTY (CI), `--package`, `--bump` (or `--no-bump`) and `--message` are required, unless `--empty` is given. `--type` and `--scope` are always optional; see [Type and scope](/changeset-format#type-and-scope).
@@ -37,13 +37,34 @@ Verify that at least one changeset file exists. Used in CI to enforce changeset 
 | `--output json` | Write structured JSON to stdout |
 | `--strict` | With `--base`, fail instead of warn when a changed package has no changeset, or when an `ignore` entry matches no package |
 
-Without `--base`, checks every changeset in the changeset directory. With `--base`, finds the changeset files changed since the branch left `<ref>`: added, changed or deleted, whether committed on the branch, staged, unstaged or untracked (files matched by `.gitignore` don't count). That lets a pre-commit hook or local gate run `changesetter check --base origin/main` before the changeset is committed. CI checkouts are clean, so there it only sees committed files. It fails if one of the changesets can't be parsed, and refuses a changeset that is a symlink. A branch that only deletes changesets, like a version PR, passes. If nothing at all changed since `<ref>` (no commits, no staged, unstaged or untracked files), the check passes, since there is nothing to describe. That covers a gate run on `main` against `origin/main`.
+Without `--base`, checks every changeset in the changeset directory. With `--base`, it checks the changesets the branch added, changed or deleted since it left `<ref>`.
 
-Every package a counted changeset names must be one `version` can bump: a detected package that `ignore` doesn't exclude, or `default` in a single-package repo. A name that doesn't match fails the check with exit code 1, listing each file and name, so a typo is caught on the PR instead of failing the version PR on `main`. Deleted changesets aren't checked.
+#### Which changesets count with `--base`
 
-With `--base`, the check also maps every changed file to the package whose directory holds it (the deepest one, so a root package doesn't claim files in a nested package) and warns about packages that changed with no changeset on the branch naming them. A `none` bump counts as naming the package. It's a warning because a dependency cascade or a deliberately unversioned change can be right; `--strict` makes it fail. Files under the changeset directory don't count. On a branch that only deletes changesets, like a version PR, manifests, lockfiles and changelogs don't count either, since `version` rewrites those; its other changes still need a changeset. An [empty changeset](/changeset-format#empty-changesets) names no package, so it doesn't cover a change inside one: use `<package>: none` for that. A nameless single package is reported as `default`.
+- Committed, staged, unstaged and untracked files all count, except files `.gitignore` matches. A pre-commit hook can therefore run the check before the changeset is committed. CI checkouts are clean, so there it only sees committed files.
+- A changeset that can't be parsed, or that is a symlink, fails the check.
+- A branch that only deletes changesets, like a version PR, passes.
+- If nothing at all changed since `<ref>`, the check passes. That covers a run on `main` against `origin/main`.
+
+#### Unknown package names
+
+Every package a counted changeset names must be one `version` can bump: a detected package that `ignore` doesn't exclude, or `default` in a single-package repo. Any other name fails the check with exit code 1 and is listed with its file, so a typo is caught on the PR instead of failing the version PR on `main`. Deleted changesets aren't checked.
+
+#### Changed packages without a changeset
+
+With `--base`, the check warns about packages that changed with no changeset on the branch naming them. It's a warning because a dependency cascade or a deliberately unversioned change can be right; `--strict` makes it fail.
+
+- Each changed file belongs to the deepest package directory that holds it, so a root package doesn't claim files in a nested one.
+- A `none` bump counts as naming the package. An [empty changeset](/changeset-format#empty-changesets) names no package, so use `<package>: none` for a change inside one.
+- Files under the changeset directory don't count.
+- On a branch that only deletes changesets, like a version PR, manifests, lockfiles and changelogs don't count either, since `version` rewrites those. Its other changes still need a changeset.
+- A nameless single package is reported as `default`.
+
+#### `ignore` entries that match nothing
 
 When it has changesets to check, it also warns about each `ignore` entry that matches no detected package. `ignore` takes package names, so a path or a typo ignores nothing and the package is still versioned and released. When the entry is a package's directory, the warning names that package. `--strict` makes this fail too.
+
+#### JSON output
 
 The JSON has these keys:
 
@@ -151,9 +172,28 @@ The JSON has `releases` (each with `name`, `version`, `previous_version`, `bump`
 
 `--no-commit` bumps the manifests and writes the changelogs, then stops, leaving you to commit, tag and publish. Use it when the build has to run on the bumped version before anything is committed. See [Build before committing](/recipes/build-before-commit).
 
-Before it writes anything, `release` checks the tags it will create, also with `--dry-run` and `--no-commit`. If one already exists locally, an existing tag is in its way (git stores tags as paths, so a tag `ui` blocks `ui/v1.0.1`), two releases format to the same tag name, or git rejects the name (a space in a Godot project name, for example), it fails and leaves the repository as it was. It doesn't ask the remote, so a checkout without tags can't see a tag that exists only there. The GitHub Action and the Azure DevOps task push the release commit together with its tags, by name, in one `git push --atomic`, so such a tag rejects the whole push and the remote stays as it was. Azure Repos has no atomic push, so there the task first stops if origin already has one of the tags, then pushes the commit, then the tags. Push the same way in your own pipeline: `--follow-tags` skips a tag the remote already has, and lightweight tags.
+### Tag checks
 
-If tagging fails after the version commit, for example because tag signing fails, the error lists the tags that weren't created. Run [`changesetter tag --since HEAD^`](#changesetter-tag) to create them once the cause is fixed. In CI the commit was never pushed, so once the cause is fixed, rerunning the job is enough. A later `release` finds no changesets to release, so it warns when the last commit bumped versions that have no local tag. It skips that check in a shallow clone and in a clone without any tags, whose tags were usually never fetched.
+Before it writes anything, `release` checks the tags it will create, also with `--dry-run` and `--no-commit`. It fails and leaves the repository as it was when:
+
+- a tag already exists locally
+- an existing tag is in the way: git stores tags as paths, so a tag `ui` blocks `ui/v1.0.1`
+- two releases format to the same tag name
+- git rejects the name, for example because of a space in a Godot project name
+
+It doesn't ask the remote, so a checkout without tags can't see a tag that exists only there.
+
+### Pushing the release
+
+Push the release commit and its tags by name in one `git push --atomic`, as the GitHub Action does. A tag the remote already has then rejects the whole push, and the remote stays as it was. `--follow-tags` skips such a tag, and lightweight tags.
+
+Azure Repos has no atomic push. There the Azure DevOps task first stops if origin already has one of the tags, then pushes the commit, then the tags.
+
+### When tagging fails
+
+If tagging fails after the version commit, for example because tag signing fails, the error lists the tags that weren't created. Fix the cause, then run [`changesetter tag --since HEAD^`](#changesetter-tag) to create them. In CI the commit was never pushed, so rerunning the job is enough.
+
+A later `release` finds no changesets, so it warns when the last commit bumped versions that have no local tag. It skips that check in a shallow clone and in a clone without any tags, whose tags were usually never fetched.
 
 ### Entries
 
@@ -170,7 +210,7 @@ Each entry in `releases[].entries` and `none_entries` has these fields:
 | `summary` | The body's first heading, paragraph (on one line) or list item, without heading hashes or a conventional prefix. Empty when the body starts with code or a table |
 | `commit` | The full hash of the latest commit that added the changeset file, or `null` when it isn't committed or a shallow clone's history doesn't reach it |
 | `author` | That commit's author name, or `null` |
-| `pr` | The pull request number that brought the changeset in, or `null`. See [Links](/configuration#links) for how it's found |
+| `pr` | The pull request number that brought the changeset in, or `null`. See [Links](/changelogs#links) for how it's found |
 | `from` | The dependency an entry was copied from with `include_dependencies = true`, or `null` |
 
 ```json
@@ -207,7 +247,10 @@ Create the git tags missing for the current package versions, on HEAD. CI runs i
 | `--dry-run` | Report the tags without creating them |
 | `--output json` | Print `{"tags": [{"name", "version", "tag", "created", "changelog"}]}`, where `changelog` is the version's changelog section, empty when it has none ([stable](#stable-json)) |
 
-Tag names follow `[tag] format`, and packages in `[tag] skip` get none. A tag that already points at HEAD is reported with `created: false`. Without `--since` every package is a candidate, and a tag that already exists on an older commit just means that version was released earlier, so it's left alone. With `--since`, the versions changed since `<rev>` are the ones being released, so such a tag is a version collision: the command fails and creates no tags. The versions at `<rev>` are read from a temporary worktree, so the commit has to be in the local repository (`git fetch --depth=1 origin <sha>` in a shallow checkout).
+Tag names follow `[tag] format`, and packages in `[tag] skip` get none. A tag that already points at HEAD is reported with `created: false`.
+
+- **Without `--since`**, every package is a candidate. A tag that already exists on an older commit means that version was released earlier, so it's left alone.
+- **With `--since`**, the versions changed since `<rev>` are the ones being released. A tag that already exists on another commit is a version collision: the command fails and creates no tags. The versions at `<rev>` are read from a temporary worktree, so the commit has to be in the local repository (`git fetch --depth=1 origin <sha>` in a shallow checkout).
 
 Tags are annotated with the version's section from the package's changelog, like `release` writes them; in a shared monorepo changelog, only that package's `### <name>` part of it. Without such a section the message is `Release <name>@<version>` (`Release <version>` in a single-package repo). `[release] tag_annotated = false` makes them lightweight.
 
@@ -233,15 +276,43 @@ The version-PR loop for CI on `main`: tag a merged version PR, then create or up
 | `--no-github-release` | GitHub only: don't create GitHub Releases |
 | `--draft` | GitHub only: create GitHub Releases as drafts |
 | `--output json` | Print `{"merged_pr", "commit", "recovered", "tags", "released", "github_releases", "version_pr"}` |
-| `--print-context` | Print what the [description template](/configuration#version-pr-description) sees, as JSON, and exit. Reads the committed HEAD and bumps in a temporary worktree, running `post_bump` hooks there. Pushes nothing, calls no API and needs no token |
+| `--print-context` | Print what the [description template](/version-pr-description) sees, as JSON, and exit. Reads the committed HEAD and bumps in a temporary worktree, running `post_bump` hooks there. Pushes nothing, calls no API and needs no token |
 
-In CI, a pull request build, or a build of any ref other than `refs/heads/<base>`, does nothing and exits 0: `azure` reads `BUILD_REASON` and `BUILD_SOURCEBRANCH`, `github` reads `GITHUB_EVENT_NAME` (`pull_request` or `pull_request_target`) and `GITHUB_REF`. A pull request build checks out unmerged code, which must not reach the version PR or the tags.
+#### When it does nothing
 
-`azure` reads `SYSTEM_ACCESSTOKEN`, `SYSTEM_COLLECTIONURI`, `SYSTEM_TEAMPROJECT` and `BUILD_REPOSITORY_ID`. The job's access token goes as a bearer token; a personal access token in `SYSTEM_ACCESSTOKEN` goes as Basic auth, the only way Azure DevOps accepts one. `github` reads `GITHUB_TOKEN` (or `GH_TOKEN`), `GITHUB_REPOSITORY` and `GITHUB_API_URL`, recognises a version PR merge by its merge commit, its `changesetter:version` label and its `changesetter/version-packages` head branch, and diffs against the merge's first parent. A request the API throttles (HTTP 429) is retried twice, after the wait its `Retry-After` names (at most 60 seconds).
+In CI, a pull request build, or a build of any ref other than `refs/heads/<base>`, does nothing and exits 0. A pull request build checks out unmerged code, which must not reach the version PR or the tags. `azure` reads `BUILD_REASON` and `BUILD_SOURCEBRANCH`. `github` reads `GITHUB_EVENT_NAME` (`pull_request` or `pull_request_target`) and `GITHUB_REF`.
 
-On both, when the commit isn't a version PR merge, `version-pr` finishes the newest merged version PR whose merge is in the commit's history, in case its run was cancelled or failed. Only missing tags (and on GitHub, releases) are created. On GitHub it also creates a GitHub Release for each tag that doesn't have one (a draft counts), titled `<name> v<version>` and with the version's changelog section as notes; a version with a pre-release part becomes a pre-release. `--no-github-release` turns this off, and `--draft` creates them as drafts.
+#### Environment variables
 
-The JSON also has `released` (`[{name, version, tag, changelog}]`: every tag of the merge when the commit being built is the merge, also on a re-run, since an earlier run may have tagged and then failed before the steps that publish; when finishing an earlier merge's release, only what this run tagged or published, so later pushes don't publish it again), `github_releases` (`[{tag, created, url}]`), `commit` (the merge commit the tags are on) and `recovered` (`true` when that merge isn't the commit being built, after finishing an earlier run's release). A step that publishes on `released` should build `commit`.
+| Provider | Reads |
+|---|---|
+| `azure` | `SYSTEM_ACCESSTOKEN`, `SYSTEM_COLLECTIONURI`, `SYSTEM_TEAMPROJECT`, `BUILD_REPOSITORY_ID` |
+| `github` | `GITHUB_TOKEN` (or `GH_TOKEN`), `GITHUB_REPOSITORY`, `GITHUB_API_URL` |
+
+On Azure DevOps, the job's access token goes as a bearer token. A personal access token in `SYSTEM_ACCESSTOKEN` goes as Basic auth, the only way Azure DevOps accepts one.
+
+On GitHub, a version PR merge is recognised by its merge commit, its `changesetter:version` label and its `changesetter/version-packages` head branch, and is diffed against the merge's first parent.
+
+A request the API throttles (HTTP 429) is retried twice, after the wait its `Retry-After` names (at most 60 seconds).
+
+#### Finishing an interrupted release
+
+When the commit isn't a version PR merge, `version-pr` finishes the newest merged version PR whose merge is in the commit's history, in case its run was cancelled or failed. Only missing tags (and on GitHub, releases) are created.
+
+#### GitHub Releases
+
+On GitHub it creates a GitHub Release for each tag that doesn't have one (a draft counts), titled `<name> v<version>` and with the version's changelog section as notes. A version with a pre-release part becomes a pre-release. `--no-github-release` turns this off, and `--draft` creates them as drafts.
+
+#### JSON output
+
+| Key | Contents |
+|---|---|
+| `released` | `[{name, version, tag, changelog}]`. When the commit being built is the merge, every tag of the merge, also on a re-run, since an earlier run may have failed before the steps that publish. When finishing an earlier merge's release, only what this run tagged or published, so later pushes don't publish it again |
+| `github_releases` | `[{tag, created, url}]` |
+| `commit` | The merge commit the tags are on. A step that publishes on `released` should build this commit |
+| `recovered` | `true` when that merge isn't the commit being built, after finishing an earlier run's release |
+
+#### Where it reads changesets
 
 Pending changesets are read from HEAD, which the bump runs on, so a changeset that's only in the working tree doesn't open a version PR. `post_bump` hooks run in the temporary worktree with their output on stderr, and without `SYSTEM_ACCESSTOKEN`, `GITHUB_TOKEN` or `GH_TOKEN`.
 
