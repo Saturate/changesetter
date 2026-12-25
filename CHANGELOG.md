@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.16.1, 0.2.3, 0.1.2, 0.2.3 - 2026-12-25
+
+### changesetter
+
+Update dependencies. `serde_json` 1.0.157 fixes three security advisories, including a stack overflow on untrusted JSON.
+
+`release` commits a workspace lockfile that a `post_bump` hook updated when the released packages are in subfolders. Before, a root `Cargo.lock` or `pnpm-lock.yaml` was left modified and the tagged commit had the old one.
+
+### changesetter-azure-pipelines
+
+Update `azure-pipelines-task-lib` to 5.285, which clears the `npm audit` findings in the Azure Pipelines tasks.
+
+### changesetter-check-task
+
+Update `azure-pipelines-task-lib` to 5.285, which clears the `npm audit` findings in the Azure Pipelines tasks.
+
+### changesetter-release-task
+
+Update `azure-pipelines-task-lib` to 5.285, which clears the `npm audit` findings in the Azure Pipelines tasks.
+
 ## 0.16.0, 0.2.2, 0.2.2 - 2026-12-18
 
 ### changesetter
