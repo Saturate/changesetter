@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::Context;
@@ -702,6 +702,35 @@ fn apply_snapshot(
     Ok(())
 }
 
+const LOCKFILE_NAMES: [&str; 6] = [
+    "Cargo.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lockb",
+    "bun.lock",
+];
+
+fn modified_workspace_lockfiles(
+    repo_root: &Path,
+    plan: &ReleasePlan,
+) -> anyhow::Result<Vec<String>> {
+    let released = plan.releases.iter().map(|r| r.path.as_path());
+    let range_updated = plan
+        .range_updates
+        .iter()
+        .filter_map(|u| u.dependency.manifest.parent());
+    let candidates: BTreeSet<String> = released
+        .chain(range_updated)
+        .filter_map(|dir| dir.strip_prefix(repo_root).ok())
+        .flat_map(Path::ancestors)
+        .flat_map(|dir| LOCKFILE_NAMES.iter().map(move |name| dir.join(name)))
+        .filter(|rel| repo_root.join(rel).exists())
+        .map(|rel| rel.to_string_lossy().into_owned())
+        .collect();
+    crate::git::modified_tracked_files(repo_root, &candidates)
+}
+
 fn commit_version_changes(
     repo_root: &Path,
     plan: &ReleasePlan,
@@ -719,14 +748,6 @@ fn commit_version_changes(
         "Chart.yaml",
         "project.godot",
     ];
-    let lock_names = [
-        "Cargo.lock",
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "bun.lockb",
-        "bun.lock",
-    ];
     for release in &plan.releases {
         let rel_path = release
             .path
@@ -739,7 +760,7 @@ fn commit_version_changes(
             }
         }
 
-        for name in &lock_names {
+        for name in &LOCKFILE_NAMES {
             let full = repo_root.join(rel_path).join(name);
             if full.exists() {
                 paths_to_stage.push(rel_path.join(name).to_string_lossy().to_string());
@@ -756,6 +777,8 @@ fn commit_version_changes(
             }
         }
     }
+
+    paths_to_stage.extend(modified_workspace_lockfiles(repo_root, plan)?);
 
     for update in &plan.range_updates {
         let manifest = &update.dependency.manifest;

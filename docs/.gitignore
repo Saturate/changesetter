@@ -1,4 +1,4 @@
 node_modules/
 .next/
-.source/
 out/
+*.tsbuildinfo
