@@ -272,6 +272,12 @@ pub fn git_add(repo_root: &Path, paths: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The staged content of `path`, or `None` when nothing is staged under
+/// exactly that name.
+pub fn staged_text(repo_root: &Path, path: &str) -> anyhow::Result<Option<String>> {
+    run_git(repo_root, &["show", &format!(":{path}")])
+}
+
 pub fn git_commit(repo_root: &Path, message: &str) -> anyhow::Result<()> {
     let mut args = identity_fallback(repo_root)?;
     args.extend(["commit", "-F", "-"].map(str::to_string));

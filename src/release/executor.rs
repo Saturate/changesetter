@@ -797,6 +797,7 @@ fn commit_version_changes(
 
     let path_refs: Vec<&str> = paths_to_stage.iter().map(|s| s.as_str()).collect();
     crate::git::git_add(repo_root, &path_refs)?;
+    plan::check_version_files_staged(repo_root, plan)?;
 
     let versions: Vec<String> = plan
         .releases

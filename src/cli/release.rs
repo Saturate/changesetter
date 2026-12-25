@@ -631,7 +631,10 @@ mod tests {
         std::fs::rename(p.join("svc/version"), p.join("svc/VERSION")).unwrap();
 
         let err = format!("{:#}", release(p).unwrap_err());
-        assert!(err.contains("git mv svc/version svc/VERSION"), "{err}");
+        assert!(
+            err.contains(r#"git mv "svc/version" "svc/VERSION""#),
+            "{err}"
+        );
         assert_eq!(git(p, &["tag", "-l"]), "");
         assert_eq!(
             std::fs::read_to_string(p.join("svc/VERSION")).unwrap(),
@@ -643,6 +646,28 @@ mod tests {
         git(p, &["commit", "-q", "-m", "rename"]);
         release(p).unwrap();
         assert_eq!(git(p, &["show", "svc/v1.1.0:svc/VERSION"]), "1.1.0");
+    }
+
+    #[test]
+    fn a_version_file_git_did_not_stage_is_never_tagged() {
+        let dir = go_repo(&[("svc", "example.com/svc", Some("1.0.0\n"))], "");
+        let p = dir.path();
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            "---\nsvc: minor\n---\n\nChange\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+        git(p, &["update-index", "--assume-unchanged", "svc/VERSION"]);
+        let head = git(p, &["rev-parse", "HEAD"]);
+
+        let err = format!("{:#}", release(p).unwrap_err());
+
+        assert!(err.contains("didn't stage version 1.1.0"), "{err}");
+        assert_eq!(git(p, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(p, &["tag", "-l"]), "");
+        assert!(p.join(".changeset/test.md").exists());
     }
 
     #[test]

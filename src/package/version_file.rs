@@ -29,6 +29,10 @@ pub(crate) fn read(dir: &Path, name: Option<&str>) -> anyhow::Result<Version> {
     Ok(version)
 }
 
+pub(crate) fn in_text(content: &str) -> Option<Version> {
+    Version::parse(&content[version_span(content)]).ok()
+}
+
 /// Whether `dir` has a file named exactly `VERSION`. A path lookup would
 /// also find `version` on a file system that ignores case, and git would
 /// then never commit what a release writes.

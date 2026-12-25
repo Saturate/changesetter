@@ -506,7 +506,33 @@ pub fn check_version_files_committable(
         }
         if let Some(tracked) = crate::git::tracked_under_other_case(repo_root, &shown)? {
             anyhow::bail!(
-                "git still tracks {shown} as {tracked}, so the new version of {} can't be committed. Nothing was changed. Run `git mv {tracked} {shown}` and commit it.",
+                "git still tracks {shown} as {tracked}, so the new version of {} can't be committed. Nothing was changed. Run `git mv \"{tracked}\" \"{shown}\"` and commit it.",
+                release.name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refuses to commit when a new version isn't what git staged. `git add` can
+/// succeed and stage nothing, for one when the configured `path` differs from
+/// the tracked directory in case, and the tag would then name the old version.
+pub fn check_version_files_staged(
+    repo_root: &std::path::Path,
+    plan: &ReleasePlan,
+) -> anyhow::Result<()> {
+    use crate::package::version_file;
+    for release in plan.with_version_file() {
+        let shown = crate::cli::status::repo_relative(
+            repo_root,
+            &release.path.join(version_file::MANIFEST),
+        );
+        let staged = crate::git::staged_text(repo_root, &shown)?
+            .and_then(|text| version_file::in_text(&text));
+        if staged.as_ref() != Some(&release.version) {
+            anyhow::bail!(
+                "git didn't stage version {} in {shown}, so {} wasn't released. Check that its `path` in the config has the same upper and lower case as the directory in git.",
+                release.version,
                 release.name
             );
         }
