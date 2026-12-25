@@ -94,7 +94,7 @@ Run snapshots on feature branches to publish preview packages:
   run: changesetter version --snapshot canary
 
 - name: Publish preview
-  run: cargo publish --dry-run  # or npm publish --tag canary
+  run: npm publish --tag canary
 ```
 
 Snapshot versions ignore pre-release mode entirely. Running `--snapshot` while in pre mode produces a snapshot, not a pre-release.
