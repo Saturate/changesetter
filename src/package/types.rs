@@ -126,6 +126,14 @@ pub enum PackageType {
     Helm,
     Dotnet,
     Godot,
+    Go,
+    VersionFile,
+}
+
+impl PackageType {
+    pub fn keeps_version_in_version_file(&self) -> bool {
+        matches!(self, PackageType::Go | PackageType::VersionFile)
+    }
 }
 
 impl fmt::Display for PackageType {
@@ -138,6 +146,8 @@ impl fmt::Display for PackageType {
             PackageType::Helm => write!(f, "helm"),
             PackageType::Dotnet => write!(f, "dotnet"),
             PackageType::Godot => write!(f, "godot"),
+            PackageType::Go => write!(f, "go"),
+            PackageType::VersionFile => write!(f, "version-file"),
         }
     }
 }
@@ -148,6 +158,14 @@ pub struct Package {
     pub path: PathBuf,
     pub package_type: PackageType,
     pub version: Version,
+}
+
+impl Package {
+    /// A Go module listed in the config that hasn't had its first release.
+    /// Its `0.0.0` is a placeholder, so it has no tag.
+    pub fn awaits_first_release(&self) -> bool {
+        self.package_type == PackageType::Go && !crate::package::version_file::exists(&self.path)
+    }
 }
 
 #[cfg(test)]

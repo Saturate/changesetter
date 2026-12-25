@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -6,11 +6,13 @@ use crate::config::Config;
 use crate::package::adapter::Adapter;
 use crate::package::cargo::CargoAdapter;
 use crate::package::dotnet::DotnetAdapter;
+use crate::package::go::GoAdapter;
 use crate::package::godot::GodotAdapter;
 use crate::package::helm::HelmAdapter;
 use crate::package::npm::NpmAdapter;
 use crate::package::python::PythonAdapter;
 use crate::package::types::{ManifestVersionError, Package, PackageType};
+use crate::package::version_file::VersionFileAdapter;
 
 const EXCLUDED_DIRS: &[&str] = &["node_modules", "target", ".git", "vendor", "dist", "build"];
 
@@ -218,11 +220,13 @@ fn manifest_file(pkg: &Package) -> &'static str {
         PackageType::Helm => "Chart.yaml",
         PackageType::Dotnet => "*.csproj",
         PackageType::Godot => "project.godot",
+        PackageType::Go => crate::package::go::MANIFEST,
+        PackageType::VersionFile => crate::package::version_file::MANIFEST,
     }
 }
 
 fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<Detected> {
-    let manifest_dirs = find_manifest_dirs(repo_root)?;
+    let dirs = find_manifest_dirs(repo_root);
 
     let adapters: Vec<(&[&str], Box<dyn Adapter>)> = vec![
         (&["cargo", "cargo-workspace"], Box::new(CargoAdapter)),
@@ -231,6 +235,8 @@ fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<Detected> {
         (&["helm"], Box::new(HelmAdapter)),
         (&["dotnet"], Box::new(DotnetAdapter)),
         (&["godot"], Box::new(GodotAdapter)),
+        (&["go"], Box::new(GoAdapter)),
+        (&["version-file"], Box::new(VersionFileAdapter)),
     ];
 
     // Every package found, auto-detected ones first, then configured ones.
@@ -239,14 +245,22 @@ fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<Detected> {
     let mut warnings = Vec::new();
     let mut ignored = Vec::new();
 
-    for dir in manifest_dirs {
-        for (_, adapter) in &adapters {
-            match adapter.detect(&dir) {
+    for dir in &dirs.all {
+        for (types, adapter) in &adapters {
+            let candidates = if *types == ["go"] {
+                &dirs.versioned_go_modules
+            } else {
+                &dirs.with_manifest
+            };
+            if !candidates.contains(dir) {
+                continue;
+            }
+            match adapter.detect(dir) {
                 Ok(Some(pkg)) => found.push(pkg),
                 Ok(None) => {}
                 Err(err) => match ignored_unreadable(&err, config) {
                     Some(name) => ignored.push(name),
-                    None => warnings.push(skip_warning(repo_root, &dir, &err)),
+                    None => warnings.push(skip_warning(repo_root, dir, &err)),
                 },
             }
         }
@@ -268,7 +282,15 @@ fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<Detected> {
                     })?;
                 vec![adapter]
             }
-            None => adapters.iter().map(|(_, a)| a).collect(),
+            None => adapters
+                .iter()
+                .filter(|(types, _)| match *types {
+                    ["version-file"] => false,
+                    ["go"] => dirs.versioned_go_modules.contains(&pkg_path),
+                    _ => true,
+                })
+                .map(|(_, a)| a)
+                .collect(),
         };
 
         for adapter in candidates {
@@ -282,8 +304,12 @@ fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<Detected> {
                 // The configured name replaces the manifest's, so drop the
                 // auto-detected entry for the same manifest instead of
                 // keeping it under its old name.
-                let same_manifest =
-                    |p: &Package| p.path == pkg.path && p.package_type == pkg.package_type;
+                let same_manifest = |p: &Package| {
+                    p.path == pkg.path
+                        && (p.package_type == pkg.package_type
+                            || (p.package_type.keeps_version_in_version_file()
+                                && pkg.package_type.keeps_version_in_version_file()))
+                };
                 found.retain(|p| !same_manifest(p));
                 configured.retain(|p| !same_manifest(p));
                 pkg.name.clone_from(&pkg_config.name);
@@ -314,14 +340,57 @@ fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<Detected> {
     })
 }
 
-fn find_manifest_dirs(repo_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    if let Ok(dirs) = find_via_git(repo_root) {
-        return Ok(dirs);
-    }
-    Ok(find_via_walk(repo_root))
+/// Directories to look for packages in. `VERSION` and `go.mod` don't make a
+/// directory one on their own: many repos have a `VERSION` file that isn't
+/// a package, and reading its directory would also find untracked manifests
+/// beside it.
+#[derive(Default)]
+struct ManifestDirs {
+    all: Vec<PathBuf>,
+    with_manifest: BTreeSet<PathBuf>,
+    versioned_go_modules: BTreeSet<PathBuf>,
 }
 
-fn find_via_git(repo_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+impl ManifestDirs {
+    fn from_files(files: impl Iterator<Item = PathBuf>) -> Self {
+        let mut dirs = Self::default();
+        let mut go_mod_dirs = BTreeSet::new();
+        let mut version_file_dirs = BTreeSet::new();
+        for file in files {
+            let (Some(dir), Some(name)) =
+                (file.parent(), file.file_name().and_then(|n| n.to_str()))
+            else {
+                continue;
+            };
+            if name == crate::package::go::MANIFEST {
+                go_mod_dirs.insert(dir.to_path_buf());
+            } else if name == crate::package::version_file::MANIFEST {
+                version_file_dirs.insert(dir.to_path_buf());
+            } else if is_manifest(name) && dirs.with_manifest.insert(dir.to_path_buf()) {
+                dirs.all.push(dir.to_path_buf());
+            }
+        }
+        dirs.versioned_go_modules = &go_mod_dirs & &version_file_dirs;
+        dirs.all.extend(
+            dirs.versioned_go_modules
+                .difference(&dirs.with_manifest)
+                .cloned(),
+        );
+        dirs
+    }
+}
+
+fn find_manifest_dirs(repo_root: &Path) -> ManifestDirs {
+    let files = tracked_files(repo_root).unwrap_or_else(|_| {
+        let mut files = Vec::new();
+        walk_dir(repo_root, &mut files);
+        files
+    });
+    ManifestDirs::from_files(files.into_iter())
+}
+
+fn tracked_files(repo_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    // -z: without it git quotes paths with non-ASCII characters.
     let output = Command::new("git")
         .args(["ls-files", "-z", "--full-name"])
         .current_dir(repo_root)
@@ -331,61 +400,32 @@ fn find_via_git(repo_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
         anyhow::bail!("git ls-files failed");
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-
-    // -z: without it git quotes paths with non-ASCII characters.
-    for line in stdout.split('\0').filter(|l| !l.is_empty()) {
-        let filename = Path::new(line)
-            .file_name()
-            .and_then(|f| f.to_str())
-            .unwrap_or_default();
-
-        if is_manifest(filename) {
-            let dir = Path::new(line).parent().unwrap_or_else(|| Path::new(""));
-            let full = repo_root.join(dir);
-            if seen.insert(full.clone()) {
-                dirs.push(full);
-            }
-        }
-    }
-
-    Ok(dirs)
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|l| !l.is_empty())
+        .map(|l| repo_root.join(l))
+        .collect())
 }
 
-fn find_via_walk(repo_root: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    walk_dir(repo_root, &mut dirs);
-    dirs
-}
-
-fn walk_dir(current: &Path, dirs: &mut Vec<PathBuf>) {
+fn walk_dir(current: &Path, files: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(current) else {
         return;
     };
 
-    let mut has_manifest = false;
     let mut subdirs = Vec::new();
-
     for entry in entries.flatten() {
         let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-
-        if path.is_file() && is_manifest(&name_str) {
-            has_manifest = true;
-        } else if path.is_dir() && !EXCLUDED_DIRS.contains(&name_str.as_ref()) {
+        if path.is_file() {
+            files.push(path);
+        } else if path.is_dir()
+            && !EXCLUDED_DIRS.contains(&entry.file_name().to_string_lossy().as_ref())
+        {
             subdirs.push(path);
         }
     }
 
-    if has_manifest {
-        dirs.push(current.to_path_buf());
-    }
-
     for subdir in subdirs {
-        walk_dir(&subdir, dirs);
+        walk_dir(&subdir, files);
     }
 }
 
@@ -599,6 +639,119 @@ config_version=5
 
 config/name=\"Slopocalypse\"
 ";
+
+    fn repo_with(files: &[(&str, &str)], untracked: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        init_git(dir.path());
+        let write = |files: &[(&str, &str)]| {
+            for (path, content) in files {
+                let path = dir.path().join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, content).unwrap();
+            }
+        };
+        write(files);
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        write(untracked);
+        dir
+    }
+
+    fn detected(dir: &Path) -> Vec<(String, String)> {
+        let config = Config::load(dir).unwrap();
+        detect_packages(dir, &config)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.name, p.package_type.to_string()))
+            .collect()
+    }
+
+    fn owned(packages: &[(&str, &str)]) -> Vec<(String, String)> {
+        packages
+            .iter()
+            .map(|(n, t)| (n.to_string(), t.to_string()))
+            .collect()
+    }
+
+    const WEB: (&str, &str) = ("package.json", r#"{"name":"web","version":"1.0.0"}"#);
+
+    #[test]
+    fn a_tracked_version_file_does_not_pull_in_an_untracked_manifest_beside_it() {
+        let dir = repo_with(
+            &[WEB, ("gen/VERSION", "3.0.0")],
+            &[("gen/package.json", r#"{"name":"gen","version":"9.0.0"}"#)],
+        );
+        assert_eq!(detected(dir.path()), owned(&[("web", "npm")]));
+    }
+
+    #[test]
+    fn a_go_module_does_not_pull_in_an_untracked_manifest_beside_it() {
+        let dir = repo_with(
+            &[("go.mod", "module example.com/svc\n"), ("VERSION", "1.0.0")],
+            &[WEB],
+        );
+        assert_eq!(detected(dir.path()), owned(&[("svc", "go")]));
+    }
+
+    #[test]
+    fn an_untracked_version_file_does_not_make_a_go_module_a_package() {
+        let dir = repo_with(
+            &[WEB, ("go.mod", "module example.com/svc\n")],
+            &[("VERSION", "7.0.0")],
+        );
+        assert_eq!(detected(dir.path()), owned(&[("web", "npm")]));
+    }
+
+    #[test]
+    fn a_configured_version_file_replaces_the_go_module_that_shares_it() {
+        let dir = repo_with(
+            &[
+                ("go.mod", "module example.com/svc\n"),
+                ("VERSION", "1.0.0"),
+                (
+                    "changesetter.toml",
+                    "[[package]]\nname = \"image\"\npath = \".\"\ntype = \"version-file\"\n",
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(detected(dir.path()), owned(&[("image", "version-file")]));
+    }
+
+    #[test]
+    fn an_entry_without_a_type_only_finds_what_auto_detection_would() {
+        let entries = "[[package]]\nname = \"svc\"\npath = \"svc\"\n[[package]]\nname = \"py\"\npath = \"py\"\n";
+        let dir = repo_with(
+            &[
+                WEB,
+                ("svc/go.mod", "module example.com/svc\n"),
+                (
+                    "py/pyproject.toml",
+                    "[project]\nname = \"py\"\ndynamic = [\"version\"]\n",
+                ),
+                ("py/VERSION", "1.0"),
+                ("changesetter.toml", entries),
+            ],
+            &[],
+        );
+        assert_eq!(detected(dir.path()), owned(&[("web", "npm")]));
+
+        let dir = repo_with(
+            &[
+                ("svc/go.mod", "module example.com/other\n"),
+                ("svc/VERSION", "1.0.0"),
+                (
+                    "changesetter.toml",
+                    "[[package]]\nname = \"svc\"\npath = \"svc\"\n",
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(detected(dir.path()), owned(&[("svc", "go")]));
+    }
 
     #[test]
     fn detect_godot_project_with_version() {

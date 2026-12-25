@@ -181,7 +181,10 @@ fn review(repo_root: &Path, found: &[Found], base: Option<&str>) -> anyhow::Resu
                 // A version PR bumps a package by changing its manifest, and
                 // post_bump hooks may write more files inside it.
                 named.extend(bumped_packages(repo_root, &packages, &changed));
-                changed.retain(|path| !is_release_file(path, &config.changelog.file));
+                let version_files = version_files(repo_root, &packages);
+                changed.retain(|path| {
+                    !is_release_file(path, &config.changelog.file) && !version_files.contains(path)
+                });
             }
             touched_packages(
                 repo_root,
@@ -224,7 +227,10 @@ fn bumped_packages(
             let dir = crate::cli::status::repo_relative(repo_root, &p.path);
             changed.iter().any(|path| {
                 let (parent, name) = path.rsplit_once('/').unwrap_or((".", path));
-                parent == dir && is_manifest(name)
+                parent == dir
+                    && (is_manifest(name)
+                        || (name == crate::package::version_file::MANIFEST
+                            && p.package_type.keeps_version_in_version_file()))
             })
         })
         .map(|p| p.name.clone())
@@ -241,6 +247,20 @@ fn is_manifest(name: &str) -> bool {
             "project.godot",
         ]
         .contains(&name)
+}
+
+fn version_files(
+    repo_root: &Path,
+    packages: &[crate::package::types::Package],
+) -> BTreeSet<String> {
+    packages
+        .iter()
+        .filter(|p| p.package_type.keeps_version_in_version_file())
+        .map(|p| {
+            let file = p.path.join(crate::package::version_file::MANIFEST);
+            crate::cli::status::repo_relative(repo_root, &file)
+        })
+        .collect()
 }
 
 /// Files `version` rewrites: manifests, lockfiles (through `post_bump`

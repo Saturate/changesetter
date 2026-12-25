@@ -16,6 +16,7 @@ fn make_release(
     PlannedRelease {
         name: name.to_string(),
         path: PathBuf::from("."),
+        package_type: None,
         version: Version::parse(next).unwrap(),
         previous_version: Version::parse(prev).unwrap(),
         bump,

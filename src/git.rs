@@ -29,6 +29,55 @@ pub fn is_working_tree_clean(repo_root: &Path) -> anyhow::Result<bool> {
     Ok(output.stdout.is_empty())
 }
 
+pub fn is_ignored(repo_root: &Path, path: &Path) -> anyhow::Result<bool> {
+    let output = Command::new("git")
+        .args(["check-ignore", "-q", "--"])
+        .arg(path)
+        .current_dir(repo_root)
+        .output()
+        .map_err(|_| ChangesetterError::GitNotFound)?;
+
+    Ok(output.status.success())
+}
+
+/// The name git tracks `path` under when it differs from `path` only in the
+/// case of the file name. With `core.ignorecase`, git keeps the old name after
+/// a plain rename and `git add` of the new one stages nothing.
+pub fn tracked_under_other_case(repo_root: &Path, path: &str) -> anyhow::Result<Option<String>> {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(repo_root)
+            .output()
+            .map_err(|_| ChangesetterError::GitNotFound)
+    };
+    let ignores_case = git(&["config", "--type=bool", "core.ignorecase"])?;
+    if String::from_utf8_lossy(&ignores_case.stdout).trim() != "true" {
+        return Ok(None);
+    }
+    let pathspec = format!(":(top,icase,literal){path}");
+    let output = git(&["ls-files", "-z", "--full-name", "--", &pathspec])?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let listed = String::from_utf8_lossy(&output.stdout);
+    let tracked: Vec<&str> = listed
+        .split('\0')
+        .filter(|name| name.eq_ignore_ascii_case(path))
+        .collect();
+    let file_name = |p: &str| p.rsplit('/').next().map(str::to_string);
+    if tracked
+        .iter()
+        .any(|name| file_name(name) == file_name(path))
+    {
+        return Ok(None);
+    }
+    Ok(tracked.first().map(|name| (*name).to_string()))
+}
+
 /// A file under the changeset dir that differs between a base and the
 /// working tree.
 #[derive(Debug)]
@@ -221,6 +270,12 @@ pub fn git_add(repo_root: &Path, paths: &[&str]) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// The staged content of `path`, or `None` when nothing is staged under
+/// exactly that name.
+pub fn staged_text(repo_root: &Path, path: &str) -> anyhow::Result<Option<String>> {
+    run_git(repo_root, &["show", &format!(":0:./{path}")])
 }
 
 pub fn git_commit(repo_root: &Path, message: &str) -> anyhow::Result<()> {

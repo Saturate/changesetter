@@ -7,7 +7,7 @@ use crate::changeset::types::{BumpLevel, Changeset, Origin};
 use crate::config::Config;
 use crate::package::adapter::DependencyKind;
 use crate::package::range;
-use crate::package::types::{Package, Version};
+use crate::package::types::{Package, PackageType, Version};
 use crate::release::deps::{Edge, RangeUpdate};
 use crate::release::pre::PreState;
 
@@ -27,6 +27,8 @@ pub struct ReleasePlan {
 pub struct PlannedRelease {
     pub name: String,
     pub path: PathBuf,
+    /// `None` for a changeset's package that isn't detected.
+    pub package_type: Option<PackageType>,
     pub version: Version,
     pub previous_version: Version,
     pub bump: BumpLevel,
@@ -457,6 +459,7 @@ pub fn assemble(
         releases.push(PlannedRelease {
             name: pkg_name.clone(),
             path: pkg_path,
+            package_type: pkg.map(|p| p.package_type.clone()),
             version: new_version,
             previous_version,
             bump: *bump,
@@ -473,6 +476,68 @@ pub fn assemble(
         range_updates: cascade.range_updates,
         leaves_pre: pre_state.is_some_and(|s| s.mode == "exit"),
     }
+}
+
+pub fn check_version_file(
+    repo_root: &std::path::Path,
+    release: &PlannedRelease,
+    version: &Version,
+) -> anyhow::Result<()> {
+    use crate::package::version_file;
+    let file = release.path.join(version_file::MANIFEST);
+    let shown = crate::cli::status::repo_relative(repo_root, &file);
+    version_file::check_writable(&release.path, version, &shown)
+}
+
+/// Refuses a release whose `VERSION` file git ignores or tracks under another
+/// case: the tagged commit would still have the old version.
+pub fn check_version_files_committable(
+    repo_root: &std::path::Path,
+    plan: &ReleasePlan,
+) -> anyhow::Result<()> {
+    for release in plan.with_version_file() {
+        let file = release.path.join(crate::package::version_file::MANIFEST);
+        let shown = crate::cli::status::repo_relative(repo_root, &file);
+        if crate::git::is_ignored(repo_root, &file)? {
+            anyhow::bail!(
+                "{shown} is ignored by git, so the new version of {} can't be committed. Nothing was changed. Remove it from .gitignore and commit it.",
+                release.name
+            );
+        }
+        if let Some(tracked) = crate::git::tracked_under_other_case(repo_root, &shown)? {
+            anyhow::bail!(
+                "git still tracks {shown} as {tracked}, so the new version of {} can't be committed. Nothing was changed. Run `git mv \"{tracked}\" \"{shown}\"` and commit it.",
+                release.name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refuses to commit when a new version isn't what git staged. `git add` can
+/// succeed and stage nothing, for one when the configured `path` differs from
+/// the tracked directory in case, and the tag would then name the old version.
+pub fn check_version_files_staged(
+    repo_root: &std::path::Path,
+    plan: &ReleasePlan,
+) -> anyhow::Result<()> {
+    use crate::package::version_file;
+    for release in plan.with_version_file() {
+        let shown = crate::cli::status::repo_relative(
+            repo_root,
+            &release.path.join(version_file::MANIFEST),
+        );
+        let staged = crate::git::staged_text(repo_root, &shown)?
+            .and_then(|text| version_file::in_text(&text));
+        if staged.as_ref() != Some(&release.version) {
+            anyhow::bail!(
+                "git didn't stage version {} in {shown}, so {} wasn't released. Check that its `path` in the config has the same upper and lower case as the directory in git.",
+                release.version,
+                release.name
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Fails when a changeset or a group names a package that wasn't detected,
@@ -520,6 +585,9 @@ pub fn check(
             name: (*name).to_string(),
             path: file.into(),
         });
+    }
+    for release in plan.with_version_file() {
+        check_version_file(repo_root, release, &release.version)?;
     }
     for release in &plan.releases {
         if known.contains(release.name.as_str()) {
@@ -1045,6 +1113,26 @@ impl NoneEntry {
 }
 
 impl ReleasePlan {
+    pub fn with_version_file(&self) -> impl Iterator<Item = &PlannedRelease> {
+        self.releases.iter().filter(|r| {
+            r.package_type
+                .as_ref()
+                .is_some_and(PackageType::keeps_version_in_version_file)
+        })
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        let go_modules = self
+            .releases
+            .iter()
+            .filter(|r| r.package_type == Some(PackageType::Go))
+            .filter_map(|r| crate::package::go::major_warning(&r.path, &r.name, &r.version));
+        self.breaking_warnings()
+            .into_iter()
+            .chain(go_modules)
+            .collect()
+    }
+
     /// A warning per entry typed `breaking` whose bump isn't major.
     pub fn breaking_warnings(&self) -> Vec<String> {
         // An inherited entry was warned about in the package it came from.

@@ -69,7 +69,7 @@ pub fn to_json(results: &[TagResult]) -> serde_json::Value {
     serde_json::json!({ "tags": tags })
 }
 
-struct Candidate {
+pub(super) struct Candidate {
     name: String,
     version: String,
     tag: String,
@@ -142,7 +142,7 @@ pub fn run_in(repo_root: &Path, args: &TagArgs) -> anyhow::Result<Vec<TagResult>
     Ok(results)
 }
 
-fn candidates(
+pub(super) fn candidates(
     repo_root: &Path,
     config: &Config,
     packages: &[crate::package::Package],
@@ -158,8 +158,14 @@ fn candidates(
             {
                 return None;
             }
+            if p.awaits_first_release() {
+                return None;
+            }
             let path = repo_relative(repo_root, &p.path);
-            let tag = config.tag.tag_for(&p.name, &path, &version, is_monorepo)?;
+            let tag =
+                config
+                    .tag
+                    .tag_for(&p.name, &path, Some(&p.package_type), &version, is_monorepo)?;
             // Where `version` wrote this package's section, as `status` reports it.
             let changelog = if is_monorepo && config.changelog.per_package {
                 p.path.join(&config.changelog.file)
@@ -273,7 +279,9 @@ pub fn missing_since(repo_root: &Path, rev: &str) -> anyhow::Result<Vec<String>>
         Path::new(line)
             .file_name()
             .and_then(|f| f.to_str())
-            .is_some_and(detector::is_manifest)
+            .is_some_and(|name| {
+                detector::is_manifest(name) || name == crate::package::version_file::MANIFEST
+            })
     });
     if !manifest_changed {
         return Ok(Vec::new());
@@ -283,7 +291,7 @@ pub fn missing_since(repo_root: &Path, rev: &str) -> anyhow::Result<Vec<String>>
     let is_monorepo = packages.len() > 1;
     let previous = versions_at(repo_root, rev)?;
     let mut missing = Vec::new();
-    for p in &packages {
+    for p in packages.iter().filter(|p| !p.awaits_first_release()) {
         let version = p.version.to_string();
         // A package new since `rev`, or renamed, wasn't bumped by a release.
         match previous.get(&p.name) {
@@ -291,7 +299,11 @@ pub fn missing_since(repo_root: &Path, rev: &str) -> anyhow::Result<Vec<String>>
             _ => continue,
         }
         let path = repo_relative(repo_root, &p.path);
-        let Some(tag) = config.tag.tag_for(&p.name, &path, &version, is_monorepo) else {
+        let Some(tag) =
+            config
+                .tag
+                .tag_for(&p.name, &path, Some(&p.package_type), &version, is_monorepo)
+        else {
             continue;
         };
         if !crate::git::tag_exists(repo_root, &tag)? {
@@ -520,6 +532,8 @@ pub(crate) struct SnapshotPackage {
     pub name: String,
     /// Relative to the repo root, as `status` prints it.
     pub path: String,
+    pub package_type: crate::package::PackageType,
+    pub awaits_first_release: bool,
     pub version: String,
 }
 
@@ -532,6 +546,8 @@ pub(crate) fn packages_at(repo_root: &Path, rev: &str) -> anyhow::Result<Snapsho
         .map(|p| SnapshotPackage {
             path: repo_relative(&worktree.path, &p.path),
             version: p.version.to_string(),
+            awaits_first_release: p.awaits_first_release(),
+            package_type: p.package_type,
             name: p.name,
         })
         .collect();

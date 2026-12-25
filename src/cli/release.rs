@@ -443,6 +443,276 @@ mod tests {
         assert!(git(p, &["show", "HEAD:project.godot"]).contains("1.0.1"));
     }
 
+    fn go_repo(modules: &[(&str, &str, Option<&str>)], config: &str) -> tempfile::TempDir {
+        let dir = setup_repo();
+        let p = dir.path();
+        std::fs::remove_file(p.join("Cargo.toml")).unwrap();
+        std::fs::write(p.join("changesetter.toml"), config).unwrap();
+        for (path, module, version) in modules {
+            let module_dir = p.join(path);
+            std::fs::create_dir_all(&module_dir).unwrap();
+            std::fs::write(module_dir.join("go.mod"), format!("module {module}\n")).unwrap();
+            if let Some(version) = version {
+                std::fs::write(module_dir.join("VERSION"), version).unwrap();
+            }
+        }
+        dir
+    }
+
+    fn release_changeset(p: &Path, frontmatter: &str) {
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            format!("---\n{frontmatter}\n---\n\nChange\n"),
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+        release(p).unwrap();
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn go_modules_are_released_with_tags_the_go_command_reads() {
+        let dir = go_repo(
+            &[
+                (".", "example.com/repo", Some("1.0.0\n")),
+                (
+                    "services/api",
+                    "example.com/repo/services/api",
+                    Some("v0.3.0\n"),
+                ),
+            ],
+            "",
+        );
+        let p = dir.path();
+        release_changeset(p, "repo: minor\napi: patch");
+
+        assert_eq!(git(p, &["tag", "-l"]), "services/api/v0.3.1\nv1.1.0");
+        assert_eq!(git(p, &["show", "HEAD:VERSION"]), "1.1.0");
+        assert_eq!(git(p, &["show", "HEAD:services/api/VERSION"]), "v0.3.1");
+    }
+
+    #[test]
+    fn the_first_release_of_a_configured_go_module_commits_a_new_version_file() {
+        let dir = go_repo(
+            &[(".", "example.com/repo", None)],
+            "[[package]]\nname = \"repo\"\npath = \".\"\ntype = \"go\"\n",
+        );
+        let p = dir.path();
+        release_changeset(p, "repo: minor");
+
+        assert_eq!(git(p, &["tag", "-l"]), "v0.1.0");
+        assert_eq!(git(p, &["show", "HEAD:VERSION"]), "0.1.0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_version_file_stops_the_release_before_anything_is_written() {
+        let dir = go_repo(&[("svc", "example.com/svc", None)], "");
+        let p = dir.path();
+        std::fs::write(p.join("VERSION"), "1.0.0\n").unwrap();
+        std::os::unix::fs::symlink("../VERSION", p.join("svc/VERSION")).unwrap();
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            "---\nsvc: minor\n---\n\nChange\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+
+        let err = format!("{:#}", release(p).unwrap_err());
+
+        assert!(err.contains("is a symlink"), "{err}");
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+        assert_eq!(git(p, &["tag", "-l"]), "");
+    }
+
+    #[test]
+    fn a_snapshot_name_a_version_file_cannot_hold_changes_nothing() {
+        let dir = go_repo(&[("svc", "example.com/svc", Some("1.0.0\n"))], "");
+        let p = dir.path();
+        std::fs::write(
+            p.join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            "---\napp: minor\nsvc: minor\n---\n\nChange\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+
+        let snapshot = |name: &str| {
+            executor::execute_version(
+                p,
+                &ExecuteOptions {
+                    dry_run: false,
+                    no_commit: false,
+                    snapshot: Some(name.to_string()),
+                    origins: false,
+                    check_tags: false,
+                    pr_lookup: None,
+                },
+            )
+        };
+        assert!(snapshot("pr_12").is_err());
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+        assert!(snapshot("pr-12").is_ok());
+        assert!(
+            std::fs::read_to_string(p.join("svc/VERSION"))
+                .unwrap()
+                .starts_with("0.0.0-pr-12-")
+        );
+    }
+
+    #[test]
+    fn a_go_module_whose_version_file_is_missing_gets_no_tag() {
+        let dir = go_repo(
+            &[(".", "example.com/repo", None)],
+            "[[package]]\nname = \"repo\"\npath = \".\"\ntype = \"go\"\n",
+        );
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("VERSION")).unwrap();
+        std::fs::write(p.join("VERSION/version.go"), "package version\n").unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+
+        assert!(
+            crate::cli::tag::missing_since(p, "HEAD^")
+                .unwrap()
+                .is_empty()
+        );
+        let config = crate::config::Config::load(p).unwrap();
+        let packages = crate::package::detector::detect_packages(p, &config).unwrap();
+        assert_eq!(packages.len(), 1);
+        assert!(crate::cli::tag::candidates(p, &config, &packages, None, false).is_empty());
+    }
+
+    #[test]
+    fn a_version_file_git_ignores_stops_the_release_before_anything_is_written() {
+        let dir = go_repo(
+            &[(".", "example.com/repo", None)],
+            "[[package]]\nname = \"repo\"\npath = \".\"\ntype = \"go\"\n",
+        );
+        let p = dir.path();
+        std::fs::write(p.join(".gitignore"), "VERSION\n").unwrap();
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            "---\nrepo: minor\n---\n\nChange\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+
+        let err = format!("{:#}", release(p).unwrap_err());
+
+        assert!(err.contains("VERSION is ignored by git"), "{err}");
+        assert!(!p.join("VERSION").exists());
+    }
+
+    #[test]
+    fn a_version_file_git_tracks_in_lowercase_stops_the_release_until_git_mv() {
+        let dir = go_repo(
+            &[("svc", "example.com/svc", None)],
+            "[[package]]\nname = \"svc\"\npath = \"svc\"\ntype = \"go\"\n",
+        );
+        let p = dir.path();
+        std::fs::write(p.join("svc/version"), "1.0.0\n").unwrap();
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            "---\nsvc: minor\n---\n\nChange\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+        git(p, &["config", "core.ignorecase", "true"]);
+        std::fs::rename(p.join("svc/version"), p.join("svc/VERSION")).unwrap();
+
+        let err = format!("{:#}", release(p).unwrap_err());
+        assert!(
+            err.contains(r#"git mv "svc/version" "svc/VERSION""#),
+            "{err}"
+        );
+        assert_eq!(git(p, &["tag", "-l"]), "");
+        assert_eq!(
+            std::fs::read_to_string(p.join("svc/VERSION")).unwrap(),
+            "1.0.0\n"
+        );
+
+        git(p, &["rm", "-q", "--cached", "svc/version"]);
+        git(p, &["add", "svc/VERSION"]);
+        git(p, &["commit", "-q", "-m", "rename"]);
+        release(p).unwrap();
+        assert_eq!(git(p, &["show", "svc/v1.1.0:svc/VERSION"]), "1.1.0");
+    }
+
+    #[test]
+    fn a_version_file_git_did_not_stage_is_never_tagged() {
+        let dir = go_repo(&[("svc", "example.com/svc", Some("1.0.0\n"))], "");
+        let p = dir.path();
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            "---\nsvc: minor\n---\n\nChange\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+        git(p, &["update-index", "--assume-unchanged", "svc/VERSION"]);
+        let head = git(p, &["rev-parse", "HEAD"]);
+
+        let err = format!("{:#}", release(p).unwrap_err());
+
+        assert!(err.contains("didn't stage version 1.1.0"), "{err}");
+        assert_eq!(git(p, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(p, &["tag", "-l"]), "");
+        assert!(p.join(".changeset/test.md").exists());
+    }
+
+    #[test]
+    fn a_removed_version_file_is_not_reported_as_a_missing_tag() {
+        let dir = go_repo(
+            &[("svc", "example.com/svc", Some("1.0.0\n"))],
+            "[[package]]\nname = \"svc\"\npath = \"svc\"\ntype = \"go\"\n",
+        );
+        let p = dir.path();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "add"]);
+        git(p, &["rm", "-q", "svc/VERSION"]);
+        git(p, &["commit", "-q", "-m", "remove"]);
+
+        assert!(
+            crate::cli::tag::missing_since(p, "HEAD^")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_configured_version_file_is_released_like_any_package() {
+        let dir = go_repo(
+            &[("lib", "example.com/lib", Some("1.0.0\n"))],
+            "[[package]]\nname = \"image\"\npath = \"image\"\ntype = \"version-file\"\n",
+        );
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("image")).unwrap();
+        std::fs::write(p.join("image/VERSION"), "2.0.0\n").unwrap();
+        release_changeset(p, "image: minor");
+
+        assert_eq!(git(p, &["tag", "-l"]), "image@v2.1.0");
+        assert_eq!(git(p, &["show", "HEAD:image/VERSION"]), "2.1.0");
+    }
+
+    #[test]
+    fn an_ignored_version_file_beside_another_manifest_does_not_stop_the_release() {
+        let dir = setup_repo();
+        let p = dir.path();
+        std::fs::write(p.join(".gitignore"), "VERSION\n").unwrap();
+        std::fs::write(p.join("VERSION"), "build 7\n").unwrap();
+        release_changeset(p, "default: patch");
+    }
+
     #[test]
     fn a_workspace_lockfile_above_the_released_package_is_in_the_release_commit() {
         for (lockfile, hook_dir) in [("Cargo.lock", "."), ("packages/pnpm-lock.yaml", "packages")] {

@@ -25,7 +25,7 @@ type = "npm"
 |---|---|
 | `name` | Package name (used in changeset frontmatter). Replaces the name read from the manifest. Keep it equal to the manifest name for packages that other packages depend on, since dependency cascades match on manifest names |
 | `path` | Path to the package directory, relative to repo root |
-| `type` | Ecosystem type: `cargo`, `cargo-workspace`, `npm`, `python`, `dotnet`, `helm`, `godot`. Picks the adapter that reads `path`; without it the first adapter that finds a manifest wins |
+| `type` | Ecosystem type: `cargo`, `cargo-workspace`, `npm`, `python`, `dotnet`, `helm`, `godot`, `go`, `version-file`. Picks the adapter that reads `path`; without it the first adapter that finds a manifest wins. `version-file` is only used when `type` says so |
 | `members` | For workspace types: `"all"` to bump all members together |
 
 ## Ignore
@@ -139,7 +139,7 @@ format = "v{version}"
 | `{version}` | The new version number (e.g. `0.2.0`) |
 | `{name}` | The package name |
 
-Defaults: `v{version}` for single-package repos, `{name}@v{version}` for monorepos. A repo counts as single-package when exactly one package is left after `ignore`, so a configured `[[package]]` with its helper manifests ignored gets plain `v1.2.3` tags.
+Defaults: `v{version}` for single-package repos, `{name}@v{version}` for monorepos. [Go modules](/adapters#go) get the tags Go expects instead, unless you set `format`. A repo counts as single-package when exactly one package is left after `ignore`, so a configured `[[package]]` with its helper manifests ignored gets plain `v1.2.3` tags.
 
 ### Packages without tags
 
