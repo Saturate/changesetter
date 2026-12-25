@@ -3,7 +3,35 @@ title: Supported Ecosystems
 description: Which manifest files changesetter detects and how it reads versions.
 ---
 
-changesetter auto-detects packages by scanning for known manifest files using `git ls-files`. No configuration is needed for most repos.
+changesetter can version anything whose version is in one of the manifest files below. It finds them by scanning tracked files with `git ls-files`, so most repos need no configuration.
+
+## What can be versioned
+
+Each manifest with a version is a package, whether or not you publish it to a registry:
+
+- **Libraries**, such as a crate, an npm package or a Python package.
+- **Apps and services** that are deployed and never published. An npm package with `"private": true` is versioned like any other. A `package.json` without a `version` starts at `0.0.0`.
+- **Helm charts and Godot games.**
+- **Several of these in one repo**, each with its own version, or [grouped](/configuration#groups) so they move together.
+
+changesetter bumps the version, writes the changelog and creates the tag. It doesn't build or publish, so that stays in your pipeline.
+
+### What isn't detected
+
+- **Projects with no version in a manifest**: Go modules, a plain `VERSION` file or a Dockerfile.
+- **Python projects with a `dynamic` version**, and `.csproj` files or Godot projects without a version.
+- **Versions that aren't `x.y.z`**, such as `1.0`. These are skipped with a warning.
+- **A chart's `appVersion`.** Only the chart's own `version` changes.
+
+To version something without a manifest, such as a Docker image or a Go service, put a small `package.json` next to it and read the version from there in your build:
+
+```json
+{ "name": "api-image", "version": "0.1.0", "private": true }
+```
+
+Changesets then use `api-image: minor`, and in a repo with several packages the release is tagged `api-image@v0.2.0`.
+
+Run `changesetter status --output json` to see every package it found. To leave one out, add its name to [`ignore`](/configuration#ignore).
 
 ## Supported adapters
 

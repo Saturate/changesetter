@@ -81,6 +81,8 @@ changesetter walks the repo (via `git ls-files`) and detects packages from manif
 | `Chart.yaml` | Helm | `version` |
 | `project.godot` | Godot | `config/version` |
 
+Apps you never publish count too, such as a private npm package. For anything without a manifest, see [what can be versioned](https://changesetter.akj.io/adapters#what-can-be-versioned).
+
 No config needed for single-package repos. For monorepos, auto-detection finds all packages. Override with `changesetter.toml` if needed:
 
 ```toml
@@ -97,7 +99,7 @@ per_package = true
 none_bump_heading = "Internal"
 ```
 
-Set `group = true` under `[changelog]` to list each version's entries under headings by conventional type (Features, Fixes, ...), or define your own `[[changelog.groups]]`. See [Configuration](https://changesetter-delta.vercel.app/configuration#grouped-changelogs).
+Set `group = true` under `[changelog]` to list each version's entries under headings by conventional type (Features, Fixes, ...), or define your own `[[changelog.groups]]`. See [Configuration](https://changesetter.akj.io/configuration#grouped-changelogs).
 
 ## Pre-release mode
 
@@ -127,7 +129,7 @@ fixed = ["core-lib", "core-macros"]
 linked = ["util-a", "util-b"]
 ```
 
-With `update_internal_dependencies = "patch"` in config, bumping a package cascades at least a patch bump to packages that depend on it. The dependents' changelogs list the bumped versions, or, with `include_dependencies = true` under `[changelog]`, the entries that caused the bump, optionally under their own heading through a `[[changelog.groups]]` entry with `from`. The ranges dependents declare move to the new version with their operator kept, and a release that leaves a range (a major bump, a minor one on 0.x, a pre-release) updates the dependent even without the setting. See [Dependency cascading](https://changesetter-delta.vercel.app/configuration#dependency-cascading).
+With `update_internal_dependencies = "patch"` in config, bumping a package cascades at least a patch bump to packages that depend on it. The dependents' changelogs list the bumped versions, or, with `include_dependencies = true` under `[changelog]`, the entries that caused the bump, optionally under their own heading through a `[[changelog.groups]]` entry with `from`. The ranges dependents declare move to the new version with their operator kept, and a release that leaves a range (a major bump, a minor one on 0.x, a pre-release) updates the dependent even without the setting. See [Dependency cascading](https://changesetter.akj.io/configuration#dependency-cascading).
 
 ## GitHub Actions
 
@@ -182,15 +184,15 @@ The release action runs `changesetter release --output json`, pushes the release
 `changesetter.toml` at the repo root. Entirely optional.
 
 ```toml
+# Top-level keys go before the first [table]
+update_internal_dependencies = "patch"  # "patch" | "minor" | "none"
+
 # Package groups
 [groups.core]
 fixed = ["core-lib", "core-macros"]
 
 [groups.utils]
 linked = ["util-a", "util-b"]
-
-# Dependency cascading
-update_internal_dependencies = "patch"  # "patch" | "minor" | "none"
 
 # Changelog
 [changelog]
@@ -226,11 +228,7 @@ post_bump = ["cargo check", "cargo fmt"]
 
 ## Roadmap
 
-**v0.1**: `init`, `add`, `check`, `status`, `version`, `release`. Cargo + npm adapters. Changelog generation. GitHub Actions. Changesets format compatibility.
-
-**v0.2** (current): Pre-release mode (`pre enter`/`exit`). Snapshot releases. Fixed and linked package groups. Internal dependency cascading. Version-PR mode in release action. Python, .NET, and Helm adapters. Documentation site.
-
-**Later**: Additional adapters on request. GitHub App for richer PR integration. Config migration tool (`changesets config.json` -> `changesetter.toml`).
+Additional adapters on request, a GitHub App for richer PR integration, and a config migration tool (`changesets config.json` -> `changesetter.toml`).
 
 ## License
 

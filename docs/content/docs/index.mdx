@@ -3,6 +3,8 @@ title: Getting Started
 description: Install changesetter and set up your first changeset workflow.
 ---
 
+changesetter versions the packages in a repo and writes their changelogs. You describe each change in a small file, a changeset, and the release turns the pending ones into version bumps, changelog entries and git tags. It works with Rust, Node, Python, .NET, Helm and Godot projects, alone or mixed in one repo. See [what can be versioned](/adapters#what-can-be-versioned).
+
 ## Install
 
 From source:
@@ -22,7 +24,7 @@ curl -sL https://github.com/saturate/changesetter/releases/latest/download/chang
 Every CLI release from 0.9.0 on publishes a `SHA256SUMS` file next to its archives, built by the same workflow run that built them. Pin a version and check the archive against it before unpacking:
 
 ```bash
-VERSION=0.9.0
+VERSION=0.16.1
 TARGET=x86_64-unknown-linux-gnu
 BASE="https://github.com/saturate/changesetter/releases/download/changesetter%40v${VERSION}"
 curl -fsSLO "${BASE}/changesetter-${TARGET}.tar.gz"

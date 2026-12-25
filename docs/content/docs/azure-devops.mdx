@@ -12,7 +12,7 @@ Download a pinned version, verify it against the release's `SHA256SUMS`, and put
 ```yaml
 - script: |
     set -euo pipefail
-    VERSION=0.9.0
+    VERSION=0.16.1
     case "$(uname -m)" in
       x86_64) TARGET=x86_64-unknown-linux-gnu ;;
       aarch64|arm64) TARGET=aarch64-unknown-linux-gnu ;;
@@ -52,7 +52,7 @@ steps:
 
   - script: |
       set -euo pipefail
-      VERSION=0.9.0
+      VERSION=0.16.1
       TARGET=x86_64-unknown-linux-gnu
       BASE="https://github.com/saturate/changesetter/releases/download/changesetter%40v${VERSION}"
       cd "$(Agent.TempDirectory)"
@@ -65,40 +65,45 @@ steps:
     displayName: Install changesetter
 
   - script: |
-      changesetter check --base origin/$(System.PullRequest.TargetBranch)
+      changesetter check --base "origin/${SYSTEM_PULLREQUEST_TARGETBRANCH#refs/heads/}"
     displayName: Check changeset
 ```
 
+Azure Repos gives the target branch as `refs/heads/main`, so the script strips `refs/heads/` to get the remote branch `origin/main`.
+
 ### PR comments
 
-To post a comment on the PR with the changeset summary, add a step after the check:
+To post the result on the PR, replace the check step with one that runs the check, comments, and then passes or fails with the check's exit code:
 
 ```yaml
   - script: |
-      OUTPUT=$(changesetter check --base origin/$(System.PullRequest.TargetBranch) 2>&1) || true
-      EXIT_CODE=$?
+      set -uo pipefail
+      TARGET="${SYSTEM_PULLREQUEST_TARGETBRANCH#refs/heads/}"
+      OUTPUT=$(changesetter check --base "origin/$TARGET" 2>&1)
+      RESULT=$?
+      echo "$OUTPUT"
 
-      if [ "$EXIT_CODE" -eq 0 ]; then
-        COMMENT="### Changeset Check: Passed\n\n\`\`\`\n${OUTPUT}\n\`\`\`"
+      if [ "$RESULT" -eq 0 ]; then
+        TITLE="Changeset check: passed"; STATUS=4   # closed
       else
-        COMMENT="### Changeset Check: Missing\n\nNo changeset found. Run \`changesetter add\` to create one."
+        TITLE="Changeset check: failed"; STATUS=1   # active
       fi
 
-      PR_ID=$(System.PullRequest.PullRequestId)
-      ORG_URL=$(System.CollectionUri)
-      PROJECT=$(System.TeamProject)
-      REPO=$(Build.Repository.Name)
+      THREADS="$(System.CollectionUri)$(System.TeamProjectId)/_apis/git/repositories/$(Build.Repository.ID)/pullRequests/$(System.PullRequest.PullRequestId)/threads?api-version=7.1"
+      jq -n --arg title "$TITLE" --arg output "$OUTPUT" --argjson status "$STATUS" \
+        '{comments: [{content: "### \($title)\n\n```\n\($output)\n```", commentType: 1}], status: $status}' |
+        curl -fsS -X POST "$THREADS" \
+          -H "Authorization: Bearer $SYSTEM_ACCESSTOKEN" \
+          -H "Content-Type: application/json" \
+          --data @- > /dev/null || echo "##vso[task.logissue type=warning]Could not post the PR comment"
 
-      curl -s -X POST \
-        "${ORG_URL}${PROJECT}/_apis/git/repositories/${REPO}/pullRequests/${PR_ID}/threads?api-version=7.1" \
-        -H "Authorization: Bearer $(System.AccessToken)" \
-        -H "Content-Type: application/json" \
-        -d "{\"comments\":[{\"content\":\"${COMMENT}\",\"commentType\":1}],\"status\":1}"
-    displayName: Post PR comment
-    condition: always()
+      exit "$RESULT"
+    displayName: Check changeset and comment
     env:
       SYSTEM_ACCESSTOKEN: $(System.AccessToken)
 ```
+
+Every run adds a new comment. The [extension's](#azure-pipelines-extension) check task can comment too.
 
 ## Release on merge to main
 
@@ -124,7 +129,7 @@ steps:
 
   - script: |
       set -euo pipefail
-      VERSION=0.9.0
+      VERSION=0.16.1
       TARGET=x86_64-unknown-linux-gnu
       BASE="https://github.com/saturate/changesetter/releases/download/changesetter%40v${VERSION}"
       cd "$(Agent.TempDirectory)"
@@ -203,7 +208,7 @@ steps:
 
   - script: |
       set -euo pipefail
-      VERSION=0.9.0
+      VERSION=0.16.1
       TARGET=x86_64-unknown-linux-gnu
       BASE="https://github.com/saturate/changesetter/releases/download/changesetter%40v${VERSION}"
       cd "$(Agent.TempDirectory)"

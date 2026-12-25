@@ -1,11 +1,13 @@
-import { RootProvider } from 'fumadocs-ui/provider/next';
 import { DocsLayout } from 'fumadocs-ui/layouts/docs';
+import { Provider } from '@/components/provider';
 import { source } from '@/lib/source';
 import 'fumadocs-ui/style.css';
 import './global.css';
+import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
 
-export const metadata = {
+export const metadata: Metadata = {
+  metadataBase: new URL('https://changesetter.akj.io'),
   title: {
     template: '%s | changesetter',
     default: 'changesetter',
@@ -17,14 +19,14 @@ export default function Layout({ children }: { children: ReactNode }) {
   return (
     <html lang="en" suppressHydrationWarning>
       <body>
-        <RootProvider>
+        <Provider>
           <DocsLayout
             tree={source.pageTree}
             nav={{ title: 'changesetter' }}
           >
             {children}
           </DocsLayout>
-        </RootProvider>
+        </Provider>
       </body>
     </html>
   );
