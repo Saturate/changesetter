@@ -19,7 +19,7 @@ changesetter bumps the version, writes the changelog and creates the tag. It doe
 ### What isn't detected
 
 - **Go modules without a `VERSION` file.** See [Go](#go).
-- **A plain `VERSION` file or a Dockerfile**, until you list it under `[[package]]`.
+- **A plain `VERSION` file or a Dockerfile**, until you list it under `[[package]]` with `type = "version-file"`.
 - **Python projects with a `dynamic` version**, and `.csproj` files or Godot projects without a version.
 - **Versions that aren't `x.y.z`**, such as `1.0`. These are skipped with a warning.
 - **A chart's `appVersion`.** Only the chart's own `version` changes.
@@ -132,6 +132,8 @@ Changesets then use `my-game: minor`. A Godot project has no dependency list, so
 
 A module with both files committed is detected automatically. For a module that has no `VERSION` file yet, either create one with its current version, or list the module under `[[package]]` with `type = "go"`. It then starts at `0.0.0` and the first release creates the file.
 
+The file can't be a symlink. On macOS and Windows, a `version/` directory next to `go.mod` takes the same name, so such a module needs that directory renamed first.
+
 **Name.** Changesets use the last part of the module path, so `github.com/acme/tools/v2` is `tools`. Set `name` under `[[package]]` to use another one. You need that when two modules end up with the same name, such as one at the repo root and its v2 in a `v2/` directory.
 
 **Tags.** Modules get the tags the `go` command looks for, also in a monorepo:
@@ -142,7 +144,7 @@ A module with both files committed is detected automatically. For a module that 
 | `services/api` | `services/api/v1.2.0` |
 | `api/v2` | `api/v2.0.0` |
 
-A `[tag] format` in the config replaces these, and `go get` then can't find the versions.
+A `[tag] format` in the config replaces these. `go get` only finds the versions if it produces the same tags.
 
 **Major versions.** From v2 on, Go requires the major version in the module path. `release` and `status` warn when they don't match, for example when `github.com/acme/tools` is about to become `2.0.0` without `/v2` in `go.mod`. It's only a warning, since a service nobody imports doesn't need it. changesetter doesn't change `go.mod` or the import paths.
 

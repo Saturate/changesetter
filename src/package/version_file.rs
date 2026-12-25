@@ -29,9 +29,34 @@ pub(crate) fn read(dir: &Path, name: Option<&str>) -> anyhow::Result<Version> {
     Ok(version)
 }
 
-pub(crate) fn write(dir: &Path, version: &Version) -> anyhow::Result<()> {
+/// Refuses a `VERSION` that a release can't write, or couldn't read back.
+pub(crate) fn check_writable(dir: &Path, version: &Version) -> anyhow::Result<()> {
     let file = dir.join(MANIFEST);
-    let content = if file.exists() {
+    if file.is_symlink() {
+        anyhow::bail!(
+            "{} is a symlink, so its new version wouldn't be part of the commit. Replace it with a file.",
+            file.display()
+        );
+    }
+    if file.is_dir() {
+        anyhow::bail!(
+            "{} can't be written because a directory has that name. On a file system that ignores case, such as macOS and Windows use, a `version` directory is in the way too.",
+            file.display()
+        );
+    }
+    if !version.pre.as_deref().is_none_or(is_pre_release) {
+        anyhow::bail!(
+            "{version} can't be written to {}: a pre-release can only have letters, digits, `-` and `.`",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn write(dir: &Path, version: &Version) -> anyhow::Result<()> {
+    check_writable(dir, version)?;
+    let file = dir.join(MANIFEST);
+    let content = if file.is_file() {
         let mut content = read_text(&file)?;
         content.replace_range(version_span(&content), &version.to_string());
         content
@@ -131,6 +156,29 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(pkg.version, Version::new(1, 2, 0));
+    }
+
+    #[test]
+    fn a_version_it_could_not_read_back_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let version = Version::parse("1.1.0-beta_1.0").unwrap();
+        assert!(
+            VersionFileAdapter
+                .write_version(dir.path(), &version)
+                .is_err()
+        );
+        assert!(!dir.path().join(MANIFEST).exists());
+    }
+
+    #[test]
+    fn a_directory_in_the_way_is_named_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(MANIFEST)).unwrap();
+        let err = VersionFileAdapter
+            .write_version(dir.path(), &Version::new(1, 0, 0))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("a directory has that name"), "{err}");
     }
 
     #[test]

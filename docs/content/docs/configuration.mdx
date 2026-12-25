@@ -25,7 +25,7 @@ type = "npm"
 |---|---|
 | `name` | Package name (used in changeset frontmatter). Replaces the name read from the manifest. Keep it equal to the manifest name for packages that other packages depend on, since dependency cascades match on manifest names |
 | `path` | Path to the package directory, relative to repo root |
-| `type` | Ecosystem type: `cargo`, `cargo-workspace`, `npm`, `python`, `dotnet`, `helm`, `godot`, `go`, `version-file`. Picks the adapter that reads `path`; without it the first adapter that finds a manifest wins |
+| `type` | Ecosystem type: `cargo`, `cargo-workspace`, `npm`, `python`, `dotnet`, `helm`, `godot`, `go`, `version-file`. Picks the adapter that reads `path`; without it the first adapter that finds a manifest wins. `version-file` is only used when `type` says so |
 | `members` | For workspace types: `"all"` to bump all members together |
 
 ## Ignore

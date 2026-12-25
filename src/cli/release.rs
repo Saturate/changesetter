@@ -505,6 +505,51 @@ mod tests {
         assert_eq!(git(p, &["show", "HEAD:VERSION"]), "0.1.0");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_version_file_stops_the_release_before_anything_is_written() {
+        let dir = go_repo(&[("svc", "example.com/svc", None)], "");
+        let p = dir.path();
+        std::fs::write(p.join("VERSION"), "1.0.0\n").unwrap();
+        std::os::unix::fs::symlink("../VERSION", p.join("svc/VERSION")).unwrap();
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            "---\nsvc: minor\n---\n\nChange\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+
+        let err = format!("{:#}", release(p).unwrap_err());
+
+        assert!(err.contains("is a symlink"), "{err}");
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+        assert_eq!(git(p, &["tag", "-l"]), "");
+    }
+
+    #[test]
+    fn a_go_module_whose_version_file_is_missing_gets_no_tag() {
+        let dir = go_repo(
+            &[(".", "example.com/repo", None)],
+            "[[package]]\nname = \"repo\"\npath = \".\"\ntype = \"go\"\n",
+        );
+        let p = dir.path();
+        std::fs::create_dir(p.join("VERSION")).unwrap();
+        std::fs::write(p.join("VERSION/version.go"), "package version\n").unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+
+        assert!(
+            crate::cli::tag::missing_since(p, "HEAD^")
+                .unwrap()
+                .is_empty()
+        );
+        let config = crate::config::Config::load(p).unwrap();
+        let packages = crate::package::detector::detect_packages(p, &config).unwrap();
+        assert_eq!(packages.len(), 1);
+        assert!(crate::cli::tag::candidates(p, &config, &packages, None, false).is_empty());
+    }
+
     #[test]
     fn a_version_file_git_ignores_stops_the_release_before_anything_is_written() {
         let dir = go_repo(

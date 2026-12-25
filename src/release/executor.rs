@@ -122,6 +122,9 @@ fn plan_release(
     };
     let release_plan = plan::assemble(changesets, packages, config, pre_ref);
     plan::check(repo_root, &release_plan, changesets, packages, config)?;
+    if opts.snapshot.is_none() {
+        plan::check_version_files_committable(repo_root, &release_plan)?;
+    }
     for warning in release_plan.warnings() {
         eprintln!("{warning}");
     }

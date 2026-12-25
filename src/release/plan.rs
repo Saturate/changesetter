@@ -478,6 +478,25 @@ pub fn assemble(
     }
 }
 
+/// Refuses a release whose `VERSION` file git ignores: the tagged commit
+/// would still have the old version.
+pub fn check_version_files_committable(
+    repo_root: &std::path::Path,
+    plan: &ReleasePlan,
+) -> anyhow::Result<()> {
+    for release in plan.with_version_file() {
+        let file = release.path.join(crate::package::version_file::MANIFEST);
+        if crate::git::is_ignored(repo_root, &file)? {
+            anyhow::bail!(
+                "{} is ignored by git, so the new version of {} can't be committed. Nothing was changed. Remove it from .gitignore and commit it.",
+                crate::cli::status::repo_relative(repo_root, &file),
+                release.name
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Fails when a changeset or a group names a package that wasn't detected,
 /// with the message `check` gives, so a typo stops `version` before any
 /// manifest is written and `status` never plans a release from 0.0.0. Also
@@ -524,20 +543,8 @@ pub fn check(
             path: file.into(),
         });
     }
-    for release in &plan.releases {
-        let version_file = release.path.join(crate::package::version_file::MANIFEST);
-        if release
-            .package_type
-            .as_ref()
-            .is_some_and(PackageType::keeps_version_in_version_file)
-            && crate::git::is_ignored(repo_root, &version_file)?
-        {
-            anyhow::bail!(
-                "{} is ignored by git, so the new version of {} can't be committed. Nothing was changed. Remove it from .gitignore and commit it.",
-                crate::cli::status::repo_relative(repo_root, &version_file),
-                release.name
-            );
-        }
+    for release in plan.with_version_file() {
+        crate::package::version_file::check_writable(&release.path, &release.version)?;
     }
     for release in &plan.releases {
         if known.contains(release.name.as_str()) {
@@ -1063,6 +1070,14 @@ impl NoneEntry {
 }
 
 impl ReleasePlan {
+    fn with_version_file(&self) -> impl Iterator<Item = &PlannedRelease> {
+        self.releases.iter().filter(|r| {
+            r.package_type
+                .as_ref()
+                .is_some_and(PackageType::keeps_version_in_version_file)
+        })
+    }
+
     pub fn warnings(&self) -> Vec<String> {
         let go_modules = self
             .releases

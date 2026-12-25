@@ -247,7 +247,12 @@ fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<Detected> {
 
     for dir in &dirs.all {
         for (types, adapter) in &adapters {
-            if *types == ["go"] && !dirs.versioned_go_modules.contains(dir) {
+            let candidates = if *types == ["go"] {
+                &dirs.versioned_go_modules
+            } else {
+                &dirs.with_manifest
+            };
+            if !candidates.contains(dir) {
                 continue;
             }
             match adapter.detect(dir) {
@@ -342,13 +347,13 @@ fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<Detected> {
 #[derive(Default)]
 struct ManifestDirs {
     all: Vec<PathBuf>,
+    with_manifest: BTreeSet<PathBuf>,
     versioned_go_modules: BTreeSet<PathBuf>,
 }
 
 impl ManifestDirs {
     fn from_files(files: impl Iterator<Item = PathBuf>) -> Self {
         let mut dirs = Self::default();
-        let mut seen = BTreeSet::new();
         let mut go_mod_dirs = BTreeSet::new();
         let mut version_file_dirs = BTreeSet::new();
         for file in files {
@@ -361,13 +366,16 @@ impl ManifestDirs {
                 go_mod_dirs.insert(dir.to_path_buf());
             } else if name == crate::package::version_file::MANIFEST {
                 version_file_dirs.insert(dir.to_path_buf());
-            } else if is_manifest(name) && seen.insert(dir.to_path_buf()) {
+            } else if is_manifest(name) && dirs.with_manifest.insert(dir.to_path_buf()) {
                 dirs.all.push(dir.to_path_buf());
             }
         }
         dirs.versioned_go_modules = &go_mod_dirs & &version_file_dirs;
-        dirs.all
-            .extend(dirs.versioned_go_modules.difference(&seen).cloned());
+        dirs.all.extend(
+            dirs.versioned_go_modules
+                .difference(&dirs.with_manifest)
+                .cloned(),
+        );
         dirs
     }
 }
@@ -677,6 +685,15 @@ config/name=\"Slopocalypse\"
             &[("gen/package.json", r#"{"name":"gen","version":"9.0.0"}"#)],
         );
         assert_eq!(detected(dir.path()), owned(&[("web", "npm")]));
+    }
+
+    #[test]
+    fn a_go_module_does_not_pull_in_an_untracked_manifest_beside_it() {
+        let dir = repo_with(
+            &[("go.mod", "module example.com/svc\n"), ("VERSION", "1.0.0")],
+            &[WEB],
+        );
+        assert_eq!(detected(dir.path()), owned(&[("svc", "go")]));
     }
 
     #[test]

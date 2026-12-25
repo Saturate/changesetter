@@ -69,7 +69,7 @@ pub fn to_json(results: &[TagResult]) -> serde_json::Value {
     serde_json::json!({ "tags": tags })
 }
 
-struct Candidate {
+pub(super) struct Candidate {
     name: String,
     version: String,
     tag: String,
@@ -142,7 +142,7 @@ pub fn run_in(repo_root: &Path, args: &TagArgs) -> anyhow::Result<Vec<TagResult>
     Ok(results)
 }
 
-fn candidates(
+pub(super) fn candidates(
     repo_root: &Path,
     config: &Config,
     packages: &[crate::package::Package],
@@ -159,7 +159,10 @@ fn candidates(
                 return None;
             }
             if p.package_type == crate::package::PackageType::Go
-                && !p.path.join(crate::package::version_file::MANIFEST).exists()
+                && !p
+                    .path
+                    .join(crate::package::version_file::MANIFEST)
+                    .is_file()
             {
                 return None;
             }
