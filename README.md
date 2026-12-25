@@ -80,8 +80,9 @@ changesetter walks the repo (via `git ls-files`) and detects packages from manif
 | `*.csproj` | .NET | `<Version>` in `<PropertyGroup>` |
 | `Chart.yaml` | Helm | `version` |
 | `project.godot` | Godot | `config/version` |
+| `VERSION` next to `go.mod` | Go | the file's first line |
 
-Apps you never publish count too, such as a private npm package. For anything without a manifest, see [what can be versioned](https://changesetter.akj.io/adapters#what-can-be-versioned).
+Apps you never publish count too, such as a private npm package. Anything without a manifest, such as a Docker image, can use a plain `VERSION` file; see [what can be versioned](https://changesetter.akj.io/adapters#what-can-be-versioned).
 
 No config needed for single-package repos. For monorepos, auto-detection finds all packages. Override with `changesetter.toml` if needed:
 

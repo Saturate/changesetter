@@ -443,6 +443,92 @@ mod tests {
         assert!(git(p, &["show", "HEAD:project.godot"]).contains("1.0.1"));
     }
 
+    fn go_repo(modules: &[(&str, &str, Option<&str>)], config: &str) -> tempfile::TempDir {
+        let dir = setup_repo();
+        let p = dir.path();
+        std::fs::remove_file(p.join("Cargo.toml")).unwrap();
+        std::fs::write(p.join("changesetter.toml"), config).unwrap();
+        for (path, module, version) in modules {
+            let module_dir = p.join(path);
+            std::fs::create_dir_all(&module_dir).unwrap();
+            std::fs::write(module_dir.join("go.mod"), format!("module {module}\n")).unwrap();
+            if let Some(version) = version {
+                std::fs::write(module_dir.join("VERSION"), version).unwrap();
+            }
+        }
+        dir
+    }
+
+    fn release_changeset(p: &Path, frontmatter: &str) {
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            format!("---\n{frontmatter}\n---\n\nChange\n"),
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+        release(p).unwrap();
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn go_modules_are_released_with_tags_the_go_command_reads() {
+        let dir = go_repo(
+            &[
+                (".", "example.com/repo", Some("1.0.0\n")),
+                (
+                    "services/api",
+                    "example.com/repo/services/api",
+                    Some("v0.3.0\n"),
+                ),
+            ],
+            "",
+        );
+        let p = dir.path();
+        release_changeset(p, "repo: minor\napi: patch");
+
+        assert_eq!(git(p, &["tag", "-l"]), "services/api/v0.3.1\nv1.1.0");
+        assert_eq!(git(p, &["show", "HEAD:VERSION"]), "1.1.0");
+        assert_eq!(git(p, &["show", "HEAD:services/api/VERSION"]), "v0.3.1");
+    }
+
+    #[test]
+    fn the_first_release_of_a_configured_go_module_commits_a_new_version_file() {
+        let dir = go_repo(
+            &[(".", "example.com/repo", None)],
+            "[[package]]\nname = \"repo\"\npath = \".\"\n",
+        );
+        let p = dir.path();
+        release_changeset(p, "repo: minor");
+
+        assert_eq!(git(p, &["tag", "-l"]), "v0.1.0");
+        assert_eq!(git(p, &["show", "HEAD:VERSION"]), "0.1.0");
+    }
+
+    #[test]
+    fn a_configured_version_file_is_released_like_any_package() {
+        let dir = go_repo(
+            &[("lib", "example.com/lib", Some("1.0.0\n"))],
+            "[[package]]\nname = \"image\"\npath = \"image\"\ntype = \"version-file\"\n",
+        );
+        let p = dir.path();
+        std::fs::create_dir(p.join("image")).unwrap();
+        std::fs::write(p.join("image/VERSION"), "2.0.0\n").unwrap();
+        release_changeset(p, "image: minor");
+
+        assert_eq!(git(p, &["tag", "-l"]), "image@v2.1.0");
+        assert_eq!(git(p, &["show", "HEAD:image/VERSION"]), "2.1.0");
+    }
+
+    #[test]
+    fn an_ignored_version_file_beside_another_manifest_does_not_stop_the_release() {
+        let dir = setup_repo();
+        let p = dir.path();
+        std::fs::write(p.join(".gitignore"), "VERSION\n").unwrap();
+        std::fs::write(p.join("VERSION"), "build 7\n").unwrap();
+        release_changeset(p, "default: patch");
+    }
+
     #[test]
     fn a_workspace_lockfile_above_the_released_package_is_in_the_release_commit() {
         for (lockfile, hook_dir) in [("Cargo.lock", "."), ("packages/pnpm-lock.yaml", "packages")] {

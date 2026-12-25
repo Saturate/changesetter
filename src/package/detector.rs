@@ -6,11 +6,13 @@ use crate::config::Config;
 use crate::package::adapter::Adapter;
 use crate::package::cargo::CargoAdapter;
 use crate::package::dotnet::DotnetAdapter;
+use crate::package::go::GoAdapter;
 use crate::package::godot::GodotAdapter;
 use crate::package::helm::HelmAdapter;
 use crate::package::npm::NpmAdapter;
 use crate::package::python::PythonAdapter;
 use crate::package::types::{ManifestVersionError, Package, PackageType};
+use crate::package::version_file::VersionFileAdapter;
 
 const EXCLUDED_DIRS: &[&str] = &["node_modules", "target", ".git", "vendor", "dist", "build"];
 
@@ -218,6 +220,8 @@ fn manifest_file(pkg: &Package) -> &'static str {
         PackageType::Helm => "Chart.yaml",
         PackageType::Dotnet => "*.csproj",
         PackageType::Godot => "project.godot",
+        PackageType::Go => crate::package::go::MANIFEST,
+        PackageType::VersionFile => crate::package::version_file::MANIFEST,
     }
 }
 
@@ -231,6 +235,8 @@ fn detect_all(repo_root: &Path, config: &Config) -> anyhow::Result<Detected> {
         (&["helm"], Box::new(HelmAdapter)),
         (&["dotnet"], Box::new(DotnetAdapter)),
         (&["godot"], Box::new(GodotAdapter)),
+        (&["go"], Box::new(GoAdapter)),
+        (&["version-file"], Box::new(VersionFileAdapter)),
     ];
 
     // Every package found, auto-detected ones first, then configured ones.
@@ -392,7 +398,12 @@ fn walk_dir(current: &Path, dirs: &mut Vec<PathBuf>) {
 pub(crate) fn is_manifest(filename: &str) -> bool {
     matches!(
         filename,
-        "Cargo.toml" | "package.json" | "pyproject.toml" | "Chart.yaml" | "project.godot"
+        "Cargo.toml"
+            | "package.json"
+            | "pyproject.toml"
+            | "Chart.yaml"
+            | "project.godot"
+            | crate::package::version_file::MANIFEST
     ) || filename.ends_with(".csproj")
 }
 

@@ -6,12 +6,14 @@ use crate::errors::ChangesetterError;
 use crate::package::adapter::{Adapter, Dependency, ManifestCache};
 use crate::package::cargo::CargoAdapter;
 use crate::package::dotnet::DotnetAdapter;
+use crate::package::go::GoAdapter;
 use crate::package::godot::GodotAdapter;
 use crate::package::helm::HelmAdapter;
 use crate::package::npm::NpmAdapter;
 use crate::package::python::PythonAdapter;
 use crate::package::range::Flavor;
 use crate::package::types::{Package, PackageType, Version};
+use crate::package::version_file::VersionFileAdapter;
 
 /// A package's dependency on another package in the repo.
 #[derive(Debug, Clone)]
@@ -43,6 +45,8 @@ pub fn adapter_for(package_type: &PackageType) -> Box<dyn Adapter> {
         PackageType::Dotnet => Box::new(DotnetAdapter),
         PackageType::Helm => Box::new(HelmAdapter),
         PackageType::Godot => Box::new(GodotAdapter),
+        PackageType::Go => Box::new(GoAdapter),
+        PackageType::VersionFile => Box::new(VersionFileAdapter),
     }
 }
 
@@ -66,6 +70,8 @@ fn ecosystem(package_type: &PackageType) -> &'static str {
         PackageType::Dotnet => "dotnet",
         PackageType::Helm => "helm",
         PackageType::Godot => "godot",
+        PackageType::Go => "go",
+        PackageType::VersionFile => "version-file",
     }
 }
 

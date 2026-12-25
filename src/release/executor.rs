@@ -8,14 +8,7 @@ use crate::changelog::template::{self, Inputs, Tags};
 use crate::changeset::reader;
 use crate::config::{ChangelogTemplate, Config};
 use crate::errors::ChangesetterError;
-use crate::package::adapter::Adapter;
-use crate::package::cargo::CargoAdapter;
-use crate::package::dotnet::DotnetAdapter;
-use crate::package::godot::GodotAdapter;
-use crate::package::helm::HelmAdapter;
-use crate::package::npm::NpmAdapter;
-use crate::package::python::PythonAdapter;
-use crate::package::types::Version;
+use crate::package::types::{PackageType, Version};
 use crate::release::plan::{self, ReleasePlan};
 
 pub struct ExecuteOptions<'a> {
@@ -129,7 +122,7 @@ fn plan_release(
     };
     let release_plan = plan::assemble(changesets, packages, config, pre_ref);
     plan::check(repo_root, &release_plan, changesets, packages, config)?;
-    for warning in release_plan.breaking_warnings() {
+    for warning in release_plan.warnings() {
         eprintln!("{warning}");
     }
     Ok(release_plan)
@@ -346,6 +339,8 @@ fn apply_changelog_template(
             Some(_) => {
                 let previous = config.tag.format_tag(
                     &release.name,
+                    &crate::cli::status::repo_relative(repo_root, &release.path),
+                    release.package_type.as_ref(),
                     &release.previous_version.to_string(),
                     is_monorepo,
                 );
@@ -381,6 +376,7 @@ pub fn release_tag(
     config.tag.tag_for(
         &release.name,
         &crate::cli::status::repo_relative(repo_root, &release.path),
+        release.package_type.as_ref(),
         &release.version.to_string(),
         is_monorepo,
     )
@@ -661,16 +657,7 @@ fn apply_version_bump(
         .find(|p| p.name == pkg_name)
         .ok_or_else(|| anyhow::anyhow!("package not found: {pkg_name}"))?;
 
-    let adapter: Box<dyn Adapter> = match pkg.package_type {
-        crate::package::types::PackageType::Cargo
-        | crate::package::types::PackageType::CargoWorkspace => Box::new(CargoAdapter),
-        crate::package::types::PackageType::Npm => Box::new(NpmAdapter),
-        crate::package::types::PackageType::Python => Box::new(PythonAdapter),
-        crate::package::types::PackageType::Helm => Box::new(HelmAdapter),
-        crate::package::types::PackageType::Dotnet => Box::new(DotnetAdapter),
-        crate::package::types::PackageType::Godot => Box::new(GodotAdapter),
-    };
-
+    let adapter = super::deps::adapter_for(&pkg.package_type);
     adapter.write_version(&pkg.path, new_version)?;
     Ok(())
 }
@@ -765,6 +752,14 @@ fn commit_version_changes(
             if full.exists() {
                 paths_to_stage.push(rel_path.join(name).to_string_lossy().to_string());
             }
+        }
+
+        if matches!(
+            release.package_type,
+            Some(PackageType::Go | PackageType::VersionFile)
+        ) {
+            let version_file = rel_path.join(crate::package::version_file::MANIFEST);
+            paths_to_stage.push(version_file.to_string_lossy().to_string());
         }
 
         // .csproj files have variable names
@@ -909,6 +904,8 @@ fn is_leap(year: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::package::adapter::Adapter;
+    use crate::package::cargo::CargoAdapter;
     use std::process::Command;
 
     fn setup_repo() -> tempfile::TempDir {

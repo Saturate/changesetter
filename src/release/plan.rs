@@ -7,7 +7,7 @@ use crate::changeset::types::{BumpLevel, Changeset, Origin};
 use crate::config::Config;
 use crate::package::adapter::DependencyKind;
 use crate::package::range;
-use crate::package::types::{Package, Version};
+use crate::package::types::{Package, PackageType, Version};
 use crate::release::deps::{Edge, RangeUpdate};
 use crate::release::pre::PreState;
 
@@ -27,6 +27,8 @@ pub struct ReleasePlan {
 pub struct PlannedRelease {
     pub name: String,
     pub path: PathBuf,
+    /// `None` for a changeset's package that isn't detected.
+    pub package_type: Option<PackageType>,
     pub version: Version,
     pub previous_version: Version,
     pub bump: BumpLevel,
@@ -457,6 +459,7 @@ pub fn assemble(
         releases.push(PlannedRelease {
             name: pkg_name.clone(),
             path: pkg_path,
+            package_type: pkg.map(|p| p.package_type.clone()),
             version: new_version,
             previous_version,
             bump: *bump,
@@ -1045,6 +1048,18 @@ impl NoneEntry {
 }
 
 impl ReleasePlan {
+    pub fn warnings(&self) -> Vec<String> {
+        let go_modules = self
+            .releases
+            .iter()
+            .filter(|r| r.package_type == Some(PackageType::Go))
+            .filter_map(|r| crate::package::go::major_warning(&r.path, &r.name, &r.version));
+        self.breaking_warnings()
+            .into_iter()
+            .chain(go_modules)
+            .collect()
+    }
+
     /// A warning per entry typed `breaking` whose bump isn't major.
     pub fn breaking_warnings(&self) -> Vec<String> {
         // An inherited entry was warned about in the package it came from.

@@ -239,6 +239,7 @@ fn is_manifest(name: &str) -> bool {
             "pyproject.toml",
             "Chart.yaml",
             "project.godot",
+            crate::package::version_file::MANIFEST,
         ]
         .contains(&name)
 }
@@ -262,6 +263,7 @@ fn is_release_file(path: &str, changelog_file: &str) -> bool {
             "pyproject.toml",
             "Chart.yaml",
             "project.godot",
+            crate::package::version_file::MANIFEST,
         ]
         .contains(&name)
 }

@@ -126,6 +126,8 @@ pub enum PackageType {
     Helm,
     Dotnet,
     Godot,
+    Go,
+    VersionFile,
 }
 
 impl fmt::Display for PackageType {
@@ -138,6 +140,8 @@ impl fmt::Display for PackageType {
             PackageType::Helm => write!(f, "helm"),
             PackageType::Dotnet => write!(f, "dotnet"),
             PackageType::Godot => write!(f, "godot"),
+            PackageType::Go => write!(f, "go"),
+            PackageType::VersionFile => write!(f, "version-file"),
         }
     }
 }

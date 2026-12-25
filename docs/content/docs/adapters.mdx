@@ -9,27 +9,22 @@ changesetter can version anything whose version is in one of the manifest files 
 
 Each manifest with a version is a package, whether or not you publish it to a registry:
 
-- **Libraries**, such as a crate, an npm package or a Python package.
+- **Libraries**, such as a crate, an npm package, a Python package or a Go module.
 - **Apps and services** that are deployed and never published. An npm package with `"private": true` is versioned like any other. A `package.json` without a `version` starts at `0.0.0`.
-- **Helm charts and Godot games.**
+- **Helm charts, Godot games and Docker images.**
 - **Several of these in one repo**, each with its own version, or [grouped](/configuration#groups) so they move together.
 
 changesetter bumps the version, writes the changelog and creates the tag. It doesn't build or publish, so that stays in your pipeline.
 
 ### What isn't detected
 
-- **Projects with no version in a manifest**: Go modules, a plain `VERSION` file or a Dockerfile.
+- **Go modules without a `VERSION` file.** See [Go](#go).
+- **A plain `VERSION` file or a Dockerfile**, until you list it under `[[package]]`.
 - **Python projects with a `dynamic` version**, and `.csproj` files or Godot projects without a version.
 - **Versions that aren't `x.y.z`**, such as `1.0`. These are skipped with a warning.
 - **A chart's `appVersion`.** Only the chart's own `version` changes.
 
-To version something without a manifest, such as a Docker image or a Go service, put a small `package.json` next to it and read the version from there in your build:
-
-```json
-{ "name": "api-image", "version": "0.1.0", "private": true }
-```
-
-Changesets then use `api-image: minor`, and in a repo with several packages the release is tagged `api-image@v0.2.0`.
+To version something without a manifest, such as a Docker image, put a [`VERSION` file](#version-files) next to it.
 
 Run `changesetter status --output json` to see every package it found. To leave one out, add its name to [`ignore`](/configuration#ignore).
 
@@ -45,6 +40,8 @@ Run `changesetter status --output json` to see every package it found. To leave 
 | `*.csproj` | .NET | `AssemblyName`, `PackageId` or filename | `PropertyGroup > Version` |
 | `Chart.yaml` | Helm | `name` | `version` |
 | `project.godot` | Godot | `config/name` under `[application]` | `config/version` under `[application]` |
+| `go.mod` with a `VERSION` file | Go | last part of the module path, without `/v2` | first line of `VERSION` |
+| `VERSION`, listed under `[[package]]` | Anything | the configured `name` | first line of `VERSION` |
 
 Only the Cargo, Node and Helm adapters read dependencies, so only those packages take part in dependency cascades, and only within their own ecosystem. A cascade bumps the dependent's version and moves the range it declares to the new version. Python dependencies are PEP 508 strings that usually point at a local path without a version, and .NET project references carry no version, so neither has a range to move. See [Dependency cascading](/dependencies).
 
@@ -124,6 +121,54 @@ type = "godot"
 ```
 
 Changesets then use `my-game: minor`. A Godot project has no dependency list, so it never takes part in dependency cascades.
+
+## Go
+
+`go.mod` has no version, since Go reads versions from git tags. changesetter keeps the version in a `VERSION` file next to `go.mod`, so a version PR can show and review it:
+
+```text
+1.2.0
+```
+
+A module with both files is detected automatically. For a module that has no `VERSION` file yet, either create one with its current version, or list the module under `[[package]]` with `type = "go"`. It then starts at `0.0.0` and the first release creates the file.
+
+**Name.** Changesets use the last part of the module path, so `github.com/acme/tools/v2` is `tools`. Set `name` under `[[package]]` to use another one.
+
+**Tags.** Modules get the tags the `go` command looks for, also in a monorepo:
+
+| Module directory | Tag |
+|---|---|
+| repo root | `v1.2.0` |
+| `services/api` | `services/api/v1.2.0` |
+| `api/v2` | `api/v2.0.0` |
+
+A `[tag] format` in the config replaces these, and `go get` then can't find the versions.
+
+**Major versions.** From v2 on, Go requires the major version in the module path. `release` and `status` warn when they don't match, for example when `github.com/acme/tools` is about to become `2.0.0` without `/v2` in `go.mod`. It's only a warning, since a service nobody imports doesn't need it. changesetter doesn't change `go.mod` or the import paths.
+
+Go modules don't take part in [dependency cascades](/dependencies): a `require` line for another module in the repo stays as written.
+
+To read the version in your program, embed the file. It includes the line ending:
+
+```go
+//go:embed VERSION
+var version string
+```
+
+## VERSION files
+
+For anything no other manifest describes, such as a Docker image, keep the version in a file named `VERSION` and list its directory:
+
+```toml
+[[package]]
+name = "api-image"
+path = "images/api"
+type = "version-file"
+```
+
+The first line holds the version, with or without a `v` in front. A release changes only the number. Changesets then use `api-image: minor`, and the build can read the version with `cat images/api/VERSION`.
+
+A `VERSION` file that isn't listed, and has no `go.mod` next to it, is left alone.
 
 ## Detection
 

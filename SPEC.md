@@ -284,6 +284,7 @@ Walk the repo for known manifest files and register each as a package:
 | `*.csproj` | .NET | `PropertyGroup > Version` (XML; requires `quick-xml`, must preserve structure/comments/conditionals) |
 | `Chart.yaml` | Helm | `version` |
 | `project.godot` | Godot | `config/version` |
+| `VERSION` next to `go.mod` | Go | the file's first line |
 
 Package name is derived from the manifest (crate name, npm name, etc.).
 

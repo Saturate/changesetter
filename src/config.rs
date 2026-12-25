@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
+use crate::package::PackageType;
 use serde::Deserialize;
 
 use crate::errors::ChangesetterError;
@@ -255,6 +256,7 @@ impl TagConfig {
         &self,
         name: &str,
         path: &str,
+        package_type: Option<&PackageType>,
         version: &str,
         is_monorepo: bool,
     ) -> Option<String> {
@@ -264,12 +266,22 @@ impl TagConfig {
         if self.is_skipped(name, path) || (is_monorepo && name.is_empty()) {
             return None;
         }
-        Some(self.format_tag(name, version, is_monorepo))
+        Some(self.format_tag(name, path, package_type, version, is_monorepo))
     }
 
-    pub fn format_tag(&self, name: &str, version: &str, is_monorepo: bool) -> String {
+    pub fn format_tag(
+        &self,
+        name: &str,
+        path: &str,
+        package_type: Option<&PackageType>,
+        version: &str,
+        is_monorepo: bool,
+    ) -> String {
         if let Some(fmt) = &self.format {
             return fmt.replace("{name}", name).replace("{version}", version);
+        }
+        if package_type == Some(&PackageType::Go) {
+            return crate::package::go::tag(path, version);
         }
         if is_monorepo {
             format!("{name}@v{version}")
@@ -508,9 +520,9 @@ mod tests {
     #[test]
     fn nameless_monorepo_package_has_no_tag() {
         let tag = TagConfig::default();
-        assert_eq!(tag.tag_for("", ".", "0.0.0", true), None);
+        assert_eq!(tag.tag_for("", ".", None, "0.0.0", true), None);
         assert_eq!(
-            tag.tag_for("", ".", "1.0.0", false).as_deref(),
+            tag.tag_for("", ".", None, "1.0.0", false).as_deref(),
             Some("v1.0.0")
         );
     }
@@ -554,9 +566,12 @@ mod tests {
         assert!(tag.is_skipped("@scope/ui", "packages/ui"));
         assert!(tag.is_skipped("@scope/internal-tool", "tools/x"));
         assert!(!tag.is_skipped("@scope/web", "apps/web"));
-        assert_eq!(tag.tag_for("@scope/ui", "packages/ui", "1.0.0", true), None);
         assert_eq!(
-            tag.tag_for("@scope/web", "apps/web", "1.0.0", true)
+            tag.tag_for("@scope/ui", "packages/ui", None, "1.0.0", true),
+            None
+        );
+        assert_eq!(
+            tag.tag_for("@scope/web", "apps/web", None, "1.0.0", true)
                 .as_deref(),
             Some("@scope/web@v1.0.0")
         );
@@ -740,13 +755,31 @@ post_bump = ["cargo check", "cargo fmt"]
     #[test]
     fn tag_format_single_package() {
         let tag = TagConfig::default();
-        assert_eq!(tag.format_tag("mylib", "1.0.0", false), "v1.0.0");
+        assert_eq!(tag.format_tag("mylib", ".", None, "1.0.0", false), "v1.0.0");
     }
 
     #[test]
     fn tag_format_monorepo() {
         let tag = TagConfig::default();
-        assert_eq!(tag.format_tag("mylib", "1.0.0", true), "mylib@v1.0.0");
+        assert_eq!(
+            tag.format_tag("mylib", ".", None, "1.0.0", true),
+            "mylib@v1.0.0"
+        );
+    }
+
+    #[test]
+    fn go_modules_get_the_tag_the_go_command_reads_unless_a_format_is_set() {
+        let tag = |format: Option<&str>, path, is_monorepo| {
+            TagConfig {
+                format: format.map(str::to_string),
+                ..Default::default()
+            }
+            .format_tag("api", path, Some(&PackageType::Go), "1.0.0", is_monorepo)
+        };
+        assert_eq!(tag(None, "services/api", true), "services/api/v1.0.0");
+        assert_eq!(tag(None, "services/api", false), "services/api/v1.0.0");
+        assert_eq!(tag(None, ".", true), "v1.0.0");
+        assert_eq!(tag(Some("{name}-{version}"), ".", true), "api-1.0.0");
     }
 
     #[test]
@@ -755,7 +788,10 @@ post_bump = ["cargo check", "cargo fmt"]
             format: Some("{name}-{version}".to_string()),
             ..Default::default()
         };
-        assert_eq!(tag.format_tag("mylib", "1.0.0", true), "mylib-1.0.0");
+        assert_eq!(
+            tag.format_tag("mylib", ".", None, "1.0.0", true),
+            "mylib-1.0.0"
+        );
     }
 
     fn load_str(toml: &str) -> anyhow::Result<Config> {

@@ -57,9 +57,13 @@ pub fn json_status(repo_root: &Path) -> anyhow::Result<serde_json::Value> {
         .map(|p| {
             let version = p.version.to_string();
             let rel_path = repo_relative(repo_root, &p.path);
-            let tag = config
-                .tag
-                .tag_for(&p.name, &rel_path, &version, is_monorepo);
+            let tag = config.tag.tag_for(
+                &p.name,
+                &rel_path,
+                Some(&p.package_type),
+                &version,
+                is_monorepo,
+            );
             // Same rule and same join the executor uses when it writes
             // changelogs, so the path points at the file it really writes.
             let changelog = if is_monorepo && config.changelog.per_package {
@@ -83,14 +87,15 @@ pub fn json_status(repo_root: &Path) -> anyhow::Result<serde_json::Value> {
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let (releases, none_entries) =
-        if changesets.is_empty() && !crate::release::pre::exit_pending(&changeset_dir) {
-            (Vec::new(), Vec::new())
-        } else {
-            let pre_state = crate::release::pre::read_pre_state(&changeset_dir);
-            let release_plan = plan::assemble(&changesets, &packages, &config, pre_state.as_ref());
-            plan::check(repo_root, &release_plan, &changesets, &packages, &config)?;
-            let releases = release_plan
+    let (releases, none_entries) = if changesets.is_empty()
+        && !crate::release::pre::exit_pending(&changeset_dir)
+    {
+        (Vec::new(), Vec::new())
+    } else {
+        let pre_state = crate::release::pre::read_pre_state(&changeset_dir);
+        let release_plan = plan::assemble(&changesets, &packages, &config, pre_state.as_ref());
+        plan::check(repo_root, &release_plan, &changesets, &packages, &config)?;
+        let releases = release_plan
                 .releases
                 .iter()
                 .map(|r| {
@@ -101,18 +106,18 @@ pub fn json_status(repo_root: &Path) -> anyhow::Result<serde_json::Value> {
                         "previous_version": r.previous_version.to_string(),
                         "version": version,
                         "bump": r.bump.to_string(),
-                        "tag": config.tag.tag_for(&r.name, &rel_path, &version, is_monorepo),
+                        "tag": config.tag.tag_for(&r.name, &rel_path, r.package_type.as_ref(), &version, is_monorepo),
                         "entries": r.entries.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
                     })
                 })
                 .collect();
-            let none_entries = release_plan
-                .none_entries
-                .iter()
-                .map(|n| n.to_json())
-                .collect();
-            (releases, none_entries)
-        };
+        let none_entries = release_plan
+            .none_entries
+            .iter()
+            .map(|n| n.to_json())
+            .collect();
+        (releases, none_entries)
+    };
 
     let pending: Vec<_> = changesets
         .iter()
@@ -221,10 +226,13 @@ pub fn released_by(repo_root: &Path, rev: &str) -> anyhow::Result<ReleasedBy> {
             path: p.path.clone(),
             previous_version: old.get(p.name.as_str()).map(|v| (*v).to_string()),
             version: p.version.clone(),
-            tag: after
-                .config
-                .tag
-                .tag_for(&p.name, &p.path, &p.version, is_monorepo),
+            tag: after.config.tag.tag_for(
+                &p.name,
+                &p.path,
+                Some(&p.package_type),
+                &p.version,
+                is_monorepo,
+            ),
         })
         .collect();
     Ok(ReleasedBy {
@@ -253,7 +261,7 @@ pub fn run_in(repo_root: &Path) -> anyhow::Result<()> {
         let file = cs.filename.as_deref().unwrap_or("changeset");
         crate::changelog::generator::warn_fenced_boundaries(&format!("{file}.md"), &cs.body);
     }
-    for warning in release_plan.breaking_warnings() {
+    for warning in release_plan.warnings() {
         eprintln!("{warning}");
     }
 
@@ -524,10 +532,13 @@ mod tests {
             .releases
             .iter()
             .map(|r| {
-                result
-                    .config
-                    .tag
-                    .format_tag(&r.name, &r.version.to_string(), result.is_monorepo)
+                result.config.tag.format_tag(
+                    &r.name,
+                    ".",
+                    None,
+                    &r.version.to_string(),
+                    result.is_monorepo,
+                )
             })
             .collect();
         release_tags.sort();

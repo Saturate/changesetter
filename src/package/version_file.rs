@@ -1,0 +1,133 @@
+use std::path::Path;
+
+use crate::errors::ChangesetterError;
+use crate::package::adapter::Adapter;
+use crate::package::types::{Package, PackageType, Version, parse_manifest_version};
+
+/// A plain `VERSION` file, for something no other manifest describes, such
+/// as a Docker image. Only read for a path listed under `[[package]]`: many
+/// repos keep a `VERSION` file that isn't a package of its own.
+pub struct VersionFileAdapter;
+
+pub const MANIFEST: &str = "VERSION";
+
+pub(crate) fn read(dir: &Path, name: Option<&str>) -> anyhow::Result<Version> {
+    let file = dir.join(MANIFEST);
+    let content = read_text(&file)?;
+    Ok(parse_manifest_version(
+        &content[version_span(&content)],
+        &file,
+        "version",
+        name,
+    )?)
+}
+
+pub(crate) fn write(dir: &Path, version: &Version) -> anyhow::Result<()> {
+    let file = dir.join(MANIFEST);
+    let content = if file.exists() {
+        let mut content = read_text(&file)?;
+        content.replace_range(version_span(&content), &version.to_string());
+        content
+    } else {
+        format!("{version}\n")
+    };
+    std::fs::write(&file, content).map_err(|e| ChangesetterError::ManifestWrite {
+        path: file,
+        reason: e.to_string(),
+    })?;
+    Ok(())
+}
+
+fn read_text(file: &Path) -> Result<String, ChangesetterError> {
+    std::fs::read_to_string(file).map_err(|e| ChangesetterError::ManifestRead {
+        path: file.to_path_buf(),
+        reason: e.to_string(),
+    })
+}
+
+fn version_span(content: &str) -> std::ops::Range<usize> {
+    let first_line = content.lines().next().unwrap_or_default();
+    let unindented = first_line.trim_start();
+    let number = unindented.strip_prefix('v').unwrap_or(unindented);
+    let start = first_line.len() - number.len();
+    start..start + number.trim_end().len()
+}
+
+impl Adapter for VersionFileAdapter {
+    fn detect(&self, _path: &Path) -> anyhow::Result<Option<Package>> {
+        Ok(None)
+    }
+
+    fn detect_configured(&self, path: &Path) -> anyhow::Result<Option<Package>> {
+        if !path.join(MANIFEST).is_file() {
+            return Ok(None);
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let version = read(path, Some(&name))?;
+        Ok(Some(Package {
+            name,
+            path: path.to_path_buf(),
+            package_type: PackageType::VersionFile,
+            version,
+        }))
+    }
+
+    fn read_version(&self, path: &Path) -> anyhow::Result<Version> {
+        read(path, None)
+    }
+
+    fn write_version(&self, path: &Path, version: &Version) -> anyhow::Result<()> {
+        write(path, version)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rewritten(content: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MANIFEST), content).unwrap();
+        VersionFileAdapter
+            .write_version(dir.path(), &Version::new(1, 3, 0))
+            .unwrap();
+        std::fs::read_to_string(dir.path().join(MANIFEST)).unwrap()
+    }
+
+    #[test]
+    fn write_keeps_the_v_prefix_line_ending_and_later_lines() {
+        assert_eq!(rewritten("1.2.0\n"), "1.3.0\n");
+        assert_eq!(rewritten("1.2.0"), "1.3.0");
+        assert_eq!(
+            rewritten("v1.2.0\r\nbuilt by ci\r\n"),
+            "v1.3.0\r\nbuilt by ci\r\n"
+        );
+    }
+
+    #[test]
+    fn a_version_file_is_a_package_only_when_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MANIFEST), "v1.2.0\n").unwrap();
+
+        assert!(VersionFileAdapter.detect(dir.path()).unwrap().is_none());
+        let pkg = VersionFileAdapter
+            .detect_configured(dir.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(pkg.version, Version::new(1, 2, 0));
+    }
+
+    #[test]
+    fn a_version_that_is_not_semver_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MANIFEST), "go1.22\n").unwrap();
+        let err = VersionFileAdapter
+            .detect_configured(dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("go1.22") && err.contains(MANIFEST), "{err}");
+    }
+}

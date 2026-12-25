@@ -697,6 +697,7 @@ mod tests {
         PlannedRelease {
             name: name.to_string(),
             path: std::path::PathBuf::from("."),
+            package_type: None,
             version: Version::parse(next).unwrap(),
             previous_version: Version::parse(prev).unwrap(),
             bump,

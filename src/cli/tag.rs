@@ -159,7 +159,10 @@ fn candidates(
                 return None;
             }
             let path = repo_relative(repo_root, &p.path);
-            let tag = config.tag.tag_for(&p.name, &path, &version, is_monorepo)?;
+            let tag =
+                config
+                    .tag
+                    .tag_for(&p.name, &path, Some(&p.package_type), &version, is_monorepo)?;
             // Where `version` wrote this package's section, as `status` reports it.
             let changelog = if is_monorepo && config.changelog.per_package {
                 p.path.join(&config.changelog.file)
@@ -291,7 +294,11 @@ pub fn missing_since(repo_root: &Path, rev: &str) -> anyhow::Result<Vec<String>>
             _ => continue,
         }
         let path = repo_relative(repo_root, &p.path);
-        let Some(tag) = config.tag.tag_for(&p.name, &path, &version, is_monorepo) else {
+        let Some(tag) =
+            config
+                .tag
+                .tag_for(&p.name, &path, Some(&p.package_type), &version, is_monorepo)
+        else {
             continue;
         };
         if !crate::git::tag_exists(repo_root, &tag)? {
@@ -520,6 +527,7 @@ pub(crate) struct SnapshotPackage {
     pub name: String,
     /// Relative to the repo root, as `status` prints it.
     pub path: String,
+    pub package_type: crate::package::PackageType,
     pub version: String,
 }
 
@@ -532,6 +540,7 @@ pub(crate) fn packages_at(repo_root: &Path, rev: &str) -> anyhow::Result<Snapsho
         .map(|p| SnapshotPackage {
             path: repo_relative(&worktree.path, &p.path),
             version: p.version.to_string(),
+            package_type: p.package_type,
             name: p.name,
         })
         .collect();
