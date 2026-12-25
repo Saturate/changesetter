@@ -291,7 +291,7 @@ pub fn missing_since(repo_root: &Path, rev: &str) -> anyhow::Result<Vec<String>>
     let is_monorepo = packages.len() > 1;
     let previous = versions_at(repo_root, rev)?;
     let mut missing = Vec::new();
-    for p in &packages {
+    for p in packages.iter().filter(|p| !p.awaits_first_release()) {
         let version = p.version.to_string();
         // A package new since `rev`, or renamed, wasn't bumped by a release.
         match previous.get(&p.name) {

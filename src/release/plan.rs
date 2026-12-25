@@ -489,18 +489,24 @@ pub fn check_version_file(
     version_file::check_writable(&release.path, version, &shown)
 }
 
-/// Refuses a release whose `VERSION` file git ignores: the tagged commit
-/// would still have the old version.
+/// Refuses a release whose `VERSION` file git ignores or tracks under another
+/// case: the tagged commit would still have the old version.
 pub fn check_version_files_committable(
     repo_root: &std::path::Path,
     plan: &ReleasePlan,
 ) -> anyhow::Result<()> {
     for release in plan.with_version_file() {
         let file = release.path.join(crate::package::version_file::MANIFEST);
+        let shown = crate::cli::status::repo_relative(repo_root, &file);
         if crate::git::is_ignored(repo_root, &file)? {
             anyhow::bail!(
-                "{} is ignored by git, so the new version of {} can't be committed. Nothing was changed. Remove it from .gitignore and commit it.",
-                crate::cli::status::repo_relative(repo_root, &file),
+                "{shown} is ignored by git, so the new version of {} can't be committed. Nothing was changed. Remove it from .gitignore and commit it.",
+                release.name
+            );
+        }
+        if let Some(tracked) = crate::git::tracked_under_other_case(repo_root, &shown)? {
+            anyhow::bail!(
+                "git still tracks {shown} as {tracked}, so the new version of {} can't be committed. Nothing was changed. Run `git mv {tracked} {shown}` and commit it.",
                 release.name
             );
         }

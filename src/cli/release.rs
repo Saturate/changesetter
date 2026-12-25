@@ -613,6 +613,58 @@ mod tests {
     }
 
     #[test]
+    fn a_version_file_git_tracks_in_lowercase_stops_the_release_until_git_mv() {
+        let dir = go_repo(
+            &[("svc", "example.com/svc", None)],
+            "[[package]]\nname = \"svc\"\npath = \"svc\"\ntype = \"go\"\n",
+        );
+        let p = dir.path();
+        std::fs::write(p.join("svc/version"), "1.0.0\n").unwrap();
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            "---\nsvc: minor\n---\n\nChange\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+        git(p, &["config", "core.ignorecase", "true"]);
+        std::fs::rename(p.join("svc/version"), p.join("svc/VERSION")).unwrap();
+
+        let err = format!("{:#}", release(p).unwrap_err());
+        assert!(err.contains("git mv svc/version svc/VERSION"), "{err}");
+        assert_eq!(git(p, &["tag", "-l"]), "");
+        assert_eq!(
+            std::fs::read_to_string(p.join("svc/VERSION")).unwrap(),
+            "1.0.0\n"
+        );
+
+        git(p, &["rm", "-q", "--cached", "svc/version"]);
+        git(p, &["add", "svc/VERSION"]);
+        git(p, &["commit", "-q", "-m", "rename"]);
+        release(p).unwrap();
+        assert_eq!(git(p, &["show", "svc/v1.1.0:svc/VERSION"]), "1.1.0");
+    }
+
+    #[test]
+    fn a_removed_version_file_is_not_reported_as_a_missing_tag() {
+        let dir = go_repo(
+            &[("svc", "example.com/svc", Some("1.0.0\n"))],
+            "[[package]]\nname = \"svc\"\npath = \"svc\"\ntype = \"go\"\n",
+        );
+        let p = dir.path();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "add"]);
+        git(p, &["rm", "-q", "svc/VERSION"]);
+        git(p, &["commit", "-q", "-m", "remove"]);
+
+        assert!(
+            crate::cli::tag::missing_since(p, "HEAD^")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn a_configured_version_file_is_released_like_any_package() {
         let dir = go_repo(
             &[("lib", "example.com/lib", Some("1.0.0\n"))],

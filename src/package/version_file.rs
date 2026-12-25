@@ -52,7 +52,7 @@ pub(crate) fn check_writable(dir: &Path, version: &Version, shown: &str) -> anyh
     }
     if file.exists() && !has_exact_name(dir) {
         anyhow::bail!(
-            "{shown} can't be written: this file system ignores case, and a file or directory named like it is in the way. Rename that one."
+            "{shown} can't be written: this file system ignores case, and a file or directory named like it is in the way. Rename that one with `git mv`."
         );
     }
     if file.is_dir() {
