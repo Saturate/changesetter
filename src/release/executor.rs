@@ -715,11 +715,15 @@ fn modified_workspace_lockfiles(
     repo_root: &Path,
     plan: &ReleasePlan,
 ) -> anyhow::Result<Vec<String>> {
-    let candidates: BTreeSet<String> = plan
-        .releases
+    let released = plan.releases.iter().map(|r| r.path.as_path());
+    let range_updated = plan
+        .range_updates
         .iter()
-        .filter_map(|r| r.path.strip_prefix(repo_root).ok())
-        .flat_map(|rel| rel.ancestors().skip(1))
+        .filter_map(|u| u.dependency.manifest.parent());
+    let candidates: BTreeSet<String> = released
+        .chain(range_updated)
+        .filter_map(|dir| dir.strip_prefix(repo_root).ok())
+        .flat_map(Path::ancestors)
         .flat_map(|dir| LOCKFILE_NAMES.iter().map(move |name| dir.join(name)))
         .filter(|rel| repo_root.join(rel).exists())
         .map(|rel| rel.to_string_lossy().into_owned())

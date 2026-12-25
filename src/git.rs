@@ -208,7 +208,8 @@ pub fn modified_tracked_files(
 
 pub fn git_add(repo_root: &Path, paths: &[&str]) -> anyhow::Result<()> {
     let mut cmd = Command::new("git");
-    cmd.arg("add").current_dir(repo_root);
+    cmd.args(["--literal-pathspecs", "add"])
+        .current_dir(repo_root);
     for path in paths {
         cmd.arg(path);
     }

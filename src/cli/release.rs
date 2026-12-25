@@ -463,6 +463,69 @@ mod tests {
     }
 
     #[test]
+    fn a_workspace_lockfile_above_a_package_with_only_a_moved_range_is_in_the_release_commit() {
+        let dir = two_package_repo(
+            ["@s/api", "@s/ui"],
+            "[hooks]\npost_bump = [\"echo bumped > examples/yarn.lock\"]\n",
+        );
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("examples/x")).unwrap();
+        std::fs::write(
+            p.join("examples/x/package.json"),
+            r#"{"name":"x","version":"1.0.0","devDependencies":{"@s/ui":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(p.join("examples/yarn.lock"), "old\n").unwrap();
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            "---\n\"@s/ui\": major\n---\n\nBreak\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "example"]);
+
+        release(p).unwrap();
+
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+        let example = git(p, &["show", "HEAD:examples/x/package.json"]);
+        assert!(example.contains("^2.0.0"), "{example}");
+        assert!(example.contains(r#""version":"1.0.0""#), "{example}");
+        assert_eq!(git(p, &["show", "HEAD:examples/yarn.lock"]), "bumped");
+    }
+
+    #[test]
+    fn a_directory_named_like_a_glob_stages_only_itself() {
+        let dir = two_package_repo(
+            ["@s/api", "@s/ui"],
+            "[hooks]\npost_bump = [\"echo bumped > 'g[a]/yarn.lock'; echo stray > ga/yarn.lock\"]\n",
+        );
+        let p = dir.path();
+        for path in ["g[a]/pkg", "ga"] {
+            std::fs::create_dir_all(p.join(path)).unwrap();
+        }
+        std::fs::write(
+            p.join("g[a]/pkg/package.json"),
+            r#"{"name":"globby","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        for path in ["g[a]/yarn.lock", "ga/yarn.lock"] {
+            std::fs::write(p.join(path), "old\n").unwrap();
+        }
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            "---\nglobby: patch\n---\n\nFix\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "globby"]);
+
+        release(p).unwrap();
+
+        assert_eq!(git(p, &["show", "HEAD:g[a]/yarn.lock"]), "bumped");
+        assert_eq!(git(p, &["show", "HEAD:ga/yarn.lock"]), "old");
+    }
+
+    #[test]
     fn a_gitignored_workspace_lockfile_does_not_stop_the_release() {
         let dir = two_package_repo(
             ["@s/api", "@s/ui"],
