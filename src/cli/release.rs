@@ -574,7 +574,7 @@ mod tests {
             "[[package]]\nname = \"repo\"\npath = \".\"\ntype = \"go\"\n",
         );
         let p = dir.path();
-        std::fs::create_dir(p.join("VERSION")).unwrap();
+        std::fs::create_dir_all(p.join("VERSION")).unwrap();
         std::fs::write(p.join("VERSION/version.go"), "package version\n").unwrap();
         git(p, &["add", "-A"]);
         git(p, &["commit", "-q", "-m", "change"]);
@@ -696,7 +696,7 @@ mod tests {
             "[[package]]\nname = \"image\"\npath = \"image\"\ntype = \"version-file\"\n",
         );
         let p = dir.path();
-        std::fs::create_dir(p.join("image")).unwrap();
+        std::fs::create_dir_all(p.join("image")).unwrap();
         std::fs::write(p.join("image/VERSION"), "2.0.0\n").unwrap();
         release_changeset(p, "image: minor");
 

@@ -190,7 +190,7 @@ mod tests {
     #[test]
     fn a_directory_in_the_way_is_named_in_the_error() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join(MANIFEST)).unwrap();
+        std::fs::create_dir_all(dir.path().join(MANIFEST)).unwrap();
         let err = VersionFileAdapter
             .write_version(dir.path(), &Version::new(1, 0, 0))
             .unwrap_err()
