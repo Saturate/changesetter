@@ -1592,7 +1592,8 @@ mod tests {
 
     #[test]
     fn the_docs_entry_layout_example_renders_each_section_once() {
-        let docs = include_str!("../../docs/content/docs/configuration.mdx").replace("\r\n", "\n");
+        let docs = include_str!("../../docs/content/docs/version-pr-description.mdx")
+            .replace("\r\n", "\n");
         let start = docs
             .find("```jinja\n{% for d in details %}")
             .expect("the docs example")

@@ -99,7 +99,7 @@ per_package = true
 none_bump_heading = "Internal"
 ```
 
-Set `group = true` under `[changelog]` to list each version's entries under headings by conventional type (Features, Fixes, ...), or define your own `[[changelog.groups]]`. See [Configuration](https://changesetter.akj.io/configuration#grouped-changelogs).
+Set `group = true` under `[changelog]` to list each version's entries under headings by conventional type (Features, Fixes, ...), or define your own `[[changelog.groups]]`. See [Configuration](https://changesetter.akj.io/changelogs#grouped-changelogs).
 
 ## Pre-release mode
 
@@ -129,7 +129,7 @@ fixed = ["core-lib", "core-macros"]
 linked = ["util-a", "util-b"]
 ```
 
-With `update_internal_dependencies = "patch"` in config, bumping a package cascades at least a patch bump to packages that depend on it. The dependents' changelogs list the bumped versions, or, with `include_dependencies = true` under `[changelog]`, the entries that caused the bump, optionally under their own heading through a `[[changelog.groups]]` entry with `from`. The ranges dependents declare move to the new version with their operator kept, and a release that leaves a range (a major bump, a minor one on 0.x, a pre-release) updates the dependent even without the setting. See [Dependency cascading](https://changesetter.akj.io/configuration#dependency-cascading).
+With `update_internal_dependencies = "patch"` in config, bumping a package cascades at least a patch bump to packages that depend on it. The dependents' changelogs list the bumped versions, or, with `include_dependencies = true` under `[changelog]`, the entries that caused the bump, optionally under their own heading through a `[[changelog.groups]]` entry with `from`. The ranges dependents declare move to the new version with their operator kept, and a release that leaves a range (a major bump, a minor one on 0.x, a pre-release) updates the dependent even without the setting. See [Dependency cascading](https://changesetter.akj.io/dependencies).
 
 ## GitHub Actions
 

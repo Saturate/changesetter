@@ -1,0 +1,39 @@
+---
+title: Choosing a Release Workflow
+description: Release on every merge, or collect changes in a version PR first.
+---
+
+A release turns pending changesets into version bumps, changelog entries and tags. In CI there are two ways to run it.
+
+| | Direct release | Version PR |
+|---|---|---|
+| Releases when | A PR with a changeset merges | You merge the version PR |
+| Versions reviewed before release | No | Yes, in the version PR |
+| Several changes in one release | Only if they're in the same push | Yes, until you merge it |
+| Pushes commits to `main` | Yes | No, it goes through a PR |
+| Needs permission to open PRs | No | Yes |
+
+**Use direct release** when every merge should ship, and CI may push to `main`.
+
+**Use a version PR** when `main` is protected, when you want to pick the release moment, or when several people's changes should go out together.
+
+## Direct release
+
+Every push to `main` runs `changesetter release`: it bumps, writes the changelog, commits and tags, and the pipeline pushes the result. Without pending changesets it does nothing.
+
+- [GitHub Actions setup](/github-actions#direct-release)
+- [Azure DevOps setup](/azure-devops#direct-release)
+
+## Version PR
+
+Every push to `main` runs `changesetter version-pr`. It opens a PR with the pending bumps and changelog entries, and updates that PR as more changesets land. Merging it creates the tags.
+
+- [GitHub Actions setup](/github-actions#version-pr-mode)
+- [Azure DevOps setup](/azure-devops#version-pr-pattern)
+- [Change the PR's description](/version-pr-description)
+
+## Publishing
+
+changesetter stops at the tag, and on GitHub the GitHub Release. Publish in a later step of the same pipeline: the [GitHub action](/github-actions#outputs) and the [Azure task](/azure-devops#azure-pipelines-extension) both set `released` and `releases`, so the step only runs when something was released.
+
+If the build has to run on the new version before anything is committed, see [Build before committing](/recipes/build-before-commit).

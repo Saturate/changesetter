@@ -1,0 +1,111 @@
+---
+title: Internal Dependencies
+description: Release the packages that depend on a bumped package, and what their changelogs say.
+---
+
+When package A bumps and package B in the same repo depends on A, B can get a patch too, and the range B declares for A moves to A's new version:
+
+```toml
+update_internal_dependencies = "patch"
+```
+
+| Value | Behavior |
+|---|---|
+| `"patch"` | Every bump of A updates B |
+| `"minor"` | A minor or major bump of A updates B; a patch only when it leaves B's range |
+| `"none"` | Only a bump that leaves B's range updates B (default) |
+
+## How ranges move
+
+Updating B means a patch release of B and, where B declares a range for A, moving that range to A's new version with its operator kept: `^1.0.0` becomes `^2.0.0`, `=1.0.0` becomes `=2.0.0`, a bare Cargo `1.0` becomes `2.0.0`, and `workspace:^1.0.0` becomes `workspace:^2.0.0`. A bounded range moves its lower bound and keeps its upper bound while that still admits the new version, or else puts it one bump above, so a major to 2.0.0 turns `>=1.0.0 <2.0.0` into `>=2.0.0 <3.0.0` (`>=1.0.0, <2.0.0` in Cargo). A release whose new version leaves a range always updates the dependent, whatever the setting, since its manifest would no longer resolve otherwise: a major bump, a minor one on 0.x, and a pre-release, which only matches a range that names a pre-release of the same version.
+
+This setting decides when B is released, not only when its range moves. That differs from changesets' `updateInternalDependencies`, which only decides which ranges move in packages that are released anyway; there, B is only released for A when A leaves its range.
+
+## Where dependencies are read
+
+Ranges and dependencies are read from:
+
+- Cargo.toml: `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]` and their `[target.*]` forms. A dependency with `workspace = true` has its range moved in the root's `[workspace.dependencies]`, and a renamed one (`package = "core"`) is matched by its package name. A `path` dependency without a `version` has no range to move.
+- package.json: `dependencies`, `devDependencies`, `peerDependencies` and `optionalDependencies`. `workspace:*`, `workspace:^` and `workspace:~` always take the local copy and are left as written, but the package manager publishes them as `=`, `^` and `~` on A's current version, so B is released when A's new version leaves that: with `workspace:*`, on every bump of A. A plain `*` takes any version.
+- Chart.yaml: `dependencies`. Only a dependency whose `repository` is a `file://` path has its range moved; one from a chart repository is a published chart. Only a block-style `dependencies:` list can be edited.
+
+A dependency only matches a package of the same ecosystem: an npm dependency named `core` is a registry package even when a crate in the repo is called `core`.
+
+A dev-dependency has its range moved but gets B no release, as in changesets: it isn't part of what B ships. A peer dependency counts like any other: B gets a patch, not a major.
+
+## Leaving pre-release mode
+
+On the release that leaves [pre-release mode](/recipes/pre-releases), every package still on a pre-release from it is released at its stable version, changeset or not, so a dependent the cascade moved to `1.0.1-beta.0` doesn't stay there.
+
+## Ranges it can't move
+
+A range `changesetter` can't move, like `1.x`, `^1 || ^2` or `1.0.0 - 2.0.0`, that the new version leaves stops `version`, `release` and `status` before anything is written, with an error naming the manifest: widen it by hand in the changeset's PR. So does a manifest it can't edit. One the new version still matches stays as written.
+
+## Lockfiles
+
+changesetter doesn't update lockfiles itself, so a new version or a moved range leaves them behind, and CI that installs with `--locked` or `--frozen-lockfile` fails. Add a [`post_bump` hook](/configuration#keep-lockfiles-in-sync) that updates them.
+
+## Changelog entries
+
+A cascaded package's changelog gets an entry naming each bumped package it depends on with its new version:
+
+```md
+#### Updated dependencies
+
+- @acme/auth@0.2.0
+- @acme/ui@0.0.1
+```
+
+## Including what the dependencies changed
+
+When the dependents are what people read, such as apps whose internal packages are never published, include what actually changed instead of the version list:
+
+```toml
+[changelog]
+include_dependencies = true
+```
+
+The dependent's section then gets the entries of the changesets that caused the cascade, each named after the package it came from:
+
+```md
+## 0.1.1 - 2026-11-30
+
+Added a search page
+
+@acme/ui: Fixed the focus ring on buttons in Safari. AB#1234
+```
+
+- The cascade is followed through every package in between, so an app gets `@acme/ui`'s entries through `@acme/shell` → `@acme/forms` → `@acme/ui`.
+- Packages bumped only by the cascade add nothing of their own; only real changesets are copied.
+- A changeset that names both the dependent and the dependency appears once, as the dependent's own entry.
+- A copied entry doesn't raise the breaking-change warning for the dependent, which only gets a patch; the warning stays with the package it came from. In a grouped changelog it's still listed under the group its type picks, "Breaking changes" included, since that is what changed in the dependency.
+- A dependency with nothing to show (moved only by a fixed group, whose changesets have no text, or whose copied entries a `skip` group hides) is listed with its new version under "Updated dependencies", next to any copied entries.
+- A body that starts with a list, code, a table or a quote gets the package name on a line of its own above it, so the block stays intact.
+- In `--output json`, a copied entry's `from` names the package it came from.
+
+Where the copied entries go is up to [`[[changelog.groups]]`](/changelogs#grouped-changelogs). Without a group for them they stay among the package's own entries, as above. A group with `from`, a glob over the package an entry came from, takes copied entries only; a package's own entries never match it. Listing only `from` groups gives their entries a heading each, after the package's own entries, which read as in an ungrouped changelog:
+
+```toml
+[changelog]
+include_dependencies = true
+
+[[changelog.groups]]
+title = "From shared packages"
+from = "*"
+```
+
+```md
+## 0.1.1 - 2026-11-30
+
+Added a search page
+
+### From shared packages
+
+@acme/ui: Fixed the focus ring on buttons in Safari. AB#1234
+```
+
+The package name stays in front of each copied entry under the heading too, so a heading for several packages still says which one changed. `from` combines with `types` and `match`, and `skip = true` leaves matching copied entries out. When any group has no `from`, or `group = true`, the changelog is grouped by type as described below (with `group = true` and only `from` groups, the default type groups follow them): copied entries are list items with the package as their scope (`- **@acme/ui:** Fixed the focus ring`), in the first group that takes them, `from` group or not.
+
+The version PR description shows the same layout without the "Updated dependencies" lists, and packages whose text is then identical share one section there, so a fix many apps inherit is listed once.
+
+`include_dependencies` is meant for per-package changelogs (`per_package = true`). In one shared monorepo changelog the copied entries repeat what the dependency's own section in the same file already says; under a `from` heading there, entry headings move one level down so they stay below it. In an ungrouped changelog a copied entry without a heading of its own can read as part of a heading entry above it, as any plain entry does; a `from` group or `group = true` keeps them apart. Notes written by hand under `## Unreleased` move to the end of the next version's section, after any `from` or type group, as they do in any grouped changelog.

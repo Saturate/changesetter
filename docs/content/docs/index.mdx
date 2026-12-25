@@ -1,25 +1,89 @@
 ---
 title: Getting Started
-description: Install changesetter and set up your first changeset workflow.
+description: Install changesetter, describe a change and make your first release.
 ---
 
-changesetter versions the packages in a repo and writes their changelogs. You describe each change in a small file, a changeset, and the release turns the pending ones into version bumps, changelog entries and git tags. It works with Rust, Node, Python, .NET, Helm and Godot projects, alone or mixed in one repo. See [what can be versioned](/adapters#what-can-be-versioned).
+changesetter versions the packages in a repo and writes their changelogs. You describe each change in a small file, a changeset, and the release turns the pending ones into version bumps, changelog entries and git tags.
 
-## Install
+It works with Rust, Node, Python, .NET, Helm and Godot projects, alone or mixed in one repo. See [what can be versioned](/adapters#what-can-be-versioned).
 
-From source:
+## 1. Install
+
+With Cargo:
 
 ```bash
 cargo install changesetter
 ```
 
-Or download a prebuilt binary (Linux, macOS, Windows):
+Or download a binary and put it on your `PATH`:
+
+| Platform | Download |
+|---|---|
+| macOS, Apple silicon | [aarch64-apple-darwin.tar.gz](https://github.com/saturate/changesetter/releases/latest/download/changesetter-aarch64-apple-darwin.tar.gz) |
+| macOS, Intel | [x86_64-apple-darwin.tar.gz](https://github.com/saturate/changesetter/releases/latest/download/changesetter-x86_64-apple-darwin.tar.gz) |
+| Linux, x86_64 | [x86_64-unknown-linux-gnu.tar.gz](https://github.com/saturate/changesetter/releases/latest/download/changesetter-x86_64-unknown-linux-gnu.tar.gz) |
+| Linux, ARM64 | [aarch64-unknown-linux-gnu.tar.gz](https://github.com/saturate/changesetter/releases/latest/download/changesetter-aarch64-unknown-linux-gnu.tar.gz) |
+| Windows, x86_64 | [x86_64-pc-windows-msvc.zip](https://github.com/saturate/changesetter/releases/latest/download/changesetter-x86_64-pc-windows-msvc.zip) |
+
+For CI, pin a version and [verify the download](#verify-a-download).
+
+## 2. Set up the repo
+
+In the repository root:
 
 ```bash
-curl -sL https://github.com/saturate/changesetter/releases/latest/download/changesetter-x86_64-unknown-linux-gnu.tar.gz | tar xz
+changesetter init
+changesetter status --output json
 ```
 
-### Verify a download
+`init` creates the `.changeset/` directory. `status` lists the packages it found, under `packages`. Most repos need no configuration; if yours does, `changesetter init --config` writes a starter [`changesetter.toml`](/configuration).
+
+## 3. Describe a change
+
+Run this on your branch, and commit the file it writes with the change itself:
+
+```bash
+changesetter add
+```
+
+It asks which packages changed, how big the change is (`patch`, `minor` or `major`) and for a description. The result is a markdown file such as `.changeset/cool-dogs-dance.md`:
+
+```markdown
+---
+mylib: patch
+---
+
+Fixed null handling
+```
+
+In a script, pass the answers as flags:
+
+```bash
+changesetter add --package mylib --bump patch --message "Fixed null handling"
+```
+
+For a change that needs no release, use `--no-bump`. See [Changeset Format](/changeset-format) for everything a changeset can hold.
+
+## 4. Release
+
+Preview it, then run it:
+
+```bash
+changesetter release --dry-run
+changesetter release
+```
+
+With the changeset above, `mylib` goes from `1.0.0` to `1.0.1`. The release writes the version to the manifest, adds the entry to `CHANGELOG.md`, deletes the changeset, commits and creates the tag. It doesn't push or publish.
+
+If your repo has a lockfile, add the [hook that keeps it in sync](/configuration#keep-lockfiles-in-sync) first.
+
+## 5. Automate it
+
+1. Require a changeset on every pull request with `changesetter check --base origin/main`.
+2. [Choose a release workflow](/release-workflow): release on every merge, or through a version PR.
+3. Set it up on [GitHub Actions](/github-actions) or [Azure DevOps](/azure-devops).
+
+## Verify a download
 
 Every CLI release from 0.9.0 on publishes a `SHA256SUMS` file next to its archives, built by the same workflow run that built them. Pin a version and check the archive against it before unpacking:
 
@@ -41,80 +105,3 @@ The archives also carry a GitHub build provenance attestation, which proves they
 gh attestation verify "changesetter-${TARGET}.tar.gz" --repo Saturate/changesetter \
   --signer-workflow Saturate/changesetter/.github/workflows/build-binaries.yml
 ```
-
-## Initialize
-
-Run `init` in your repository root. This creates the `.changeset/` directory where changeset files live.
-
-```bash
-changesetter init
-```
-
-Optionally generate a starter `changesetter.toml`:
-
-```bash
-changesetter init --config
-```
-
-## Create a changeset
-
-Interactive mode prompts for affected packages, bump level, and a description:
-
-```bash
-changesetter add
-```
-
-Non-interactive mode for CI scripts:
-
-```bash
-changesetter add --package mylib --bump patch --message "Fixed null handling"
-```
-
-For changes that don't warrant a version bump:
-
-```bash
-changesetter add --package mylib --no-bump --message "Updated CI config"
-```
-
-This creates a markdown file in `.changeset/` with a random name like `cool-dogs-dance.md`. See [Changeset Format](/changeset-format) for details on the file structure.
-
-## Verify in CI
-
-Add a check step to your pull request workflow. It fails if no changeset exists on the branch:
-
-```bash
-changesetter check --base origin/main
-```
-
-See [GitHub Actions](/github-actions) for ready-made workflow files.
-
-## Preview the release
-
-See what would happen without changing anything:
-
-```bash
-changesetter status
-```
-
-## Release
-
-Run the full pipeline: bump versions in manifest files, generate CHANGELOG.md, commit, and create git tags.
-
-```bash
-changesetter release
-```
-
-Or preview first:
-
-```bash
-changesetter release --dry-run
-```
-
-The release command outputs JSON when run with `--output json`, which the GitHub Actions release action uses to create GitHub Releases.
-
-## Next steps
-
-- [CLI Reference](/cli) for all commands and flags
-- [Configuration](/configuration) for `changesetter.toml` options
-- [Supported Ecosystems](/adapters) for which manifest files are detected
-- [GitHub Actions](/github-actions) for CI/CD setup

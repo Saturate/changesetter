@@ -24,11 +24,11 @@ Both files can coexist. changesetter ignores `config.json`, and changesets ignor
 | `"fixed": [["a", "b"]]` | `[groups.name] fixed = ["a", "b"]` |
 | `"linked": [["a", "b"]]` | `[groups.name] linked = ["a", "b"]` |
 | `"ignore": ["x"]` | `ignore = ["x"]` |
-| `"changelog": "@changesets/changelog-github"` | `[changelog] links = true` for links, or your own [template](/configuration#changelog-template) |
+| `"changelog": "@changesets/changelog-github"` | `[changelog] links = true` for links, or your own [template](/changelog-templates) |
 | `"commit": true` | Always commits (use `--no-commit` to skip) |
 | `"access": "public"` | No equivalent (changesetter doesn't publish to registries) |
 
-changesetter doesn't run changesets' changelog plugins. The built-in format lists each changeset under a version heading. It can [group entries by type](/configuration#grouped-changelogs), [link pull requests, commits and issues](/configuration#links), or be replaced by [your own template](/configuration#changelog-template).
+changesetter doesn't run changesets' changelog plugins. The built-in format lists each changeset under a version heading. It can [group entries by type](/changelogs#grouped-changelogs), [link pull requests, commits and issues](/changelogs#links), or be replaced by [your own template](/changelog-templates).
 
 ## Migration steps
 
