@@ -29,34 +29,47 @@ pub(crate) fn read(dir: &Path, name: Option<&str>) -> anyhow::Result<Version> {
     Ok(version)
 }
 
+/// Whether `dir` has a file named exactly `VERSION`. A path lookup would
+/// also find `version` on a file system that ignores case, and git would
+/// then never commit what a release writes.
+pub(crate) fn exists(dir: &Path) -> bool {
+    dir.join(MANIFEST).is_file() && has_exact_name(dir)
+}
+
+fn has_exact_name(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .is_ok_and(|entries| entries.flatten().any(|entry| entry.file_name() == MANIFEST))
+}
+
 /// Refuses a `VERSION` that a release can't write, or couldn't read back.
-pub(crate) fn check_writable(dir: &Path, version: &Version) -> anyhow::Result<()> {
+/// `shown` is the file's path for the error.
+pub(crate) fn check_writable(dir: &Path, version: &Version, shown: &str) -> anyhow::Result<()> {
     let file = dir.join(MANIFEST);
     if file.is_symlink() {
         anyhow::bail!(
-            "{} is a symlink, so its new version wouldn't be part of the commit. Replace it with a file.",
-            file.display()
+            "{shown} is a symlink, and git wouldn't commit the version written through it. Replace it with a file."
+        );
+    }
+    if file.exists() && !has_exact_name(dir) {
+        anyhow::bail!(
+            "{shown} can't be written: this file system ignores case, and a file or directory named like it is in the way. Rename that one."
         );
     }
     if file.is_dir() {
-        anyhow::bail!(
-            "{} can't be written because a directory has that name. On a file system that ignores case, such as macOS and Windows use, a `version` directory is in the way too.",
-            file.display()
-        );
+        anyhow::bail!("{shown} can't be written because it's a directory");
     }
     if !version.pre.as_deref().is_none_or(is_pre_release) {
         anyhow::bail!(
-            "{version} can't be written to {}: a pre-release can only have letters, digits, `-` and `.`",
-            file.display()
+            "{version} can't be written to {shown}: a pre-release can only have letters, digits, `-` and `.`"
         );
     }
     Ok(())
 }
 
 pub(crate) fn write(dir: &Path, version: &Version) -> anyhow::Result<()> {
-    check_writable(dir, version)?;
     let file = dir.join(MANIFEST);
-    let content = if file.is_file() {
+    check_writable(dir, version, &file.display().to_string())?;
+    let content = if exists(dir) {
         let mut content = read_text(&file)?;
         content.replace_range(version_span(&content), &version.to_string());
         content
@@ -97,7 +110,7 @@ impl Adapter for VersionFileAdapter {
     }
 
     fn detect_configured(&self, path: &Path) -> anyhow::Result<Option<Package>> {
-        if !path.join(MANIFEST).is_file() {
+        if !exists(path) {
             return Ok(None);
         }
         let name = path
@@ -178,7 +191,27 @@ mod tests {
             .write_version(dir.path(), &Version::new(1, 0, 0))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("a directory has that name"), "{err}");
+        assert!(err.contains("it's a directory"), "{err}");
+    }
+
+    #[test]
+    fn a_lowercase_version_file_is_never_taken_for_version() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("version"), "1.2.0\n").unwrap();
+        assert!(
+            VersionFileAdapter
+                .detect_configured(dir.path())
+                .unwrap()
+                .is_none()
+        );
+
+        let ignores_case = dir.path().join(MANIFEST).exists();
+        let written = VersionFileAdapter.write_version(dir.path(), &Version::new(1, 3, 0));
+        assert_eq!(written.is_err(), ignores_case);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("version")).unwrap(),
+            "1.2.0\n"
+        );
     }
 
     #[test]

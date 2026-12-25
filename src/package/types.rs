@@ -160,6 +160,14 @@ pub struct Package {
     pub version: Version,
 }
 
+impl Package {
+    /// A Go module listed in the config that hasn't had its first release.
+    /// Its `0.0.0` is a placeholder, so it has no tag.
+    pub fn awaits_first_release(&self) -> bool {
+        self.package_type == PackageType::Go && !crate::package::version_file::exists(&self.path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

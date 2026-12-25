@@ -673,14 +673,17 @@ fn apply_snapshot(
 ) -> anyhow::Result<()> {
     let timestamp = chrono_lite_timestamp();
 
-    for release in &plan.releases {
-        let snapshot_version = Version {
-            major: 0,
-            minor: 0,
-            patch: 0,
-            pre: Some(format!("{tag}-{timestamp}")),
-        };
+    let snapshot_version = Version {
+        major: 0,
+        minor: 0,
+        patch: 0,
+        pre: Some(format!("{tag}-{timestamp}")),
+    };
+    for release in plan.with_version_file() {
+        plan::check_version_file(repo_root, release, &snapshot_version)?;
+    }
 
+    for release in &plan.releases {
         apply_version_bump(repo_root, &release.name, &snapshot_version, packages)?;
         if release.name.is_empty() {
             eprintln!("{snapshot_version}");

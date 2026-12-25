@@ -158,12 +158,7 @@ pub(super) fn candidates(
             {
                 return None;
             }
-            if p.package_type == crate::package::PackageType::Go
-                && !p
-                    .path
-                    .join(crate::package::version_file::MANIFEST)
-                    .is_file()
-            {
+            if p.awaits_first_release() {
                 return None;
             }
             let path = repo_relative(repo_root, &p.path);
@@ -538,6 +533,7 @@ pub(crate) struct SnapshotPackage {
     /// Relative to the repo root, as `status` prints it.
     pub path: String,
     pub package_type: crate::package::PackageType,
+    pub awaits_first_release: bool,
     pub version: String,
 }
 
@@ -550,6 +546,7 @@ pub(crate) fn packages_at(repo_root: &Path, rev: &str) -> anyhow::Result<Snapsho
         .map(|p| SnapshotPackage {
             path: repo_relative(&worktree.path, &p.path),
             version: p.version.to_string(),
+            awaits_first_release: p.awaits_first_release(),
             package_type: p.package_type,
             name: p.name,
         })

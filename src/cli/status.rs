@@ -57,13 +57,17 @@ pub fn json_status(repo_root: &Path) -> anyhow::Result<serde_json::Value> {
         .map(|p| {
             let version = p.version.to_string();
             let rel_path = repo_relative(repo_root, &p.path);
-            let tag = config.tag.tag_for(
-                &p.name,
-                &rel_path,
-                Some(&p.package_type),
-                &version,
-                is_monorepo,
-            );
+            let tag = (!p.awaits_first_release())
+                .then(|| {
+                    config.tag.tag_for(
+                        &p.name,
+                        &rel_path,
+                        Some(&p.package_type),
+                        &version,
+                        is_monorepo,
+                    )
+                })
+                .flatten();
             // Same rule and same join the executor uses when it writes
             // changelogs, so the path points at the file it really writes.
             let changelog = if is_monorepo && config.changelog.per_package {
@@ -226,13 +230,17 @@ pub fn released_by(repo_root: &Path, rev: &str) -> anyhow::Result<ReleasedBy> {
             path: p.path.clone(),
             previous_version: old.get(p.name.as_str()).map(|v| (*v).to_string()),
             version: p.version.clone(),
-            tag: after.config.tag.tag_for(
-                &p.name,
-                &p.path,
-                Some(&p.package_type),
-                &p.version,
-                is_monorepo,
-            ),
+            tag: (!p.awaits_first_release)
+                .then(|| {
+                    after.config.tag.tag_for(
+                        &p.name,
+                        &p.path,
+                        Some(&p.package_type),
+                        &p.version,
+                        is_monorepo,
+                    )
+                })
+                .flatten(),
         })
         .collect();
     Ok(ReleasedBy {

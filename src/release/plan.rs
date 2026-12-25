@@ -478,6 +478,17 @@ pub fn assemble(
     }
 }
 
+pub fn check_version_file(
+    repo_root: &std::path::Path,
+    release: &PlannedRelease,
+    version: &Version,
+) -> anyhow::Result<()> {
+    use crate::package::version_file;
+    let file = release.path.join(version_file::MANIFEST);
+    let shown = crate::cli::status::repo_relative(repo_root, &file);
+    version_file::check_writable(&release.path, version, &shown)
+}
+
 /// Refuses a release whose `VERSION` file git ignores: the tagged commit
 /// would still have the old version.
 pub fn check_version_files_committable(
@@ -544,7 +555,7 @@ pub fn check(
         });
     }
     for release in plan.with_version_file() {
-        crate::package::version_file::check_writable(&release.path, &release.version)?;
+        check_version_file(repo_root, release, &release.version)?;
     }
     for release in &plan.releases {
         if known.contains(release.name.as_str()) {
@@ -1070,7 +1081,7 @@ impl NoneEntry {
 }
 
 impl ReleasePlan {
-    fn with_version_file(&self) -> impl Iterator<Item = &PlannedRelease> {
+    pub fn with_version_file(&self) -> impl Iterator<Item = &PlannedRelease> {
         self.releases.iter().filter(|r| {
             r.package_type
                 .as_ref()

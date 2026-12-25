@@ -15,7 +15,7 @@ pub const MANIFEST: &str = "go.mod";
 
 impl Adapter for GoAdapter {
     fn detect(&self, path: &Path) -> anyhow::Result<Option<Package>> {
-        if !path.join(version_file::MANIFEST).is_file() {
+        if !version_file::exists(path) {
             return Ok(None);
         }
         self.detect_configured(path)
@@ -27,7 +27,7 @@ impl Adapter for GoAdapter {
         }
         let module = module_path(path)?;
         let name = short_name(&module).to_string();
-        let version = if path.join(version_file::MANIFEST).is_file() {
+        let version = if version_file::exists(path) {
             version_file::read(path, Some(&name))?
         } else {
             Version::new(0, 0, 0)

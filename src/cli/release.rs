@@ -528,6 +528,46 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_name_a_version_file_cannot_hold_changes_nothing() {
+        let dir = go_repo(&[("svc", "example.com/svc", Some("1.0.0\n"))], "");
+        let p = dir.path();
+        std::fs::write(
+            p.join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            "---\napp: minor\nsvc: minor\n---\n\nChange\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+
+        let snapshot = |name: &str| {
+            executor::execute_version(
+                p,
+                &ExecuteOptions {
+                    dry_run: false,
+                    no_commit: false,
+                    snapshot: Some(name.to_string()),
+                    origins: false,
+                    check_tags: false,
+                    pr_lookup: None,
+                },
+            )
+        };
+        assert!(snapshot("pr_12").is_err());
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+        assert!(snapshot("pr-12").is_ok());
+        assert!(
+            std::fs::read_to_string(p.join("svc/VERSION"))
+                .unwrap()
+                .starts_with("0.0.0-pr-12-")
+        );
+    }
+
+    #[test]
     fn a_go_module_whose_version_file_is_missing_gets_no_tag() {
         let dir = go_repo(
             &[(".", "example.com/repo", None)],

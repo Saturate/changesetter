@@ -132,7 +132,7 @@ Changesets then use `my-game: minor`. A Godot project has no dependency list, so
 
 A module with both files committed is detected automatically. For a module that has no `VERSION` file yet, either create one with its current version, or list the module under `[[package]]` with `type = "go"`. It then starts at `0.0.0` and the first release creates the file.
 
-The file can't be a symlink. On macOS and Windows, a `version/` directory next to `go.mod` takes the same name, so such a module needs that directory renamed first.
+The file can't be a symlink. On macOS and Windows, a `version` file or directory next to `go.mod` takes the same name, so such a module needs that one renamed first.
 
 **Name.** Changesets use the last part of the module path, so `github.com/acme/tools/v2` is `tools`. Set `name` under `[[package]]` to use another one. You need that when two modules end up with the same name, such as one at the repo root and its v2 in a `v2/` directory.
 
@@ -168,7 +168,7 @@ path = "images/api"
 type = "version-file"
 ```
 
-The first line holds the version, with or without a `v` in front. A release changes only the number. Changesets then use `api-image: minor`, and the build can read the version with `cat images/api/VERSION`.
+The name has to be uppercase, and the file can't be a symlink. The first line holds the version, with or without a `v` in front. A release changes only the number. Changesets then use `api-image: minor`, and the build can read the version with `cat images/api/VERSION`.
 
 A `VERSION` file that isn't listed, and has no `go.mod` next to it, is left alone.
 
