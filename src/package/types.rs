@@ -130,6 +130,12 @@ pub enum PackageType {
     VersionFile,
 }
 
+impl PackageType {
+    pub fn keeps_version_in_version_file(&self) -> bool {
+        matches!(self, PackageType::Go | PackageType::VersionFile)
+    }
+}
+
 impl fmt::Display for PackageType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

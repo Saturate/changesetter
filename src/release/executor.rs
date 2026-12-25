@@ -754,10 +754,11 @@ fn commit_version_changes(
             }
         }
 
-        if matches!(
-            release.package_type,
-            Some(PackageType::Go | PackageType::VersionFile)
-        ) {
+        if release
+            .package_type
+            .as_ref()
+            .is_some_and(PackageType::keeps_version_in_version_file)
+        {
             let version_file = rel_path.join(crate::package::version_file::MANIFEST);
             paths_to_stage.push(version_file.to_string_lossy().to_string());
         }

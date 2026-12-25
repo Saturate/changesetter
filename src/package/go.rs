@@ -55,12 +55,20 @@ fn module_path(dir: &Path) -> anyhow::Result<String> {
         path: file.clone(),
         reason: e.to_string(),
     })?;
-    content
+    let mut lines = content
         .lines()
-        .filter_map(|line| line.split("//").next()?.trim().strip_prefix("module"))
-        .filter(|rest| rest.starts_with([' ', '\t', '"', '`']))
-        .map(|rest| rest.trim().trim_matches(['"', '`']).to_string())
-        .find(|module| !module.is_empty())
+        .map(|line| line.split("//").next().unwrap_or_default().trim());
+    let directive = lines.by_ref().find_map(|line| {
+        line.strip_prefix("module")
+            .filter(|rest| rest.starts_with([' ', '\t', '"', '`', '(']))
+            .map(str::trim)
+    });
+    let path = match directive {
+        Some("(") => lines.find(|line| !line.is_empty()),
+        inline => inline,
+    };
+    path.map(|path| path.trim_matches(['"', '`']).to_string())
+        .filter(|module| !module.is_empty() && module != ")")
         .ok_or_else(|| anyhow::anyhow!("no module line in {}", file.display()))
 }
 
@@ -73,6 +81,9 @@ fn split_major(module: &str) -> (&str, Option<u64>) {
         ("/v", 2)
     };
     module
+        .strip_suffix("-unstable")
+        .filter(|_| separator == ".v")
+        .unwrap_or(module)
         .rsplit_once(separator)
         .and_then(|(base, major)| Some((base, major_number(major)?)))
         .filter(|(_, major)| *major >= lowest)
@@ -174,9 +185,23 @@ mod tests {
     }
 
     #[test]
+    fn a_module_path_in_a_block_or_in_quotes_is_read() {
+        for go_mod in [
+            "module (\n\t// c\n\texample.com/x\n)\n",
+            "module \"example.com/x\"\n",
+        ] {
+            assert_eq!(
+                module_path(module(go_mod, None).path()).unwrap(),
+                "example.com/x"
+            );
+        }
+    }
+
+    #[test]
     fn the_name_leaves_out_the_major_version() {
         assert_eq!(short_name("github.com/acme/tools/v2"), "tools");
         assert_eq!(short_name("gopkg.in/yaml.v3"), "yaml");
+        assert_eq!(short_name("gopkg.in/yaml.v3-unstable"), "yaml");
         assert_eq!(short_name("example.com/v1"), "v1");
         assert_eq!(short_name("tools"), "tools");
     }

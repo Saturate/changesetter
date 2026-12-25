@@ -130,9 +130,9 @@ Changesets then use `my-game: minor`. A Godot project has no dependency list, so
 1.2.0
 ```
 
-A module with both files is detected automatically. For a module that has no `VERSION` file yet, either create one with its current version, or list the module under `[[package]]` with `type = "go"`. It then starts at `0.0.0` and the first release creates the file.
+A module with both files committed is detected automatically. For a module that has no `VERSION` file yet, either create one with its current version, or list the module under `[[package]]` with `type = "go"`. It then starts at `0.0.0` and the first release creates the file.
 
-**Name.** Changesets use the last part of the module path, so `github.com/acme/tools/v2` is `tools`. Set `name` under `[[package]]` to use another one.
+**Name.** Changesets use the last part of the module path, so `github.com/acme/tools/v2` is `tools`. Set `name` under `[[package]]` to use another one. You need that when two modules end up with the same name, such as one at the repo root and its v2 in a `v2/` directory.
 
 **Tags.** Modules get the tags the `go` command looks for, also in a monorepo:
 

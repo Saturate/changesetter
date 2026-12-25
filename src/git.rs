@@ -29,6 +29,17 @@ pub fn is_working_tree_clean(repo_root: &Path) -> anyhow::Result<bool> {
     Ok(output.stdout.is_empty())
 }
 
+pub fn is_ignored(repo_root: &Path, path: &Path) -> anyhow::Result<bool> {
+    let output = Command::new("git")
+        .args(["check-ignore", "-q", "--"])
+        .arg(path)
+        .current_dir(repo_root)
+        .output()
+        .map_err(|_| ChangesetterError::GitNotFound)?;
+
+    Ok(output.status.success())
+}
+
 /// A file under the changeset dir that differs between a base and the
 /// working tree.
 #[derive(Debug)]

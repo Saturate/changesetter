@@ -158,6 +158,11 @@ fn candidates(
             {
                 return None;
             }
+            if p.package_type == crate::package::PackageType::Go
+                && !p.path.join(crate::package::version_file::MANIFEST).exists()
+            {
+                return None;
+            }
             let path = repo_relative(repo_root, &p.path);
             let tag =
                 config
@@ -276,7 +281,9 @@ pub fn missing_since(repo_root: &Path, rev: &str) -> anyhow::Result<Vec<String>>
         Path::new(line)
             .file_name()
             .and_then(|f| f.to_str())
-            .is_some_and(detector::is_manifest)
+            .is_some_and(|name| {
+                detector::is_manifest(name) || name == crate::package::version_file::MANIFEST
+            })
     });
     if !manifest_changed {
         return Ok(Vec::new());

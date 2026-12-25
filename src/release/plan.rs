@@ -525,6 +525,21 @@ pub fn check(
         });
     }
     for release in &plan.releases {
+        let version_file = release.path.join(crate::package::version_file::MANIFEST);
+        if release
+            .package_type
+            .as_ref()
+            .is_some_and(PackageType::keeps_version_in_version_file)
+            && crate::git::is_ignored(repo_root, &version_file)?
+        {
+            anyhow::bail!(
+                "{} is ignored by git, so the new version of {} can't be committed. Nothing was changed. Remove it from .gitignore and commit it.",
+                crate::cli::status::repo_relative(repo_root, &version_file),
+                release.name
+            );
+        }
+    }
+    for release in &plan.releases {
         if known.contains(release.name.as_str()) {
             continue;
         }

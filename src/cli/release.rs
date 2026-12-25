@@ -496,13 +496,35 @@ mod tests {
     fn the_first_release_of_a_configured_go_module_commits_a_new_version_file() {
         let dir = go_repo(
             &[(".", "example.com/repo", None)],
-            "[[package]]\nname = \"repo\"\npath = \".\"\n",
+            "[[package]]\nname = \"repo\"\npath = \".\"\ntype = \"go\"\n",
         );
         let p = dir.path();
         release_changeset(p, "repo: minor");
 
         assert_eq!(git(p, &["tag", "-l"]), "v0.1.0");
         assert_eq!(git(p, &["show", "HEAD:VERSION"]), "0.1.0");
+    }
+
+    #[test]
+    fn a_version_file_git_ignores_stops_the_release_before_anything_is_written() {
+        let dir = go_repo(
+            &[(".", "example.com/repo", None)],
+            "[[package]]\nname = \"repo\"\npath = \".\"\ntype = \"go\"\n",
+        );
+        let p = dir.path();
+        std::fs::write(p.join(".gitignore"), "VERSION\n").unwrap();
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            "---\nrepo: minor\n---\n\nChange\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+
+        let err = format!("{:#}", release(p).unwrap_err());
+
+        assert!(err.contains("VERSION is ignored by git"), "{err}");
+        assert!(!p.join("VERSION").exists());
     }
 
     #[test]

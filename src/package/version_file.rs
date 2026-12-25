@@ -2,7 +2,9 @@ use std::path::Path;
 
 use crate::errors::ChangesetterError;
 use crate::package::adapter::Adapter;
-use crate::package::types::{Package, PackageType, Version, parse_manifest_version};
+use crate::package::types::{
+    ManifestVersionError, Package, PackageType, Version, parse_manifest_version,
+};
 
 /// A plain `VERSION` file, for something no other manifest describes, such
 /// as a Docker image. Only read for a path listed under `[[package]]`: many
@@ -14,12 +16,17 @@ pub const MANIFEST: &str = "VERSION";
 pub(crate) fn read(dir: &Path, name: Option<&str>) -> anyhow::Result<Version> {
     let file = dir.join(MANIFEST);
     let content = read_text(&file)?;
-    Ok(parse_manifest_version(
-        &content[version_span(&content)],
-        &file,
-        "version",
-        name,
-    )?)
+    let text = &content[version_span(&content)];
+    let version = parse_manifest_version(text, &file, "version", name)?;
+    if !version.pre.as_deref().is_none_or(is_pre_release) {
+        anyhow::bail!(ManifestVersionError {
+            manifest: file,
+            key: "version",
+            value: text.to_string(),
+            name: name.map(str::to_string),
+        });
+    }
+    Ok(version)
 }
 
 pub(crate) fn write(dir: &Path, version: &Version) -> anyhow::Result<()> {
@@ -42,6 +49,12 @@ fn read_text(file: &Path) -> Result<String, ChangesetterError> {
     std::fs::read_to_string(file).map_err(|e| ChangesetterError::ManifestRead {
         path: file.to_path_buf(),
         reason: e.to_string(),
+    })
+}
+
+fn is_pre_release(pre: &str) -> bool {
+    pre.split('.').all(|part| {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
 }
 
@@ -123,11 +136,21 @@ mod tests {
     #[test]
     fn a_version_that_is_not_semver_names_the_file() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(MANIFEST), "go1.22\n").unwrap();
-        let err = VersionFileAdapter
-            .detect_configured(dir.path())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("go1.22") && err.contains(MANIFEST), "{err}");
+        for text in [
+            "go1.22",
+            "1.2.0-rc.1 (build 7)",
+            "1.2.0-rc.1+meta",
+            "1.2.0-",
+            "",
+        ] {
+            std::fs::write(dir.path().join(MANIFEST), format!("{text}\n")).unwrap();
+            let err = VersionFileAdapter
+                .detect_configured(dir.path())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(text) && err.contains(MANIFEST), "{err}");
+        }
+        std::fs::write(dir.path().join(MANIFEST), "1.2.0-rc.1\n").unwrap();
+        assert!(VersionFileAdapter.detect_configured(dir.path()).is_ok());
     }
 }
