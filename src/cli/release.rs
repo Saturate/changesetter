@@ -444,6 +444,41 @@ mod tests {
     }
 
     #[test]
+    fn a_workspace_lockfile_above_the_released_package_is_in_the_release_commit() {
+        for (lockfile, hook_dir) in [("Cargo.lock", "."), ("packages/pnpm-lock.yaml", "packages")] {
+            let name = Path::new(lockfile).file_name().unwrap().to_str().unwrap();
+            let config =
+                format!("[hooks]\npost_bump = [\"cd {hook_dir} && echo bumped > {name}\"]\n");
+            let dir = two_package_repo(["@s/api", "@s/ui"], &config);
+            let p = dir.path();
+            std::fs::write(p.join(lockfile), "old\n").unwrap();
+            git(p, &["add", "-A"]);
+            git(p, &["commit", "-q", "-m", "lock"]);
+
+            release(p).unwrap();
+
+            assert_eq!(git(p, &["status", "--porcelain"]), "", "{lockfile}");
+            assert_eq!(git(p, &["show", &format!("HEAD:{lockfile}")]), "bumped");
+        }
+    }
+
+    #[test]
+    fn a_gitignored_workspace_lockfile_does_not_stop_the_release() {
+        let dir = two_package_repo(
+            ["@s/api", "@s/ui"],
+            "[hooks]\npost_bump = [\"echo bumped > Cargo.lock\"]\n",
+        );
+        let p = dir.path();
+        std::fs::write(p.join(".gitignore"), "Cargo.lock\n").unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "ignore"]);
+
+        release(p).unwrap();
+
+        assert_eq!(git(p, &["ls-files", "Cargo.lock"]), "");
+    }
+
+    #[test]
     fn dry_run_and_no_commit_check_tags_too() {
         let dir = two_package_repo(["@s/api", "@s/ui"], "");
         let p = dir.path();

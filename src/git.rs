@@ -189,6 +189,23 @@ pub(crate) fn output_with_input(
     Ok(child.wait_with_output()?)
 }
 
+pub fn modified_tracked_files(
+    repo_root: &Path,
+    paths: &std::collections::BTreeSet<String>,
+) -> anyhow::Result<Vec<String>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["--literal-pathspecs", "ls-files", "-m", "-z", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let modified = run_git(repo_root, &args)?.context("git ls-files failed")?;
+    Ok(modified
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 pub fn git_add(repo_root: &Path, paths: &[&str]) -> anyhow::Result<()> {
     let mut cmd = Command::new("git");
     cmd.arg("add").current_dir(repo_root);
