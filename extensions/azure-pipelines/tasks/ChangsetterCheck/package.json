@@ -3,7 +3,7 @@
   "version": "0.1.1",
   "private": true,
   "dependencies": {
-    "azure-pipelines-task-lib": "^4"
+    "azure-pipelines-task-lib": "^5.285.0"
   },
   "scripts": {
     "test": "node index.test.js"
