@@ -18,7 +18,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9.34"
 thiserror = "2.0.19"
-toml_edit = { version = "0.22", features = ["serde"] }
+toml_edit = { version = "0.25.22", features = ["serde"] }
 ureq = { version = "3.5.2", default-features = false, features = ["rustls", "platform-verifier"] }
 
 [dev-dependencies]
