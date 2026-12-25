@@ -4,7 +4,7 @@ import {
   DocsBody,
   DocsTitle,
   DocsDescription,
-} from 'fumadocs-ui/page';
+} from 'fumadocs-ui/layouts/docs/page';
 import { notFound } from 'next/navigation';
 import defaultMdxComponents from 'fumadocs-ui/mdx';
 
@@ -15,13 +15,11 @@ export default async function Page(props: {
   const page = source.getPage(params.slug);
   if (!page) notFound();
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const data = page.data as any;
-  const MDX = data.body;
+  const { body: MDX, toc } = await page.data.load();
 
   return (
     <DocsPage
-      toc={data.toc ?? []}
+      toc={toc}
       tableOfContent={{ style: 'clerk' }}
     >
       <DocsTitle>{page.data.title}</DocsTitle>

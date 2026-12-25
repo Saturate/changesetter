@@ -5,21 +5,23 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start",
-    "postinstall": "fumadocs-mdx"
+    "start": "next start"
   },
   "dependencies": {
-    "fumadocs-core": "14",
-    "fumadocs-mdx": "^11",
-    "fumadocs-ui": "14",
-    "next": "^15",
-    "react": "^19",
-    "react-dom": "^19"
+    "fumadocs-core": "^17.0.6",
+    "fumadocs-mdx": "^16.1.6",
+    "fumadocs-ui": "^17.0.6",
+    "next": "^16.5.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@types/node": "20.17.6",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "typescript": "^5"
+  },
+  "engines": {
+    "node": ">=22.15.0 <23 || >=24"
   }
 }
