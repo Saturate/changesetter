@@ -1,6 +1,6 @@
 {
   "name": "changesetter-check-task",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "dependencies": {
     "azure-pipelines-task-lib": "^5.285.0"

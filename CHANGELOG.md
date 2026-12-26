@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.4, 0.1.3, 0.2.4 - 2026-12-26
+
+### changesetter-azure-pipelines
+
+In version PR mode, the Azure release task no longer sets `released` to `true` on every push after a version PR has merged, which ran publish steps again. When a push finishes an earlier release, the task checks out that release's commit first. The packaged extension and its tasks now carry their released versions, which had stayed at 0.1.x.
+
+### changesetter-check-task
+
+In version PR mode, the Azure release task no longer sets `released` to `true` on every push after a version PR has merged, which ran publish steps again. When a push finishes an earlier release, the task checks out that release's commit first. The packaged extension and its tasks now carry their released versions, which had stayed at 0.1.x.
+
+### changesetter-release-task
+
+In version PR mode, the Azure release task no longer sets `released` to `true` on every push after a version PR has merged, which ran publish steps again. When a push finishes an earlier release, the task checks out that release's commit first. The packaged extension and its tasks now carry their released versions, which had stayed at 0.1.x.
+
 ## 0.17.1 - 2026-12-26
 
 ### changesetter

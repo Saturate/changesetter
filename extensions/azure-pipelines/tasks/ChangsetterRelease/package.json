@@ -1,6 +1,6 @@
 {
   "name": "changesetter-release-task",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": true,
   "dependencies": {
     "azure-pipelines-task-lib": "^5.285.0"
