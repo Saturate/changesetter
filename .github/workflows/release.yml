@@ -4,17 +4,14 @@ on:
   push:
     branches: [main]
 
-# Not cancel-in-progress: a push landing mid-run would cancel the binaries
-# job too and leave the release with nothing to download.
-concurrency:
-  group: changesetter-release
-  cancel-in-progress: false
-
 permissions:
   contents: write
 
 jobs:
   release:
+    concurrency:
+      group: changesetter-release
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     outputs:
       released: ${{ steps.release.outputs.released }}
