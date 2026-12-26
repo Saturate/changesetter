@@ -50,6 +50,7 @@ jobs:
     permissions:
       contents: read
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
@@ -173,6 +174,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          current=$(gh release list --repo "${{ github.repository }}" --limit 100 \
+            --json tagName,isLatest --jq 'map(select(.isLatest))[0].tagName // ""')
+          newest=$(printf '%s\n' "$current" "$TAG" | grep '^changesetter@v' | sort -V | tail -n 1)
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] && [ "$newest" != "$TAG" ]; then
+            echo "${current} is newer and already latest; leaving it"
+            exit 0
+          fi
           case "$TAG" in
             *-*) echo "${TAG} is a pre-release; not marking it latest" ;;
             *) gh release edit "$TAG" --repo "${{ github.repository }}" --latest ;;
