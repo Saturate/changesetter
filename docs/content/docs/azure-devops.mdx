@@ -294,13 +294,14 @@ The extension wraps the same CLI commands with native Azure DevOps integration: 
 In version-PR mode, the `ChangsetterRelease` task runs [`changesetter version-pr --provider azure`](#version-pr-pattern) with the pipeline's variables, so it behaves as described there. It needs changesetter 0.9.0 or newer; its default `version: latest` installs one.
 
 - **`base`** is the branch the version PR targets, `main` by default. Set it for a repository on `master` or a pipeline that releases `release/1.x`. On a pull request build, or a build of another branch, the task does nothing and sets `released` to `false`.
-- **Re-running a failed release build is safe.** A tag that already exists on origin at that commit is still reported, so `released` is set again.
+- **Re-running the build of a version PR merge is safe.** A tag that already exists on origin at that commit is still reported, so `released` is set again.
+- **A push that finishes an earlier release checks out its commit.** When the build of a version PR merge stopped before it pushed every tag, the next push creates the missing ones (changesetter 0.16.0 or newer). The task then checks out that merge before setting `released`, so publish steps build the tagged code, and `releases` lists only the tags this build created. Later pushes, and a re-run of this build, set `released` to `false`. If a publish step failed, re-run the merge's own build.
 - **In direct mode** it first deletes local tags that origin doesn't have. A self-hosted agent keeps those from a run whose push failed, and they would block every later release.
 
 | Output variable | Contents |
 |---|---|
 | `released` | `true` when something was released |
-| `releases` | `[{ name, version, tag }]`, the packages tagged for the merge |
+| `releases` | `[{ name, version, tag }]`, the packages tagged for the merge, or only those this build tagged when it finishes an earlier release |
 | `version` | The first release's version |
 | `versionPrId` | The version PR it created or updated |
 

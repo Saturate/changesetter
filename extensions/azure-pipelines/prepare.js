@@ -4,9 +4,13 @@
 const fs = require("fs");
 const path = require("path");
 const { execFileSync } = require("child_process");
+const { writeVersions } = require("./versions");
+
+const TASKS = ["ChangsetterCheck", "ChangsetterRelease"];
+writeVersions(__dirname, TASKS);
 
 const shared = path.join(__dirname, "shared");
-for (const task of ["ChangsetterCheck", "ChangsetterRelease"]) {
+for (const task of TASKS) {
   const dir = path.join(__dirname, "tasks", task);
   const target = path.join(dir, "shared");
   fs.mkdirSync(target, { recursive: true });
