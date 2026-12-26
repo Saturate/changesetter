@@ -135,26 +135,21 @@ impl Adapter for DotnetAdapter {
         }))
     }
 
-    fn read_version(&self, path: &Path) -> anyhow::Result<Version> {
-        let csproj_path = if path.is_file() {
-            path.to_path_buf()
-        } else {
-            Self::find_csproj(path)
-                .ok_or_else(|| anyhow::anyhow!("no .csproj file found in {}", path.display()))?
-        };
+    fn version_manifest(&self, path: &Path) -> anyhow::Result<std::path::PathBuf> {
+        if path.is_file() {
+            return Ok(path.to_path_buf());
+        }
+        Self::find_csproj(path)
+            .ok_or_else(|| anyhow::anyhow!("no .csproj file found in {}", path.display()))
+    }
 
-        let content =
-            std::fs::read_to_string(&csproj_path).map_err(|e| ChangesetterError::ManifestRead {
-                path: csproj_path.clone(),
-                reason: e.to_string(),
-            })?;
-
-        let version_str = Self::extract_xml_element(&content, "Version")
-            .ok_or_else(|| anyhow::anyhow!("no <Version> found in {}", csproj_path.display()))?;
+    fn version_in(&self, content: &str, manifest: &Path) -> anyhow::Result<Version> {
+        let version_str = Self::extract_xml_element(content, "Version")
+            .ok_or_else(|| anyhow::anyhow!("no <Version> found in {}", manifest.display()))?;
 
         Ok(parse_manifest_version(
             &version_str,
-            &csproj_path,
+            manifest,
             "<Version>",
             None,
         )?)

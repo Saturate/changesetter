@@ -124,6 +124,9 @@ fn plan_release(
     plan::check(repo_root, &release_plan, changesets, packages, config)?;
     if opts.snapshot.is_none() {
         plan::check_version_files_committable(repo_root, &release_plan)?;
+        if !opts.no_commit {
+            plan::check_manifests_restorable(repo_root, &release_plan)?;
+        }
     }
     for warning in release_plan.warnings() {
         eprintln!("{warning}");
@@ -797,7 +800,7 @@ fn commit_version_changes(
 
     let path_refs: Vec<&str> = paths_to_stage.iter().map(|s| s.as_str()).collect();
     crate::git::git_add(repo_root, &path_refs)?;
-    plan::check_version_files_staged(repo_root, plan)?;
+    plan::check_versions_staged(repo_root, plan)?;
 
     let versions: Vec<String> = plan
         .releases

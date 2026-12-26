@@ -15,22 +15,21 @@ pub const MANIFEST: &str = "VERSION";
 
 pub(crate) fn read(dir: &Path, name: Option<&str>) -> anyhow::Result<Version> {
     let file = dir.join(MANIFEST);
-    let content = read_text(&file)?;
-    let text = &content[version_span(&content)];
-    let version = parse_manifest_version(text, &file, "version", name)?;
+    parse(&read_text(&file)?, &file, name)
+}
+
+pub(crate) fn parse(content: &str, file: &Path, name: Option<&str>) -> anyhow::Result<Version> {
+    let text = &content[version_span(content)];
+    let version = parse_manifest_version(text, file, "version", name)?;
     if !version.pre.as_deref().is_none_or(is_pre_release) {
         anyhow::bail!(ManifestVersionError {
-            manifest: file,
+            manifest: file.to_path_buf(),
             key: "version",
             value: text.to_string(),
             name: name.map(str::to_string),
         });
     }
     Ok(version)
-}
-
-pub(crate) fn in_text(content: &str) -> Option<Version> {
-    Version::parse(&content[version_span(content)]).ok()
 }
 
 /// Whether `dir` has a file named exactly `VERSION`. A path lookup would
@@ -130,8 +129,12 @@ impl Adapter for VersionFileAdapter {
         }))
     }
 
-    fn read_version(&self, path: &Path) -> anyhow::Result<Version> {
-        read(path, None)
+    fn version_manifest(&self, path: &Path) -> anyhow::Result<std::path::PathBuf> {
+        Ok(path.join(MANIFEST))
+    }
+
+    fn version_in(&self, content: &str, manifest: &Path) -> anyhow::Result<Version> {
+        parse(content, manifest, None)
     }
 
     fn write_version(&self, path: &Path, version: &Version) -> anyhow::Result<()> {

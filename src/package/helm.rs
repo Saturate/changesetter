@@ -46,33 +46,29 @@ impl Adapter for HelmAdapter {
         }))
     }
 
-    fn read_version(&self, path: &Path) -> anyhow::Result<Version> {
-        let chart_yaml = if path.is_file() {
+    fn version_manifest(&self, path: &Path) -> anyhow::Result<std::path::PathBuf> {
+        Ok(if path.is_file() {
             path.to_path_buf()
         } else {
             path.join("Chart.yaml")
-        };
+        })
+    }
 
-        let content =
-            std::fs::read_to_string(&chart_yaml).map_err(|e| ChangesetterError::ManifestRead {
-                path: chart_yaml.clone(),
-                reason: e.to_string(),
-            })?;
-
+    fn version_in(&self, content: &str, manifest: &Path) -> anyhow::Result<Version> {
         let doc: serde_yaml::Value =
-            serde_yaml::from_str(&content).map_err(|e| ChangesetterError::ManifestRead {
-                path: chart_yaml.clone(),
+            serde_yaml::from_str(content).map_err(|e| ChangesetterError::ManifestRead {
+                path: manifest.to_path_buf(),
                 reason: e.to_string(),
             })?;
 
         let version_str = doc
             .get("version")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("no version found in {}", chart_yaml.display()))?;
+            .ok_or_else(|| anyhow::anyhow!("no version found in {}", manifest.display()))?;
 
         Ok(parse_manifest_version(
             version_str,
-            &chart_yaml,
+            manifest,
             "version",
             None,
         )?)

@@ -192,10 +192,12 @@ impl Adapter for GodotAdapter {
         self.detect_inner(path, true)
     }
 
-    fn read_version(&self, path: &Path) -> anyhow::Result<Version> {
-        let manifest = manifest_path(path);
-        let content = read_manifest(&manifest)?;
-        let entry = scan(&content).version.ok_or_else(|| {
+    fn version_manifest(&self, path: &Path) -> anyhow::Result<std::path::PathBuf> {
+        Ok(manifest_path(path))
+    }
+
+    fn version_in(&self, content: &str, manifest: &Path) -> anyhow::Result<Version> {
+        let entry = scan(content).version.ok_or_else(|| {
             anyhow::anyhow!(
                 "no {VERSION_KEY} under [{SECTION}] in {}",
                 manifest.display()
@@ -203,7 +205,7 @@ impl Adapter for GodotAdapter {
         })?;
         Ok(parse_manifest_version(
             &entry_value(&entry, VERSION_KEY),
-            &manifest,
+            manifest,
             VERSION_KEY,
             None,
         )?)

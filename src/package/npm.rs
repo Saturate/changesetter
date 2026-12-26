@@ -49,33 +49,29 @@ impl Adapter for NpmAdapter {
         }))
     }
 
-    fn read_version(&self, path: &Path) -> anyhow::Result<Version> {
-        let pkg_json = if path.is_file() {
+    fn version_manifest(&self, path: &Path) -> anyhow::Result<std::path::PathBuf> {
+        Ok(if path.is_file() {
             path.to_path_buf()
         } else {
             path.join("package.json")
-        };
+        })
+    }
 
-        let content =
-            std::fs::read_to_string(&pkg_json).map_err(|e| ChangesetterError::ManifestRead {
-                path: pkg_json.clone(),
-                reason: e.to_string(),
-            })?;
-
+    fn version_in(&self, content: &str, manifest: &Path) -> anyhow::Result<Version> {
         let json: serde_json::Value =
-            serde_json::from_str(&content).map_err(|e| ChangesetterError::ManifestRead {
-                path: pkg_json.clone(),
+            serde_json::from_str(content).map_err(|e| ChangesetterError::ManifestRead {
+                path: manifest.to_path_buf(),
                 reason: e.to_string(),
             })?;
 
         let version_str = json
             .get("version")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("no version field in {}", pkg_json.display()))?;
+            .ok_or_else(|| anyhow::anyhow!("no version field in {}", manifest.display()))?;
 
         Ok(parse_manifest_version(
             version_str,
-            &pkg_json,
+            manifest,
             "version",
             None,
         )?)

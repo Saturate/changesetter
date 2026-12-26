@@ -671,6 +671,201 @@ mod tests {
     }
 
     #[test]
+    fn a_version_git_did_not_stage_is_never_tagged_for_any_package_type() {
+        for (manifest, content) in [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"pkg\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "package.json",
+                "{\n  \"name\": \"pkg\",\n  \"version\": \"1.0.0\"\n}\n",
+            ),
+            (
+                "pyproject.toml",
+                "[project]\nname = \"pkg\"\nversion = \"1.0.0\"\n",
+            ),
+            ("Chart.yaml", "apiVersion: v2\nname: pkg\nversion: 1.0.0\n"),
+            (
+                "pkg.csproj",
+                "<Project>\n  <PropertyGroup>\n    <Version>1.0.0</Version>\n  </PropertyGroup>\n</Project>\n",
+            ),
+            (
+                "project.godot",
+                "[application]\n\nconfig/name=\"pkg\"\nconfig/version=\"1.0.0\"\n",
+            ),
+        ] {
+            let dir = setup_repo();
+            let p = dir.path();
+            std::fs::remove_file(p.join("Cargo.toml")).unwrap();
+            std::fs::create_dir_all(p.join("app")).unwrap();
+            let file = format!("app/{manifest}");
+            std::fs::write(p.join(&file), content).unwrap();
+            std::fs::write(
+                p.join(".changeset/test.md"),
+                "---\npkg: minor\n---\n\nChange\n",
+            )
+            .unwrap();
+            git(p, &["add", "-A"]);
+            git(p, &["commit", "-q", "-m", "change"]);
+            git(p, &["update-index", "--assume-unchanged", &file]);
+            let head = git(p, &["rev-parse", "HEAD"]);
+
+            let err = format!("{:#}", release(p).unwrap_err());
+
+            assert!(
+                err.contains(&format!("didn't stage version 1.1.0 in {file}")),
+                "{manifest}: {err}"
+            );
+            assert_eq!(git(p, &["rev-parse", "HEAD"]), head, "{manifest}");
+            assert_eq!(git(p, &["tag", "-l"]), "", "{manifest}");
+            assert!(p.join(".changeset/test.md").exists(), "{manifest}");
+
+            git(p, &["update-index", "--no-assume-unchanged", &file]);
+            git(p, &["checkout", "-q", "--", "."]);
+            release(p).unwrap();
+            let tag = git(p, &["tag", "-l"]);
+            assert!(
+                git(p, &["show", &format!("{tag}:{file}")]).contains("1.1.0"),
+                "{manifest}: {tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_configured_path_in_another_case_than_git_never_tags_the_old_version() {
+        let dir = setup_repo();
+        let p = dir.path();
+        std::fs::remove_file(p.join("Cargo.toml")).unwrap();
+        std::fs::create_dir_all(p.join("app")).unwrap();
+        if !p.join("App").exists() {
+            return;
+        }
+        std::fs::write(
+            p.join("app/Cargo.toml"),
+            "[package]\nname = \"pkg\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("changesetter.toml"),
+            "[[package]]\nname = \"svc\"\npath = \"App\"\ntype = \"cargo\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            "---\nsvc: minor\n---\n\nChange\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+
+        let err = format!("{:#}", release(p).unwrap_err());
+
+        assert!(err.contains("didn't stage version 1.1.0"), "{err}");
+        assert_eq!(git(p, &["tag", "-l"]), "");
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+    }
+
+    fn npm_repo_with_change() -> tempfile::TempDir {
+        let dir = setup_repo();
+        let p = dir.path();
+        std::fs::remove_file(p.join("Cargo.toml")).unwrap();
+        std::fs::create_dir_all(p.join("app")).unwrap();
+        std::fs::write(
+            p.join("app/package.json"),
+            "{\n  \"name\": \"pkg\",\n  \"version\": \"1.0.0\"\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join(".changeset/test.md"),
+            "---\npkg: minor\n---\n\nChange\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_manifest_behind_a_git_filter_is_released() {
+        let dir = npm_repo_with_change();
+        let p = dir.path();
+        git(p, &["config", "filter.rot.clean", "tr a-z b-za"]);
+        git(p, &["config", "filter.rot.smudge", "tr b-za a-z"]);
+        std::fs::write(p.join(".gitattributes"), "package.json filter=rot\n").unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+
+        release(p).unwrap();
+
+        let tag = git(p, &["tag", "-l"]);
+        let committed = git(p, &["show", &format!("{tag}:app/package.json")]);
+        assert!(committed.contains("\"wfstjpo\": \"1.1.0\""), "{committed}");
+    }
+
+    #[test]
+    fn a_directory_in_another_case_on_disk_than_in_git_is_released() {
+        let dir = npm_repo_with_change();
+        let p = dir.path();
+        if !p.join("App").exists() {
+            return;
+        }
+        std::fs::write(p.join(".gitignore"), "package.json\n").unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["add", "-f", "app/package.json"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+        std::fs::rename(p.join("app"), p.join("App")).unwrap();
+        assert_eq!(git(p, &["status", "--porcelain"]), "");
+
+        release(p).unwrap();
+
+        let tag = git(p, &["tag", "-l"]);
+        assert!(git(p, &["show", &format!("{tag}:app/package.json")]).contains("1.1.0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_symlinked_to_an_ignored_file_is_refused_before_it_is_written() {
+        let dir = npm_repo_with_change();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("shared")).unwrap();
+        std::fs::rename(p.join("app/package.json"), p.join("shared/package.json")).unwrap();
+        std::os::unix::fs::symlink("../shared/package.json", p.join("app/package.json")).unwrap();
+        std::fs::write(p.join(".gitignore"), "shared/\n").unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+
+        let err = format!("{:#}", release(p).unwrap_err());
+
+        assert!(
+            err.contains("shared/package.json is ignored by git"),
+            "{err}"
+        );
+        let kept = std::fs::read_to_string(p.join("shared/package.json")).unwrap();
+        assert!(kept.contains("1.0.0"), "{kept}");
+        assert_eq!(git(p, &["tag", "-l"]), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_symlinked_out_of_the_repo_is_refused_before_it_is_written() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("package.json");
+        let dir = npm_repo_with_change();
+        let p = dir.path();
+        std::fs::copy(p.join("app/package.json"), &target).unwrap();
+        std::fs::remove_file(p.join("app/package.json")).unwrap();
+        std::os::unix::fs::symlink(&target, p.join("app/package.json")).unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "change"]);
+
+        let err = format!("{:#}", release(p).unwrap_err());
+
+        assert!(err.contains("stored outside the repository"), "{err}");
+        let kept = std::fs::read_to_string(&target).unwrap();
+        assert!(kept.contains("1.0.0"), "{kept}");
+        assert_eq!(git(p, &["tag", "-l"]), "");
+    }
+
+    #[test]
     fn a_removed_version_file_is_not_reported_as_a_missing_tag() {
         let dir = go_repo(
             &[("svc", "example.com/svc", Some("1.0.0\n"))],
