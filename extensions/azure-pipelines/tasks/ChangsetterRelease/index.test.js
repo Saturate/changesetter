@@ -271,6 +271,26 @@ const methods = () => state.calls.map((c) => `${c.method} ${new URL(c.url).pathn
     assert.strictEqual(state.out.version, "1.3.0");
     const tagged = sh(`git ls-remote "${r.origin}" "refs/tags/v1.3.0^{}"`, r.work);
     assert.ok(tagged.startsWith(r.merge), tagged);
+    assert.strictEqual(sh("git rev-parse HEAD", r.work), r.merge, "publish steps must build the tagged commit");
+  });
+
+  await scenario("a push after a finished release reports nothing released", () => {
+    const r = makeRepo("finished", { version: "1.3.0" });
+    const merge = r.head;
+    sh(`git tag -a v1.3.0 -m v1.3.0 && git push -q origin v1.3.0`, r.work);
+    sh(`${GIT_COMMIT} -q --allow-empty -m unrelated && git push -q origin main`, r.work);
+    const head = sh("git rev-parse HEAD", r.work);
+    state.handler = handlerFor(head, {
+      merged: false,
+      completed: [{ ...versionPr(merge, "completed", r.base), targetRefName: "refs/heads/main", closedDate: "2026-02-01T00:00:00Z" }],
+    });
+    return { ...r, head };
+  }, (r) => {
+    assert.strictEqual(state.result.r, 0, state.result.m);
+    assert.strictEqual(state.out.released, "false");
+    assert.strictEqual(state.out.releases, "[]");
+    assert.strictEqual(state.out.version, undefined);
+    assert.strictEqual(sh("git rev-parse HEAD", r.work), r.head);
   });
 
   await scenario("no Build.SourceVersion, falls back to git rev-parse HEAD", () => {

@@ -217,11 +217,15 @@ async function versionPrRelease(binDir, prTitle) {
   exec(`git config user.email "azuredevops@users.noreply.dev.azure.com"`);
 
   const result = await runVersionPr(bin, prTitle);
-  const tags = result.tags || [];
-  if (tags.length > 0) {
+  const released = result.recovered ? result.released : result.tags;
+  if (released.length > 0) {
+    if (result.recovered) {
+      check(git(["checkout", "--quiet", "--detach", result.commit]), "git checkout");
+      console.log(`Released the tags on ${result.commit}, the version PR merge an earlier run didn't finish, and checked it out for the steps after this one`);
+    }
     tl.setVariable("released", "true");
-    tl.setVariable("releases", JSON.stringify(tags.map(({ name, version, tag }) => ({ name, version, tag }))));
-    tl.setVariable("version", tags[0].version);
+    tl.setVariable("releases", JSON.stringify(released.map(({ name, version, tag }) => ({ name, version, tag }))));
+    tl.setVariable("version", released[0].version);
   }
   if (result.version_pr) {
     tl.setVariable("versionPrId", String(result.version_pr.id));

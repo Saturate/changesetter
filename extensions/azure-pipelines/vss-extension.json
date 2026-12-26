@@ -2,7 +2,7 @@
   "manifestVersion": 1,
   "id": "changesetter",
   "publisher": "saturate",
-  "version": "0.1.2",
+  "version": "0.0.0",
   "name": "Changesetter",
   "description": "Polyglot changeset management for Azure Pipelines",
   "categories": ["Azure Pipelines"],

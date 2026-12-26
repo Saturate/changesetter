@@ -54,7 +54,11 @@ jobs:
           npx --yes tfx-cli@0.24.2 extension create --manifest-globs vss-extension.json --output-path "$RUNNER_TEMP/ext.vsix"
           mkdir -p "$RUNNER_TEMP/vsix"
           unzip -q "$RUNNER_TEMP/ext.vsix" -d "$RUNNER_TEMP/vsix"
+          version_of() { node -p "require(process.argv[1]).version" "$PWD/$1/package.json"; }
+          grep -q "<Identity .*Version=\"$(version_of .)\"" "$RUNNER_TEMP/vsix/extension.vsixmanifest"
           for task in ChangsetterCheck ChangsetterRelease; do
+            packaged=$(node -p "Object.values(require(process.argv[1]).version).join('.')" "$RUNNER_TEMP/vsix/tasks/$task/task.json")
+            [ "$packaged" = "$(version_of "tasks/$task")" ] || { echo "::error::$task is packaged as $packaged"; exit 1; }
             mkdir -p "$RUNNER_TEMP/alone-$task"
             cp -R "$RUNNER_TEMP/vsix/tasks/$task" "$RUNNER_TEMP/alone-$task/"
             node -e "const m = require(process.argv[1] + '/index.js'); if (typeof m.run !== 'function') process.exit(1); require(process.argv[1] + '/shared/install.js');" "$RUNNER_TEMP/alone-$task/$task"
