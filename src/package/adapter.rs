@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::errors::ChangesetterError;
 use crate::package::types::{Package, Version};
 
 pub trait Adapter {
@@ -11,7 +12,19 @@ pub trait Adapter {
     fn detect_configured(&self, path: &Path) -> anyhow::Result<Option<Package>> {
         self.detect(path)
     }
-    fn read_version(&self, path: &Path) -> anyhow::Result<Version>;
+    /// The file holding the version of the package at `path`.
+    fn version_manifest(&self, path: &Path) -> anyhow::Result<PathBuf>;
+    /// The version in `content`, which `manifest` names in errors.
+    fn version_in(&self, content: &str, manifest: &Path) -> anyhow::Result<Version>;
+    fn read_version(&self, path: &Path) -> anyhow::Result<Version> {
+        let manifest = self.version_manifest(path)?;
+        let content =
+            std::fs::read_to_string(&manifest).map_err(|e| ChangesetterError::ManifestRead {
+                path: manifest.clone(),
+                reason: e.to_string(),
+            })?;
+        self.version_in(&content, &manifest)
+    }
     fn write_version(&self, path: &Path, version: &Version) -> anyhow::Result<()>;
     /// Every dependency the package at `path` declares, in-repo or not.
     fn dependencies(&self, _path: &Path) -> anyhow::Result<Vec<Dependency>> {

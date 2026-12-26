@@ -40,8 +40,12 @@ impl Adapter for GoAdapter {
         }))
     }
 
-    fn read_version(&self, path: &Path) -> anyhow::Result<Version> {
-        version_file::read(path, None)
+    fn version_manifest(&self, path: &Path) -> anyhow::Result<std::path::PathBuf> {
+        Ok(path.join(version_file::MANIFEST))
+    }
+
+    fn version_in(&self, content: &str, manifest: &Path) -> anyhow::Result<Version> {
+        version_file::parse(content, manifest, None)
     }
 
     fn write_version(&self, path: &Path, version: &Version) -> anyhow::Result<()> {

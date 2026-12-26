@@ -14,6 +14,10 @@ impl CargoAdapter {
                 path: path.to_path_buf(),
                 reason: e.to_string(),
             })?;
+        Self::parse_document(&content, path)
+    }
+
+    fn parse_document(content: &str, path: &Path) -> anyhow::Result<toml_edit::DocumentMut> {
         let doc: toml_edit::DocumentMut =
             content
                 .parse()
@@ -143,35 +147,38 @@ impl Adapter for CargoAdapter {
         self.detect_inner(path, true)
     }
 
-    fn read_version(&self, path: &Path) -> anyhow::Result<Version> {
-        let cargo_toml = if path.is_file() {
+    fn version_manifest(&self, path: &Path) -> anyhow::Result<std::path::PathBuf> {
+        Ok(if path.is_file() {
             path.to_path_buf()
         } else {
             path.join("Cargo.toml")
-        };
-        let doc = Self::read_document(&cargo_toml)?;
+        })
+    }
+
+    fn version_in(&self, content: &str, manifest: &Path) -> anyhow::Result<Version> {
+        let doc = Self::parse_document(content, manifest)?;
 
         if let Some(v) = doc
             .get("package")
             .and_then(|p| p.get("version"))
             .and_then(|v| v.as_str())
         {
-            return Ok(parse_manifest_version(v, &cargo_toml, "version", None)?);
+            return Ok(parse_manifest_version(v, manifest, "version", None)?);
         }
 
         if let Some(v) = workspace_version(&doc) {
             return Ok(parse_manifest_version(
                 v,
-                &cargo_toml,
+                manifest,
                 "workspace.package.version",
                 None,
             )?);
         }
         if inherits_version(&doc) {
-            return Err(inherited_elsewhere(&cargo_toml));
+            return Err(inherited_elsewhere(manifest));
         }
 
-        anyhow::bail!("no version found in {}", cargo_toml.display());
+        anyhow::bail!("no version found in {}", manifest.display());
     }
 
     fn write_version(&self, path: &Path, version: &Version) -> anyhow::Result<()> {

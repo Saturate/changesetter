@@ -514,26 +514,93 @@ pub fn check_version_files_committable(
     Ok(())
 }
 
-/// Refuses to commit when a new version isn't what git staged. `git add` can
-/// succeed and stage nothing, for one when the configured `path` differs from
-/// the tracked directory in case, and the tag would then name the old version.
-pub fn check_version_files_staged(
+/// Refuses a manifest that is ignored or stored outside the repo, also when
+/// the manifest is a symlink to such a file: git can't commit its new version, and undoing a
+/// failed release wouldn't put the old one back.
+pub fn check_manifests_restorable(
     repo_root: &std::path::Path,
     plan: &ReleasePlan,
 ) -> anyhow::Result<()> {
-    use crate::package::version_file;
-    for release in plan.with_version_file() {
-        let shown = crate::cli::status::repo_relative(
-            repo_root,
-            &release.path.join(version_file::MANIFEST),
-        );
-        let staged = crate::git::staged_text(repo_root, &shown)?
-            .and_then(|text| version_file::in_text(&text));
-        if staged.as_ref() != Some(&release.version) {
+    let root = repo_root.canonicalize()?;
+    for release in &plan.releases {
+        let Some(package_type) = &release.package_type else {
+            continue;
+        };
+        let manifest = super::deps::adapter_for(package_type).version_manifest(&release.path)?;
+        let Ok(target) = manifest.canonicalize() else {
+            continue;
+        };
+        let shown = crate::cli::status::repo_relative(repo_root, &manifest);
+        if !target.starts_with(&root) {
             anyhow::bail!(
-                "git didn't stage version {} in {shown}, so {} wasn't released. Check that its `path` in the config has the same upper and lower case as the directory in git.",
+                "{shown} is stored outside the repository, in {}, so its new version can't be committed. Nothing was changed.",
+                target.display()
+            );
+        }
+        let (dir, written) = if manifest.is_symlink() {
+            (root.as_path(), &target)
+        } else {
+            (repo_root, &manifest)
+        };
+        if crate::git::is_ignored(dir, written)? {
+            anyhow::bail!(
+                "{} is ignored by git, so the new version of {} can't be committed. Nothing was changed. Remove it from .gitignore and commit it.",
+                crate::cli::status::repo_relative(dir, written),
+                if release.name.is_empty() {
+                    &shown
+                } else {
+                    &release.name
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refuses to commit when a new version isn't what git staged. `git add` can
+/// succeed and stage nothing, for one when the configured `path` differs from
+/// the tracked directory in case, and the tag would then name the old version.
+/// The path given to `git add` comes first: the directory on disk can have
+/// another case than in git, and only git's is in the index. The real path
+/// comes second, for a symlink the release wrote through.
+pub fn check_versions_staged(
+    repo_root: &std::path::Path,
+    plan: &ReleasePlan,
+) -> anyhow::Result<()> {
+    use crate::cli::status::repo_relative;
+    let root = repo_root.canonicalize()?;
+    for release in &plan.releases {
+        let Some(package_type) = &release.package_type else {
+            continue;
+        };
+        let adapter = super::deps::adapter_for(package_type);
+        let manifest = adapter.version_manifest(&release.path)?;
+        let shown = repo_relative(repo_root, &manifest);
+        let mut names = vec![
+            shown.clone(),
+            repo_relative(&root, &manifest.canonicalize()?),
+        ];
+        names.dedup();
+
+        let mut found = Vec::new();
+        for name in names {
+            match crate::git::staged_text(repo_root, &name)? {
+                None => found.push(format!("git has nothing staged as {name}")),
+                Some(text) => match adapter.version_in(&text, &manifest) {
+                    Ok(version) if version == release.version => {
+                        found.clear();
+                        break;
+                    }
+                    Ok(version) => found.push(format!("{name} is staged with version {version}")),
+                    Err(e) => found.push(format!("the staged {name} can't be read: {e:#}")),
+                },
+            }
+        }
+        if !found.is_empty() {
+            anyhow::bail!(
+                "git didn't stage version {} in {shown}, so it wasn't released: {}. A `path` in the config needs the same upper and lower case as the directory in git, and a release doesn't stage what a symlinked manifest points to.",
                 release.version,
-                release.name
+                found.join("; ")
             );
         }
     }

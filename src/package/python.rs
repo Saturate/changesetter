@@ -14,6 +14,10 @@ impl PythonAdapter {
                 path: path.to_path_buf(),
                 reason: e.to_string(),
             })?;
+        Self::parse_document(&content, path)
+    }
+
+    fn parse_document(content: &str, path: &Path) -> anyhow::Result<toml_edit::DocumentMut> {
         let doc: toml_edit::DocumentMut =
             content
                 .parse()
@@ -91,16 +95,19 @@ impl Adapter for PythonAdapter {
         Ok(None)
     }
 
-    fn read_version(&self, path: &Path) -> anyhow::Result<Version> {
-        let pyproject = Self::pyproject_path(path);
-        let doc = Self::read_document(&pyproject)?;
+    fn version_manifest(&self, path: &Path) -> anyhow::Result<std::path::PathBuf> {
+        Ok(Self::pyproject_path(path))
+    }
+
+    fn version_in(&self, content: &str, manifest: &Path) -> anyhow::Result<Version> {
+        let doc = Self::parse_document(content, manifest)?;
 
         if let Some(v) = doc
             .get("project")
             .and_then(|p| p.get("version"))
             .and_then(|v| v.as_str())
         {
-            return Ok(parse_manifest_version(v, &pyproject, "version", None)?);
+            return Ok(parse_manifest_version(v, manifest, "version", None)?);
         }
 
         if let Some(v) = doc
@@ -109,10 +116,10 @@ impl Adapter for PythonAdapter {
             .and_then(|p| p.get("version"))
             .and_then(|v| v.as_str())
         {
-            return Ok(parse_manifest_version(v, &pyproject, "version", None)?);
+            return Ok(parse_manifest_version(v, manifest, "version", None)?);
         }
 
-        anyhow::bail!("no version found in {}", pyproject.display());
+        anyhow::bail!("no version found in {}", manifest.display());
     }
 
     fn write_version(&self, path: &Path, version: &Version) -> anyhow::Result<()> {
